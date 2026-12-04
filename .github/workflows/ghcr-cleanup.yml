@@ -496,7 +496,7 @@ jobs:
     needs: [check-package]
     if: needs.check-package.outputs.exists == 'true'
     # yamllint disable-line rule:line-length
-    uses: lgtm-hq/lgtm-ci/.github/workflows/reusable-ghcr-cleanup.yml@0c373f1252e0fe23a1e119df639b51d63b02b7d8 # v0.116.3
+    uses: lgtm-hq/lgtm-ci/.github/workflows/reusable-ghcr-cleanup.yml@fb18d735ce4d4ddee6d109af60e724503d45cd2f # v0.119.0
     permissions:
       contents: read # checkout repo and lgtm-ci tooling sparse checkout
       packages: write # delete untagged GHCR package versions via Packages API
@@ -505,7 +505,7 @@ jobs:
       min-age-days: >-
         ${{ github.event_name != 'workflow_dispatch' && 7 || inputs.min_age_days }}
       dry-run: ${{ inputs.dry_run == true }}
-      tooling-ref: '0c373f1252e0fe23a1e119df639b51d63b02b7d8' # v0.116.3
+      tooling-ref: 'fb18d735ce4d4ddee6d109af60e724503d45cd2f' # v0.119.0
       egress-policy: block
       # Pair this workflow with the reusable's github-tooling baseline. In
       # replace mode, egress-preset is documentation/pairing only: the
@@ -541,7 +541,7 @@ jobs:
       && github.ref == 'refs/heads/main'
       && (github.event_name == 'push' || github.event_name == 'schedule')
     # yamllint disable-line rule:line-length
-    uses: lgtm-hq/lgtm-ci/.github/workflows/reusable-main-failure-notifier.yml@0c373f1252e0fe23a1e119df639b51d63b02b7d8 # v0.116.3
+    uses: lgtm-hq/lgtm-ci/.github/workflows/reusable-main-failure-notifier.yml@fb18d735ce4d4ddee6d109af60e724503d45cd2f # v0.119.0
     permissions:
       # read: list the run's jobs and steps for the issue body
       actions: read
