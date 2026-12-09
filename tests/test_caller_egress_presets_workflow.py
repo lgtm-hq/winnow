@@ -35,9 +35,9 @@ _REUSABLE = re.compile(
     r"^lgtm-hq/lgtm-ci/\.github/workflows/(?P<name>[^@]+)@(?P<pin>\S+)",
     re.IGNORECASE,
 )
-# The lgtm-ci commit the table below was read from: v0.116.3. Every caller
+# The lgtm-ci commit the table below was read from: v0.119.1. Every caller
 # must pin it, so moving the pin means reading the table again.
-_LGTM_CI_COMMIT = "0c373f1252e0fe23a1e119df639b51d63b02b7d8"
+_LGTM_CI_COMMIT = "f036fe81da14f3171288374521514051fe78ea67"
 
 
 @dataclass(frozen=True)

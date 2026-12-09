@@ -67,11 +67,11 @@ _RECHECK_ENV = {
 # SHA-256 of the ``run`` text (as YAML parses it) of the "Verify
 # harden-runner agent" and "Recheck harden-runner agent" steps of the
 # pypi-upload job in lgtm-ci's examples/publish-python-release.yml at
-# 0c373f1252e0fe23a1e119df639b51d63b02b7d8 (v0.116.3). lgtm-ci generates them
+# f036fe81da14f3171288374521514051fe78ea67 (v0.119.1). lgtm-ci generates them
 # from scripts/ci/bootstrap/verify-harden-runner-agent.sh and
 # recheck-harden-runner-agent.sh. When the lgtm-ci pin moves, copy the steps
 # again and recompute both from that example.
-_VERIFY_SHA256 = "cc86b7cfcbbbc717b1c8fb6e28b8d97db64a5338d2631f9deb4692be8a218545"
+_VERIFY_SHA256 = "6773a7ffce29fd42631777124404aff5ea652da9b65c128d9e7460899ad8d584"
 _RECHECK_SHA256 = "336ab9530e5519cfd601c43acf431a14121bae5ec02e8773d1ca081ce707c09b"
 
 
