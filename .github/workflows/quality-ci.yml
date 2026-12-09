@@ -31,7 +31,7 @@ jobs:
       # Org ruleset (checks-winnow): quality / 🛠️ Lintro Code Quality
       job-name: '🛠️ Lintro Code Quality'
       # yamllint disable-line rule:line-length
-      lintro-image: ghcr.io/lgtm-hq/py-lintro@sha256:0eaa0fc60f05d775d3d445fdf31ff5a3ba2fde7284e73026ea4f19f5462e6ad8 # 0.183.4
+      lintro-image: ghcr.io/lgtm-hq/py-lintro@sha256:e9f45d4bdd9826f52d80a74558fca1ccf8cc8afbce39db6e6f9a14a8ef6d2535 # 0.184.0
       egress-policy: block
       egress-preset: quality
 
