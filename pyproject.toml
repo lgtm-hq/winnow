@@ -77,7 +77,7 @@ dev = [
   "bandit>=1.9.4",
   "black>=26.10.1",
   "hypothesis>=6.170.17",
-  "lintro==0.184.0",
+  "lintro==0.184.1",
   "mypy>=2.4.1",
   "pydoclint>=0.12.0",
   "pytest>=9.2.0",
@@ -117,6 +117,16 @@ strict = true
 module = ["numpy", "numpy.*"]
 follow_imports = "skip"
 follow_imports_for_stubs = true
+
+# assertpy 2.x ships inline type stubs: ``assert_that`` is a set of overloads
+# bounded by large structural protocols. Following them makes a cold mypy run
+# exceed lintro's 60 s limit in CI (lintro 0.184.1 image) and reports
+# ``_ObjectAssertion[float | None]`` errors in tests. Treat assertpy as untyped
+# (``Any``), as it was before 2.x. py-lintro applies the same override.
+[[tool.mypy.overrides]]
+module = ["assertpy"]
+follow_imports = "skip"
+ignore_missing_imports = true
 
 [tool.lintro]
 line_length = 88
