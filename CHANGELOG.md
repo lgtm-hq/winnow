@@ -21,6 +21,26 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+## [0.38.0] - 2026-12-09
+
+### Added
+
+- **media**: add the evidence model and its collector (#479) (88ded29)
+
+### Changed
+
+- **typos**: ignore commit SHAs in the generated changelog (#503) (be8aa09)
+- **deps**: update python:3.15-slim docker digest to 61aca6f (#502) (d0dcabf)
+- **deps**: catch up on all Renovate updates (#501) (3b851e1)
+- **deps**: lock file maintenance (#500) (fde38ba)
+- **deps**: update lintro to 0.184.0 (minor) (#341) (35862aa)
+- **deps**: lock file maintenance (#498) (7d8e76e)
+- **deps**: update python:3.15-slim docker digest to 08a4c22 (#497) (fd84644)
+- **deps**: update python:3.15-slim docker digest to 63bb298 (#494) (de38088)
+- **deps**: update python:3.15-slim docker digest to 1c670c3 (#493) (c1a09de)
+- **test**: run the test suite on macOS as well as Linux (#476) (2e682f8)
+- **media**: bound detection timing tests by CPU time (#478) (470e92d)
+
 ## [0.37.21] - 2026-11-23
 
 ### Fixed
