@@ -1,7 +1,7 @@
 """Keep the macOS test leg (#375) complete and without standing.
 
 The leg is a direct job on a GitHub-hosted macOS runner. lgtm-ci's Python test
-reusable cannot run there at v0.119.1 (its aggregate job needs coreutils
+reusable cannot run there at v0.119.2 (its aggregate job needs coreutils
 ``timeout``), and lgtm-ci's harden-runner verify step does not enforce on
 macOS, so egress is not enforced on this job. It therefore holds no secrets
 and only ``contents: read``, persists no checkout credentials, uploads
