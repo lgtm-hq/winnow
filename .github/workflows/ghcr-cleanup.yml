@@ -157,8 +157,8 @@ jobs:
               line="${line:0:512}"
               printf 'verify-harden-runner-agent: agent.log: %s\n' "${line//$unsafe/?}"
               shown=$((shown + 1))
-            done < <(head -c 1048576 -- "$agent_log" 2> /dev/null |
-              grep -aE -m 20 "^${stamp}(Error .*|Reverted changes)\$") 2> /dev/null
+            done < <(grep -aE -m 20 "^${stamp}(Error .*|Reverted changes)\$" \
+              < <(head -c 1048576 -- "$agent_log" 2> /dev/null)) 2> /dev/null
             if ((shown == 0)); then
               echo "agent.log has no agent start-up error line"
             fi
@@ -496,7 +496,7 @@ jobs:
     needs: [check-package]
     if: needs.check-package.outputs.exists == 'true'
     # yamllint disable-line rule:line-length
-    uses: lgtm-hq/lgtm-ci/.github/workflows/reusable-ghcr-cleanup.yml@0c373f1252e0fe23a1e119df639b51d63b02b7d8 # v0.116.3
+    uses: lgtm-hq/lgtm-ci/.github/workflows/reusable-ghcr-cleanup.yml@f036fe81da14f3171288374521514051fe78ea67 # v0.119.1
     permissions:
       contents: read # checkout repo and lgtm-ci tooling sparse checkout
       packages: write # delete untagged GHCR package versions via Packages API
@@ -505,7 +505,7 @@ jobs:
       min-age-days: >-
         ${{ github.event_name != 'workflow_dispatch' && 7 || inputs.min_age_days }}
       dry-run: ${{ inputs.dry_run == true }}
-      tooling-ref: '0c373f1252e0fe23a1e119df639b51d63b02b7d8' # v0.116.3
+      tooling-ref: 'f036fe81da14f3171288374521514051fe78ea67' # v0.119.1
       egress-policy: block
       # Pair this workflow with the reusable's github-tooling baseline. In
       # replace mode, egress-preset is documentation/pairing only: the
@@ -541,7 +541,7 @@ jobs:
       && github.ref == 'refs/heads/main'
       && (github.event_name == 'push' || github.event_name == 'schedule')
     # yamllint disable-line rule:line-length
-    uses: lgtm-hq/lgtm-ci/.github/workflows/reusable-main-failure-notifier.yml@0c373f1252e0fe23a1e119df639b51d63b02b7d8 # v0.116.3
+    uses: lgtm-hq/lgtm-ci/.github/workflows/reusable-main-failure-notifier.yml@f036fe81da14f3171288374521514051fe78ea67 # v0.119.1
     permissions:
       # read: list the run's jobs and steps for the issue body
       actions: read
