@@ -63,7 +63,7 @@ _CONDITION = (
 )
 # Exactly the scopes the pinned reusable's job requests.
 _PERMISSIONS = {"actions": "write", "checks": "read", "contents": "read"}
-# Inputs the pinned reusable (lgtm-ci v0.119.2) declares. Kept here so a typo
+# Inputs the pinned reusable (lgtm-ci v0.120.0) declares. Kept here so a typo
 # or an input removed upstream fails a test rather than the run at startup.
 _DECLARED_INPUTS = frozenset(
     {

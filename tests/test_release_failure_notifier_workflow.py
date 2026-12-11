@@ -44,7 +44,7 @@ _CONDITION = (
     " && !startsWith(github.ref_name, 'actions-v')"
 )
 _PERMISSIONS = {"actions": "read", "contents": "read", "issues": "write"}
-# Every input the reusable declares at the pinned lgtm-ci release (v0.119.2).
+# Every input the reusable declares at the pinned lgtm-ci release (v0.120.0).
 _DECLARED_INPUTS = {
     "workflow-key",
     "tag",

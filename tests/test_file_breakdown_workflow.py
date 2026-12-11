@@ -24,7 +24,7 @@ _REUSABLE = re.compile(
 )
 _DEFAULT_PR_TYPES = ["opened", "synchronize", "reopened"]
 _SAME_REPO = "github.event.pull_request.head.repo.full_name == github.repository"
-# Inputs reusable-publish-file-breakdown.yml declares in lgtm-ci v0.119.2, read
+# Inputs reusable-publish-file-breakdown.yml declares in lgtm-ci v0.120.0, read
 # from the released workflow file. A caller passing anything else would fail
 # to start, so this list only grows when the pin is bumped and checked.
 _BREAKDOWN_INPUTS = frozenset(
@@ -47,7 +47,7 @@ _BREAKDOWN_INPUTS = frozenset(
     }
 )
 # Reusables that declare comment-history and comment-history-limit in lgtm-ci
-# v0.119.2. Others, such as reusable-semantic-pr-title.yml, do not.
+# v0.120.0. Others, such as reusable-semantic-pr-title.yml, do not.
 _DECLARE_HISTORY = frozenset(
     {
         "reusable-publish-file-breakdown.yml",
