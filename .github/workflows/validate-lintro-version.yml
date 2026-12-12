@@ -41,7 +41,7 @@ jobs:
       # Caller repos must pass lintro-image; resolve-lintro-image.sh defaults to
       # lgtm-ci-owned paths that do not exist in consumer repositories.
       # yamllint disable-line rule:line-length
-      lintro-image: ghcr.io/lgtm-hq/py-lintro@sha256:0fd001abab0ff4bf9c3eeee1be6916262583e7eae7f9aac49ce71cb15a6216cb # 0.186.1
+      lintro-image: ghcr.io/lgtm-hq/py-lintro@sha256:4cec1f74aef1a1881211a83a01b7c5c5ec3b51237d877adc5f530961efab8e46 # 0.187.0
       egress-policy: block
       egress-preset: quality
     permissions:
