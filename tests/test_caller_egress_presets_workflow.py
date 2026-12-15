@@ -35,9 +35,9 @@ _REUSABLE = re.compile(
     r"^lgtm-hq/lgtm-ci/\.github/workflows/(?P<name>[^@]+)@(?P<pin>\S+)",
     re.IGNORECASE,
 )
-# The lgtm-ci commit the table below was read from: v0.120.0. Every caller
+# The lgtm-ci commit the table below was read from: v0.124.0. Every caller
 # must pin it, so moving the pin means reading the table again.
-_LGTM_CI_COMMIT = "3323bedd7965d9e7bf5f3867d6a5ceca45534129"
+_LGTM_CI_COMMIT = "5d9a24564b57557c47b030562d49eb300c2c9894"
 
 
 @dataclass(frozen=True)
@@ -70,9 +70,9 @@ _TABLE = {
     "reusable-auto-rerun-on-infra-failure.yml": _presets("github-results"),
     "reusable-build-python-dist.yml": _presets("python-dist"),
     "reusable-codeql.yml": _presets("github-tooling"),
-    "reusable-dependency-review.yml": _presets("github-tooling"),
+    "reusable-dependency-review.yml": _presets("dependency-review", "github-tooling"),
     "reusable-docker.yml": _presets("docker"),
-    "reusable-ghcr-cleanup.yml": _presets("github-tooling"),
+    "reusable-ghcr-cleanup.yml": _presets("ghcr-cleanup", "github-tooling"),
     "reusable-github-release.yml": _presets("github-tooling"),
     "reusable-main-failure-notifier.yml": _presets("github-minimal"),
     "reusable-pr-auto-assign.yml": _presets("github-tooling"),
