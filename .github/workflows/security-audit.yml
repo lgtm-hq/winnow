@@ -22,13 +22,13 @@ concurrency:
 jobs:
   security-audit:
     # yamllint disable-line rule:line-length
-    uses: lgtm-hq/lgtm-ci/.github/workflows/reusable-security-audit.yml@3323bedd7965d9e7bf5f3867d6a5ceca45534129 # v0.120.0
+    uses: lgtm-hq/lgtm-ci/.github/workflows/reusable-security-audit.yml@5d9a24564b57557c47b030562d49eb300c2c9894 # v0.124.0
     with:
-      tooling-ref: '3323bedd7965d9e7bf5f3867d6a5ceca45534129' # v0.120.0
+      tooling-ref: '5d9a24564b57557c47b030562d49eb300c2c9894' # v0.124.0
       # Org ruleset (checks-winnow): security-audit / 🔐 Security Audit
       job-name: '🔐 Security Audit'
       # yamllint disable-line rule:line-length
-      lintro-image: ghcr.io/lgtm-hq/py-lintro@sha256:ba8596d842dc6f934026c8b94a43cbec11ee8ff5617845bec2364111d4c6eddf # 0.188.2
+      lintro-image: ghcr.io/lgtm-hq/py-lintro@sha256:1d27b330367ba6c8e4405726a0b852383fddcefad90b56b77ca57a760ec373f6 # 0.189.0
       runner-image: ubuntu-26.04
       upload-comment-artifact: ${{ github.event_name == 'pull_request' }}
       egress-policy: block
@@ -46,12 +46,12 @@ jobs:
       github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository
     # yamllint disable-line rule:line-length
-    uses: lgtm-hq/lgtm-ci/.github/workflows/reusable-publish-security-audit-comment.yml@3323bedd7965d9e7bf5f3867d6a5ceca45534129 # v0.120.0
+    uses: lgtm-hq/lgtm-ci/.github/workflows/reusable-publish-security-audit-comment.yml@5d9a24564b57557c47b030562d49eb300c2c9894 # v0.124.0
     with:
       # Keep up to three earlier runs under "Previous runs" (lgtm-ci #1346).
       comment-history: true
       comment-history-limit: 3
-      tooling-ref: '3323bedd7965d9e7bf5f3867d6a5ceca45534129' # v0.120.0
+      tooling-ref: '5d9a24564b57557c47b030562d49eb300c2c9894' # v0.124.0
       egress-policy: block
     permissions:
       # read: checkout repository for comment generation
@@ -73,7 +73,7 @@ jobs:
       && github.ref == 'refs/heads/main'
       && (github.event_name == 'push' || github.event_name == 'schedule')
     # yamllint disable-line rule:line-length
-    uses: lgtm-hq/lgtm-ci/.github/workflows/reusable-main-failure-notifier.yml@3323bedd7965d9e7bf5f3867d6a5ceca45534129 # v0.120.0
+    uses: lgtm-hq/lgtm-ci/.github/workflows/reusable-main-failure-notifier.yml@5d9a24564b57557c47b030562d49eb300c2c9894 # v0.124.0
     permissions:
       # read: list the run's jobs and steps for the issue body
       actions: read

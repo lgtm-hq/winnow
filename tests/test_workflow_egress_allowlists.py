@@ -48,14 +48,28 @@ _KNOWN_DEAD_NAMES = {"upload.test.pypi.org", "actions.githubusercontent.com"}
 #                      and no tag build from v0.37.15 to v0.37.19 called it.
 _RETIRED_NAMES = {"test.pypi.org", "sigstore-tuf-root.storage.googleapis.com"}
 
-# The lgtm-ci commit the preset hosts below were read from: v0.120.0. Every
+# The lgtm-ci commit the preset hosts below were read from: v0.124.0. Every
 # call must pin it, so moving the pin means reading the hosts again.
-_LGTM_CI_COMMIT = "3323bedd7965d9e7bf5f3867d6a5ceca45534129"
+_LGTM_CI_COMMIT = "5d9a24564b57557c47b030562d49eb300c2c9894"
 # Hosts of the presets winnow's reusable calls name, printed by
 # ``egress_preset_endpoints <preset>`` from lgtm-ci's
 # scripts/ci/lib/egress/presets.sh at ``_LGTM_CI_COMMIT``. None of these
 # presets adds GitHub's results storage hosts.
 _PRESET_HOSTS: dict[str, frozenset[str]] = {
+    "dependency-review": frozenset(
+        {
+            "github.com:443",
+            "api.github.com:443",
+            "codeload.github.com:443",
+            "objects.githubusercontent.com:443",
+            "raw.githubusercontent.com:443",
+            "release-assets.githubusercontent.com:443",
+            "uploads.github.com:443",
+            "pipelines.actions.githubusercontent.com:443",
+            "api.securityscorecards.dev:443",
+            "api.deps.dev:443",
+        },
+    ),
     "docker": frozenset(
         {
             "github.com:443",
@@ -124,6 +138,9 @@ _PRESET_HOSTS: dict[str, frozenset[str]] = {
             "timestamp.sigstore.dev:443",
             "tuf-repo-cdn.sigstore.dev:443",
             "oauth2.sigstore.dev:443",
+            "token.actions.githubusercontent.com:443",
+            "fulcio.githubapp.com:443",
+            "timestamp.githubapp.com:443",
         },
     ),
     "scorecard": frozenset(
@@ -150,9 +167,6 @@ _REPLACEMENT_LISTS = {
         "github-tooling plus ghcr.io and pkg-containers.githubusercontent.com"
         " would add release-assets.githubusercontent.com"
     ),
-    "dependency-review.yml/dependency-review": (
-        "github-tooling, its only accepted preset, would add uploads.github.com"
-    ),
 }
 
 # Hosts each call that uses its preset must still be able to reach, wherever
@@ -160,6 +174,10 @@ _REPLACEMENT_LISTS = {
 # allow-listed hosts the job called in the runs named, read from
 # harden-runner's "endpoint called" lines, plus any host named with its reason.
 _REQUIRED_HOSTS = {
+    # Dependency review looks up Scorecard results and package repositories.
+    "dependency-review.yml/dependency-review": frozenset(
+        {"api.github.com:443", "api.securityscorecards.dev:443", "api.deps.dev:443"},
+    ),
     # Main run 45247360714 and v0.37.19 tag run 45228316468. Also, as before
     # #465: Docker Hub serves some image layers from the S3 host, and without
     # it the BuildKit pull times out on a blocked connection (#419); the two
