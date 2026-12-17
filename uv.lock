@@ -635,7 +635,7 @@ wheels = [
 
 [[package]]
 name = "lintro"
-version = "0.189.0"
+version = "0.190.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "click" },
@@ -649,11 +649,12 @@ dependencies = [
     { name = "pyyaml" },
     { name = "rich" },
     { name = "tabulate" },
+    { name = "tomlkit" },
     { name = "watchdog" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/78/56/672ad4431da67bdbf61cbd5c971f8197472bb0be7c4727f7e91d3f2198b0/lintro-0.189.0.tar.gz", hash = "sha256:5d544224c904b533ec95f2e2277d14c8c92bbc776fbe9d0197272844e341d662", size = 3522384, upload-time = "2026-12-12T11:47:52.908Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a0/5b/ccee617d4a5596c0caf6a2cd7dc608ec84b17d4764da9deaeaf6ce4a1fc2/lintro-0.190.0.tar.gz", hash = "sha256:3d0b0fc3a6e0c935c0a0d64d217959d2843f2526de58ba653be2e34160e2d83b", size = 3761558, upload-time = "2026-12-16T10:32:48.883Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/74/5c/15aabf61212080c6b172653e4db4d3b5c5d8382bf2319042e163841c7a6b/lintro-0.189.0-py3-none-any.whl", hash = "sha256:cee59e168d3de47f139ec1492b5321693f8cf7f49bca79e1561eb73f585e4554", size = 2493018, upload-time = "2026-12-12T11:47:49.687Z" },
+    { url = "https://files.pythonhosted.org/packages/75/55/876ec4afdd5f1b7b07810d3ff7b9d535c840a077687f59b0aa0f022eb9b0/lintro-0.190.0-py3-none-any.whl", hash = "sha256:fc555da79ed6487754d8a1d1cf43ed2db9bd64c47df6a23b32395680ce13ae29", size = 2720051, upload-time = "2026-12-16T10:32:46.839Z" },
 ]
 
 [[package]]
@@ -1883,6 +1884,15 @@ wheels = [
 ]
 
 [[package]]
+name = "tomlkit"
+version = "0.15.3"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/c9/85/4a7c68111c057a6498f5bc721ef93b388b420bb31d7020759f18a5f0c2ec/tomlkit-0.15.3.tar.gz", hash = "sha256:b3c3020ec1a4bd469d12e31fb4da938e7f6ba758cdbec3fd9047db63120eaf81", size = 204435, upload-time = "2026-11-24T07:21:10.422Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/c3/49/6b0a22e69c844c0b18cb66c206bdd791693d0cf845badc5f84e6448f2192/tomlkit-0.15.3-py3-none-any.whl", hash = "sha256:a83ce6de3b648e68dd9b50aabadad749ba823eb58b1d026f3c0a283c4767a9c1", size = 55467, upload-time = "2026-11-24T07:21:11.239Z" },
+]
+
+[[package]]
 name = "typing-extensions"
 version = "4.16.0"
 source = { registry = "https://pypi.org/simple" }
@@ -2023,7 +2033,7 @@ dev = [
     { name = "bandit", specifier = ">=1.9.4" },
     { name = "black", specifier = ">=26.10.1" },
     { name = "hypothesis", specifier = ">=6.170.17" },
-    { name = "lintro", specifier = "==0.189.0" },
+    { name = "lintro", specifier = "==0.190.0" },
     { name = "mypy", specifier = ">=2.4.1" },
     { name = "pydoclint", specifier = ">=0.12.0" },
     { name = "pytest", specifier = ">=9.2.0" },
