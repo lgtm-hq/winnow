@@ -635,7 +635,7 @@ wheels = [
 
 [[package]]
 name = "lintro"
-version = "0.191.0"
+version = "0.192.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "click" },
@@ -652,9 +652,9 @@ dependencies = [
     { name = "tomlkit" },
     { name = "watchdog" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/95/75/55eeb966a53d4b487cb6e2edd12c4c178a33e3bbaef9072c17c92484fe36/lintro-0.191.0.tar.gz", hash = "sha256:b10a1fe96bec2acd41fc7a05a0c11f6a3392138e9a6195a146fca7d7494fcf30", size = 3759842, upload-time = "2026-12-21T08:27:16.472Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ed/52/f8aab34c8c5f965232c0f6cc9f061d4f13c3fe02c0b4235a5148308b8033/lintro-0.192.0.tar.gz", hash = "sha256:823c5c24a194a0d95e73d703eb09fea5019117387810dee883898705af5a35d2", size = 3809929, upload-time = "2026-12-21T20:01:35.57Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a0/71/ddf74e74fba194e5c6b1fc189e9bb4a4a07b896ba7260e4766c99779f117/lintro-0.191.0-py3-none-any.whl", hash = "sha256:01ab811d54d0bb47097a4380115f49377c7c4034bdf4402e1497feec222857a1", size = 2724161, upload-time = "2026-12-21T08:27:14.415Z" },
+    { url = "https://files.pythonhosted.org/packages/b2/64/dc750edef9d4914103271b4baa1ee76b28aab3ec4ab897bb86abfeed2804/lintro-0.192.0-py3-none-any.whl", hash = "sha256:fab89bdabd6cf0cdd5efcc90a1b03a22785b5e25af1abf888fc6abc7b1aeb499", size = 2775119, upload-time = "2026-12-21T20:01:33.012Z" },
 ]
 
 [[package]]
@@ -2033,7 +2033,7 @@ dev = [
     { name = "bandit", specifier = ">=1.9.4" },
     { name = "black", specifier = ">=26.10.1" },
     { name = "hypothesis", specifier = ">=6.170.17" },
-    { name = "lintro", specifier = "==0.191.0" },
+    { name = "lintro", specifier = "==0.192.0" },
     { name = "mypy", specifier = ">=2.4.1" },
     { name = "pydoclint", specifier = ">=0.12.0" },
     { name = "pytest", specifier = ">=9.2.0" },
