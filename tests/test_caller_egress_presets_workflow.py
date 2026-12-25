@@ -37,7 +37,7 @@ _REUSABLE = re.compile(
 )
 # The lgtm-ci commit the table below was read from: v0.125.0. Every caller
 # must pin it, so moving the pin means reading the table again.
-_LGTM_CI_COMMIT = "9f2b1698caade148e31967969a008b96983196cf"
+_LGTM_CI_COMMIT = "8d6dc31553fa69547ebc264fcf3def11d83ab334"
 
 
 @dataclass(frozen=True)
@@ -87,7 +87,7 @@ _TABLE = {
         "release-version-pr",
         "github-minimal",
     ),
-    "reusable-sbom.yml": _presets("sbom"),
+    "reusable-sbom.yml": _presets("sbom", "sbom-private"),
     "reusable-scorecards.yml": _presets("scorecard"),
     "reusable-security-audit.yml": _presets("quality"),
     "reusable-semantic-pr-title.yml": _presets("github-minimal"),
