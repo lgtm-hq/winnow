@@ -163,3 +163,7 @@ module = [
   "tests.security.test_path_validator_properties",
 ]
 disallow_untyped_decorators = false
+
+# Pillow ImageMath crash with no patched release; see .osv-scanner.toml.
+[tool.lintro.pip_audit]
+ignore_vulns = ["CVE-2026-137940", "GHSA-rr9w-vmjp-9cg9"]
