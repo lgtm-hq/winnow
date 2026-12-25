@@ -28,7 +28,7 @@ jobs:
       # Org ruleset (checks-winnow): security-audit / 🔐 Security Audit
       job-name: '🔐 Security Audit'
       # yamllint disable-line rule:line-length
-      lintro-image: ghcr.io/lgtm-hq/py-lintro@sha256:cb2f3bc983534f767d6871ae5b8d33ba735808a6780fc786850a5172d13bb7f3 # 0.192.0
+      lintro-image: ghcr.io/lgtm-hq/py-lintro@sha256:3e7b69fb52fd7a52a594c4fda0546e08d653d645a39cff0a283aea5afc8116af # 0.193.0
       runner-image: ubuntu-26.04
       upload-comment-artifact: ${{ github.event_name == 'pull_request' }}
       egress-policy: block
