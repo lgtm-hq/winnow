@@ -1,2 +1,10 @@
 # OSV-Scanner configuration for winnow.
 # Add suppressions here only when upstream fixes are unavailable and risk is accepted.
+
+# GHSA-rr9w-vmjp-9cg9 (published 2026-12-22) affects every Pillow release
+# through 13.0.0, the latest. The fix (python-pillow/Pillow#10641) is merged
+# but not released. winnow never imports PIL.ImageMath, where the crash is.
+[[IgnoredVulns]]
+id = "GHSA-rr9w-vmjp-9cg9"
+ignoreUntil = 2027-01-22
+reason = "pillow@13.0.0 (alias CVE-2026-137940, also ignored by pip-audit): crash in ImageMath integer divide and modulo; no patched release exists and winnow never imports ImageMath."
