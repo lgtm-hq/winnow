@@ -48,7 +48,7 @@ _KNOWN_DEAD_NAMES = {"upload.test.pypi.org", "actions.githubusercontent.com"}
 #                      and no tag build from v0.37.15 to v0.37.19 called it.
 _RETIRED_NAMES = {"test.pypi.org", "sigstore-tuf-root.storage.googleapis.com"}
 
-# The lgtm-ci commit the preset hosts below were read from: v0.125.0. Every
+# The lgtm-ci commit the preset hosts below were read from: v0.129.0. Every
 # call must pin it, so moving the pin means reading the hosts again.
 _LGTM_CI_COMMIT = "8d6dc31553fa69547ebc264fcf3def11d83ab334"
 # Hosts of the presets winnow's reusable calls name, printed by
