@@ -22,9 +22,9 @@ concurrency:
 jobs:
   security-audit:
     # yamllint disable-line rule:line-length
-    uses: lgtm-hq/lgtm-ci/.github/workflows/reusable-security-audit.yml@8d6dc31553fa69547ebc264fcf3def11d83ab334 # v0.129.0
+    uses: lgtm-hq/lgtm-ci/.github/workflows/reusable-security-audit.yml@4439696a7ea1f0f226e44e427e6de5471ccff0f5 # v0.130.0
     with:
-      tooling-ref: '8d6dc31553fa69547ebc264fcf3def11d83ab334' # v0.129.0
+      tooling-ref: '4439696a7ea1f0f226e44e427e6de5471ccff0f5' # v0.130.0
       # Org ruleset (checks-winnow): security-audit / 🔐 Security Audit
       job-name: '🔐 Security Audit'
       # yamllint disable-line rule:line-length
@@ -46,12 +46,12 @@ jobs:
       github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository
     # yamllint disable-line rule:line-length
-    uses: lgtm-hq/lgtm-ci/.github/workflows/reusable-publish-security-audit-comment.yml@8d6dc31553fa69547ebc264fcf3def11d83ab334 # v0.129.0
+    uses: lgtm-hq/lgtm-ci/.github/workflows/reusable-publish-security-audit-comment.yml@4439696a7ea1f0f226e44e427e6de5471ccff0f5 # v0.130.0
     with:
       # Keep up to three earlier runs under "Previous runs" (lgtm-ci #1346).
       comment-history: true
       comment-history-limit: 3
-      tooling-ref: '8d6dc31553fa69547ebc264fcf3def11d83ab334' # v0.129.0
+      tooling-ref: '4439696a7ea1f0f226e44e427e6de5471ccff0f5' # v0.130.0
       egress-policy: block
     permissions:
       # read: checkout repository for comment generation
@@ -73,7 +73,7 @@ jobs:
       && github.ref == 'refs/heads/main'
       && (github.event_name == 'push' || github.event_name == 'schedule')
     # yamllint disable-line rule:line-length
-    uses: lgtm-hq/lgtm-ci/.github/workflows/reusable-main-failure-notifier.yml@8d6dc31553fa69547ebc264fcf3def11d83ab334 # v0.129.0
+    uses: lgtm-hq/lgtm-ci/.github/workflows/reusable-main-failure-notifier.yml@4439696a7ea1f0f226e44e427e6de5471ccff0f5 # v0.130.0
     permissions:
       # read: list the run's jobs and steps for the issue body
       actions: read
