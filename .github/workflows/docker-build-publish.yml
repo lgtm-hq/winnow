@@ -27,7 +27,7 @@ jobs:
   docker:
     name: 🐳 Docker Image
     # yamllint disable-line rule:line-length
-    uses: lgtm-hq/lgtm-ci/.github/workflows/reusable-docker.yml@8d6dc31553fa69547ebc264fcf3def11d83ab334 # v0.129.0
+    uses: lgtm-hq/lgtm-ci/.github/workflows/reusable-docker.yml@0264c52ec2482138b16cc3238d5f42d280cb3b65 # v0.130.1
     permissions:
       # read: the nested SARIF-uploading job requests actions: read
       # (upload-sarif looks up the workflow run via the Actions API;
@@ -61,7 +61,7 @@ jobs:
       provenance: true
       sbom: true
       cosign-sign: true
-      tooling-ref: '8d6dc31553fa69547ebc264fcf3def11d83ab334' # v0.129.0
+      tooling-ref: '0264c52ec2482138b16cc3238d5f42d280cb3b65' # v0.130.1
       egress-policy: block
       # The docker preset plus the hosts below: the same 29 hosts as the old
       # hand-written list (#465).
@@ -97,7 +97,7 @@ jobs:
       && github.ref == 'refs/heads/main'
       && (github.event_name == 'push' || github.event_name == 'schedule')
     # yamllint disable-line rule:line-length
-    uses: lgtm-hq/lgtm-ci/.github/workflows/reusable-main-failure-notifier.yml@8d6dc31553fa69547ebc264fcf3def11d83ab334 # v0.129.0
+    uses: lgtm-hq/lgtm-ci/.github/workflows/reusable-main-failure-notifier.yml@0264c52ec2482138b16cc3238d5f42d280cb3b65 # v0.130.1
     permissions:
       # read: list the run's jobs and steps for the issue body
       actions: read
