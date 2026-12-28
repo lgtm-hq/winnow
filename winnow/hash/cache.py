@@ -23,6 +23,9 @@ What a lookup cannot notice, provided size and modification time are also as bef
   pass on the real one. On Windows Python reports the creation time in its place. An
   edit in place that restores the modification time goes unnoticed there. Replacing
   the file is noticed where that gives it another inode or creation time.
+- **A folder swapped during the read.** The file is read by its resolved path. If a
+  folder on that path is replaced while the file is read and put back before the
+  second check, the hash may be that of another file.
 - **Late or bypassed metadata.** A write through a memory map or by another computer
   on a network share may show up in the metadata later, and a write to the disk
   beneath the file system never does.
