@@ -9,7 +9,7 @@ from typing import Final
 import pytest
 from assertpy import assert_that
 from loguru import logger
-from PIL import ExifTags, Image, ImageChops, ImageOps
+from PIL import ExifTags, Image, ImageChops, ImageOps, PngImagePlugin
 
 from tests.hash.orientation_support import (
     ORIENTATION_TAG,
@@ -41,7 +41,7 @@ def _mean_error(first: Image.Image, second: Image.Image) -> float:
     assert_that(first.size).is_equal_to(second.size)
     difference = ImageChops.difference(first.convert("RGB"), second.convert("RGB"))
     histogram = difference.histogram()
-    total = sum(count * (index % 256) for index, count in enumerate(histogram))
+    total: int = sum(count * (index % 256) for index, count in enumerate(histogram))
     return total / (first.width * first.height * 3)
 
 
@@ -106,6 +106,28 @@ def test_every_orientation_normalizes_to_the_upright_pixels(
     assert_that(displayed.tobytes()).is_equal_to(upright.tobytes())
     assert_that(status.value).is_equal_to(f"applied:{orientation}")
     assert_that(hasher.hash_file(path)).is_equal_to(hasher.hash(upright))
+
+
+@pytest.mark.parametrize("compression", ["raw", "tiff_lzw"])
+@pytest.mark.parametrize("orientation", _ORIENTATIONS)
+def test_every_orientation_is_applied_once_to_a_tiff(
+    tmp_path: Path,
+    orientation: int,
+    compression: str,
+) -> None:
+    """A TIFF is turned by its reader, mirrored forms included, and not again."""
+    upright = upright_picture()
+    path = tmp_path / "stored.tiff"
+    store_with_orientation(upright, orientation).save(
+        path,
+        exif=orientation_exif(orientation),
+        compression=compression,
+    )
+
+    displayed, _ = _open_normalized(path)
+
+    assert_that(displayed.size).is_equal_to(upright.size)
+    assert_that(displayed.tobytes()).is_equal_to(upright.tobytes())
 
 
 @pytest.mark.parametrize("orientation", range(2, 9))
@@ -261,6 +283,57 @@ def test_unreadable_exif_still_hashes_the_stored_pixels(exif: bytes) -> None:
 
     assert_that(status).is_equal_to(OrientationStatus.INVALID)
     assert_that(ImageHasher().hash(damaged)).is_equal_to(ImageHasher().hash(picture))
+
+
+def test_unreadable_exif_is_reported_every_time() -> None:
+    """A failed read is not remembered as a picture without EXIF."""
+    damaged = upright_picture()
+    damaged.info["exif"] = b"Exif\x00\x00MM"
+
+    statuses = [normalize_orientation(damaged).orientation for _ in range(2)]
+
+    assert_that(statuses).is_equal_to([OrientationStatus.INVALID] * 2)
+
+
+def test_truncated_exif_in_a_jpeg_is_reported(tmp_path: Path) -> None:
+    """A JPEG whose EXIF stops inside its header is invalid, not untagged."""
+    path = tmp_path / "damaged.jpg"
+    upright_picture().save(path, exif=b"Exif\x00\x00MM")
+
+    _, status = _open_normalized(path)
+
+    assert_that(status).is_equal_to(OrientationStatus.INVALID)
+
+
+@pytest.mark.parametrize("suffix", [".jpg", ".png", ".webp"])
+@pytest.mark.parametrize(
+    "attribute",
+    ['"60"', "'6'", '"6"'],
+    ids=["two_digits", "single_quotes", "double_quotes"],
+)
+def test_orientation_only_in_xmp_is_ignored(
+    tmp_path: Path,
+    suffix: str,
+    attribute: str,
+) -> None:
+    """XMP never turns a picture, however the attribute is written."""
+    path = tmp_path / f"xmp{suffix}"
+    xmp = f"<x tiff:Orientation={attribute}/>".encode()
+    if suffix == ".png":
+        chunks = PngImagePlugin.PngInfo()
+        chunks.add_itxt("XML:com.adobe.xmp", xmp.decode())
+        upright_picture().save(path, pnginfo=chunks)
+    else:
+        upright_picture().save(path, quality=95, xmp=xmp)
+    with Image.open(path) as image:
+        assert_that(image.info.keys() & {"xmp", "XML:com.adobe.xmp"}).is_not_empty()
+
+    displayed, status = _open_normalized(path)
+
+    assert_that(status).is_equal_to(OrientationStatus.ABSENT)
+    assert_that(_mean_error(displayed, upright_picture())).is_less_than(
+        _LOSSY_MEAN_ERROR,
+    )
 
 
 def test_unwritable_exif_entry_does_not_stop_the_rotation() -> None:

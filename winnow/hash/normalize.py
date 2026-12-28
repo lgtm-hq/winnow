@@ -19,7 +19,7 @@ from enum import StrEnum
 from typing import Final
 
 from loguru import logger
-from PIL import ExifTags, Image, ImageOps
+from PIL import ExifTags, Image, TiffImagePlugin
 
 HASH_PROFILE_ID: Final[str] = "orientation"
 """Name of the preprocessing applied before a perceptual hash."""
@@ -28,12 +28,8 @@ HASH_PROFILE_VERSION: Final[int] = 1
 """Version of what :data:`HASH_PROFILE_ID` does to pixels."""
 
 _ORIENTATION_TAG: Final[int] = ExifTags.Base.Orientation.value
-_ORIENTATION_INFO_KEYS: Final[tuple[str, ...]] = (
-    "exif",
-    "Raw profile type exif",
-    "XML:com.adobe.xmp",
-    "xmp",
-)
+_EXIF_INFO_KEYS: Final[tuple[str, ...]] = ("exif", "Raw profile type exif")
+_XMP_INFO_KEYS: Final[tuple[str, ...]] = ("XML:com.adobe.xmp", "xmp")
 _EXIF_READ_ERRORS: Final[tuple[type[Exception], ...]] = (
     OSError,
     ValueError,
@@ -62,6 +58,15 @@ class OrientationStatus(StrEnum):
 _APPLIED: Final[dict[int, OrientationStatus]] = {
     value: OrientationStatus(f"applied:{value}") for value in range(1, 9)
 }
+_DISPLAY_TRANSPOSE: Final[dict[int, Image.Transpose]] = {
+    2: Image.Transpose.FLIP_LEFT_RIGHT,
+    3: Image.Transpose.ROTATE_180,
+    4: Image.Transpose.FLIP_TOP_BOTTOM,
+    5: Image.Transpose.TRANSPOSE,
+    6: Image.Transpose.ROTATE_270,
+    7: Image.Transpose.TRANSVERSE,
+    8: Image.Transpose.ROTATE_90,
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,9 +91,11 @@ def normalize_orientation(image: Image.Image) -> NormalizedImage:
 
     The tag is read after the pixels are loaded, because some decoders (TIFF, and
     HEIC container rotation) rotate while loading and then clear it. That way it is
-    applied exactly once for every format. An Orientation outside 1 to 8, or EXIF
-    that cannot be read, is logged as a warning and the pixels are kept as stored.
-    Samples are only moved, never resampled or converted.
+    applied exactly once for every format. Only EXIF counts here: an orientation
+    that is present in XMP alone is ignored. (Pillow's own TIFF reader applies one
+    while loading.) An Orientation outside 1 to 8, or EXIF that cannot be read, is
+    logged as a warning and the pixels are kept as stored. Samples are only moved,
+    never resampled or converted.
 
     Args:
         image: Pillow image, with its file still open if it is not loaded yet. The
@@ -99,18 +106,22 @@ def normalize_orientation(image: Image.Image) -> NormalizedImage:
     """
     image.load()
     orientation = _read_orientation(image)
-    upright = image.copy()
-    for key in _ORIENTATION_INFO_KEYS:
+    transpose = (
+        None
+        if isinstance(orientation, OrientationStatus)
+        else _DISPLAY_TRANSPOSE.get(orientation)
+    )
+    upright = image.copy() if transpose is None else image.transpose(transpose)
+    for key in (*_EXIF_INFO_KEYS, *_XMP_INFO_KEYS):
         upright.info.pop(key, None)
-    if isinstance(orientation, OrientationStatus):
-        return NormalizedImage(image=upright, orientation=orientation)
-
-    # Only the tag goes back on the copy: Pillow rewrites whatever EXIF it finds
-    # after transposing, and fails on damaged entries that do not matter here.
-    upright.getexif()[_ORIENTATION_TAG] = orientation
-    ImageOps.exif_transpose(upright, in_place=True)
-    upright.getexif().clear()
-    return NormalizedImage(image=upright, orientation=_APPLIED[orientation])
+    return NormalizedImage(
+        image=upright,
+        orientation=(
+            orientation
+            if isinstance(orientation, OrientationStatus)
+            else _APPLIED[orientation]
+        ),
+    )
 
 
 def _read_orientation(image: Image.Image) -> int | OrientationStatus:
@@ -124,7 +135,7 @@ def _read_orientation(image: Image.Image) -> int | OrientationStatus:
     """
     source = getattr(image, "filename", "") or "in-memory image"
     try:
-        value = image.getexif().get(_ORIENTATION_TAG)
+        value = _pending_exif(image).get(_ORIENTATION_TAG)
     except _EXIF_READ_ERRORS as error:
         logger.warning("unreadable EXIF in {}, not rotating: {}", source, error)
         return OrientationStatus.INVALID
@@ -138,6 +149,29 @@ def _read_orientation(image: Image.Image) -> int | OrientationStatus:
         source,
     )
     return OrientationStatus.INVALID
+
+
+def _pending_exif(image: Image.Image) -> Image.Exif:
+    """Read the EXIF of a loaded image without its XMP and without side effects.
+
+    ``Image.getexif`` falls back to a loose search in XMP, which reads ``60`` as 6,
+    and remembers a failed read as empty EXIF. Reading through a stand-in that
+    carries only the EXIF avoids both. A TIFF keeps its tags in the file, and its
+    reader has already used up any XMP orientation while loading.
+
+    Args:
+        image: Loaded Pillow image.
+
+    Returns:
+        The EXIF, empty when there is none.
+    """
+    if isinstance(image, TiffImagePlugin.TiffImageFile):
+        return image.getexif()
+    stand_in = Image.new(mode="1", size=(1, 1))
+    stand_in.info = {
+        key: image.info[key] for key in _EXIF_INFO_KEYS if key in image.info
+    }
+    return stand_in.getexif()
 
 
 __all__ = [
