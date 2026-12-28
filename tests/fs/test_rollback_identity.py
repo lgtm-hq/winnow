@@ -669,6 +669,35 @@ def test_source_returns_when_the_target_drive_is_gone(
     assert_that(set_aside_files(tmp_path)).is_empty()
 
 
+def test_source_returns_when_the_target_drive_cannot_be_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A drive that only gives errors is reported, and the source is back."""
+    source, drive = tmp_path / "x", tmp_path / "drive"
+    source.write_bytes(A)
+    drive.mkdir()
+    split_devices(monkeypatch)
+    real_lstat = Path.lstat
+
+    def failing(path: Path) -> os.stat_result:
+        """Fail for the drive and everything on it."""
+        if drive in (path, *path.parents):
+            raise OSError(errno.EIO, "drive failed", str(path))
+        return real_lstat(path)
+
+    def steps(txn: FileSystemTransaction) -> None:
+        """Move the file to the drive, which then fails."""
+        txn.move(source, drive / "x")
+        monkeypatch.setattr(Path, "lstat", failing)
+
+    transaction = abort_after(steps)
+
+    assert_that(source.read_bytes()).is_equal_to(A)
+    assert_that(transaction.rollback_errors).is_length(1)
+    assert_that(named_paths(transaction)).contains(drive / "x")
+
+
 def test_unknown_volume_capability_keeps_companion_file(
     tmp_path: Path,
     album: Path,

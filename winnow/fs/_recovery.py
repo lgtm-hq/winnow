@@ -54,7 +54,8 @@ Some gaps remain, because no portable call checks an entry and acts on it at onc
 - A foreign entry at the private name of a set-aside one that also got its number
   passes for it.
 - Only the nearest existing folder is checked; moving an original folder into a
-  replaced ancestor is not detected.
+  replaced ancestor is not detected. Neither is an identical copy that replaced a
+  folder inside a staged source: a returned backup is written into it.
 
 The original returns to its public path only after that delete. A program that writes
 to it there has made a normal write to a restored file, even while the rollback is

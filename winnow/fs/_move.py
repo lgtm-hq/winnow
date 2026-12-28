@@ -265,8 +265,9 @@ def _restore_prior_state(
         folders = [(source, staging.source_folder, True)]
         staged = [staging.source_tombstone]
         replaced = staging.destination_tombstone
-        # With nothing left there, as on a drive that is gone, only the source counts.
-        if entry_present(destination) or (replaced and entry_present(replaced)):
+        # Nothing can be done at a target that is gone or cannot be read, as on a
+        # failing drive. That must not keep the source from returning.
+        if entry_identity(destination) or (replaced and entry_identity(replaced)):
             folders.append(
                 (destination, staging.destination_folder, replaced is not None),
             )
