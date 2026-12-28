@@ -13,8 +13,9 @@ from __future__ import annotations
 
 import os
 import stat
+import unicodedata
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePath
 
 _COMPARE_CHUNK_BYTES = 1024 * 1024
@@ -35,11 +36,25 @@ class EntryRecord:
         folder: Location and identity of the folder the entry is in.
         identity: Identity of the entry itself.
         snapshot: Description of the entry and everything beneath it.
+        renumbered: Whether the volume gave the entry another identity when the
+            step renamed it, as exFAT does with an empty file.
     """
 
     folder: Level
     identity: Identity | None
     snapshot: Snapshot | None
+    renumbered: bool = False
+
+    def published_at(self, path: Path) -> EntryRecord:
+        """Note what the rename to its public path did to the entry.
+
+        Args:
+            path: Path the entry was just renamed to.
+
+        Returns:
+            Evidence that also tells whether the identity outlives a rename.
+        """
+        return replace(self, renumbered=entry_identity(path) != self.identity)
 
 
 def entry_present(path: Path) -> bool:
@@ -165,7 +180,26 @@ def same_entry(left: Path, right: Path) -> bool:
         return True
 
 
-def take_snapshot(path: Path, *, strict: bool = False) -> Snapshot | None:
+def plain_name(name: str) -> str:
+    """Return a name in the one form used to look it up.
+
+    A volume may list a name in another case or Unicode form than it was given.
+
+    Args:
+        name: Name of an entry.
+
+    Returns:
+        Form that all spellings of the name have in common.
+    """
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFD", name).casefold())
+
+
+def take_snapshot(
+    path: Path,
+    *,
+    strict: bool = False,
+    known: Iterable[PurePath] = (),
+) -> Snapshot | None:
     """Describe an entry and everything beneath it without reading file bytes.
 
     The default covers kinds, names, raw symlink targets, and file sizes and
@@ -177,11 +211,16 @@ def take_snapshot(path: Path, *, strict: bool = False) -> Snapshot | None:
         path: File, directory, or symlink to describe.
         strict: Also cover inode numbers, change times, and directory times, to
             notice any write between two snapshots of an entry left in place.
+        known: Relative paths whose spelling is used for the same entries.
 
     Returns:
         Description of each entry by relative path, or ``None`` when the path
         itself cannot be inspected.
     """
+    spellings: dict[PurePath, set[str]] = {}
+    for entry in known:
+        if entry != _ROOT:
+            spellings.setdefault(entry.parent, set()).add(entry.name)
     snapshot: Snapshot = {}
     pending = [_ROOT]
     while pending:
@@ -197,6 +236,7 @@ def take_snapshot(path: Path, *, strict: bool = False) -> Snapshot | None:
                 return None
             detail, names = "uninspectable", []
         snapshot[relative] = detail
+        names = _spelled_as(spellings.get(relative, set()), names, path / relative)
         pending.extend(relative / name for name in names)
     return snapshot
 
@@ -217,8 +257,10 @@ def matches_snapshot(
     Returns:
         Whether nothing but the additions and new companion files differs.
     """
-    current = take_snapshot(path)
-    if current is None or expected is None:
+    if expected is None:
+        return False
+    current = take_snapshot(path, known=expected)
+    if current is None:
         return False
     if any(current.get(relative) != detail for relative, detail in expected.items()):
         return False
@@ -258,6 +300,8 @@ def same_content(
                 return False
             if kind == stat.S_IFDIR:
                 names, expected = set(os.listdir(first)), set(os.listdir(second))
+                names = set(_spelled_as(expected, names, first))
+                expected = set(_spelled_as(names, expected, second))
                 if not contained and not all(
                     _is_companion(second / name) for name in expected - names
                 ):
@@ -282,17 +326,40 @@ def _all_added(
 ) -> bool:
     """Return whether extra entries beneath a root are all accounted for.
 
-    They may be additions, parents or contents of those, or companion files.
+    They may be additions, parents of those, or companion files. What lies inside
+    an addition is not accounted for by it.
     """
-    allowed = set(additions)
-    parents = {parent for addition in allowed for parent in addition.parents}
+    allowed = {
+        level
+        for addition in map(_plain_path, additions)
+        for level in (addition, *addition.parents)
+    }
     return all(
-        relative in allowed
-        or relative in parents
-        or not allowed.isdisjoint(relative.parents)
-        or _is_companion(root / relative)
+        _plain_path(relative) in allowed or _is_companion(root / relative)
         for relative in extra
     )
+
+
+def _plain_path(path: PurePath) -> PurePath:
+    """Return a relative path with each of its names in plain form."""
+    return PurePath(*map(plain_name, path.parts))
+
+
+def _spelled_as(known: set[str], listed: Iterable[str], folder: Path) -> list[str]:
+    """Return listed names of a folder, in a known spelling where there is one.
+
+    A listed name takes a known spelling only when the volume finds an entry by
+    that spelling, so names that a volume tells apart stay apart.
+    """
+    listed = set(listed)
+    others = {plain_name(name): name for name in known - listed}
+    if not others:
+        return list(listed)
+    names: list[str] = []
+    for name in listed:
+        spelling = name if name in known else others.get(plain_name(name), name)
+        names.append(spelling if entry_present(folder / spelling) else name)
+    return names
 
 
 def _is_companion(path: Path) -> bool:

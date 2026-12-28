@@ -18,6 +18,7 @@ from tests.fs.rollback_helpers import (
     before_mutation,
     describe_tree,
     file_versions,
+    other_spelling,
     split_devices,
 )
 from winnow.fs import (
@@ -29,6 +30,8 @@ from winnow.fs import (
 
 FILES = ("in/a", "in/b", "lib/c", "in/album/p", "in/album/q", "lib/album/p")
 PATHS = (*FILES, "lib/d", "in/album", "lib/album", "lib/album/q", "lib/album/new")
+SPELLED_FILES = (*FILES, "in/é", "in/album/é")
+SPELLED_PATHS = (*PATHS, "in/é", "lib/é", "in/album/é", "lib/album/é")
 
 
 _T = TypeVar("_T")
@@ -67,6 +70,8 @@ class _Scenario:
             as gone once another program overwrites the original.
         written: Paths another program wrote to.
         failures: Number of injected failures.
+        paths: Names that steps choose from.
+        respell: Whether steps may name an entry in another case or accent form.
     """
 
     root: Path
@@ -76,6 +81,8 @@ class _Scenario:
     leftover: set[bytes] = field(default_factory=set)
     written: set[Path] = field(default_factory=set)
     failures: int = 0
+    paths: Sequence[str] = PATHS
+    respell: bool = False
 
     def write(self, path: Path) -> None:
         """Write a file the way another program would."""
@@ -100,8 +107,14 @@ class _Scenario:
     def step(self, transaction: FileSystemTransaction) -> None:
         """Apply one random step, tolerating a failure."""
         kind = self.draws.pick(("copy", "move", "move", "delete"))
-        present = [name for name in PATHS if (self.root / name).exists()]
-        source, destination = self._pick(present or PATHS), self._pick(PATHS)
+        present = [name for name in self.paths if (self.root / name).exists()]
+        source = self._pick(present or self.paths)
+        destination = self._pick(self.paths)
+        if self.respell:
+            source, destination = (
+                other_spelling(path) if self.draws.chance(50) else path
+                for path in (source, destination)
+            )
         try:
             if kind == "delete":
                 transaction.delete(source)
@@ -200,3 +213,36 @@ def test_random_sequence_keeps_every_version(
     if not scenario.written and not scenario.failures:
         assert_that(transaction.rollback_errors).is_empty()
         assert_that(describe_tree(tmp_path)).is_equal_to(before)
+
+
+@pytest.mark.parametrize("seed", range(240))
+def test_random_sequence_without_interference_is_undone_in_silence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    seed: int,
+) -> None:
+    """An ordinary abort restores everything, however the steps spell a name."""
+    draws = _Draws(seed)
+    scenario = _Scenario(
+        root=tmp_path,
+        draws=draws,
+        paths=SPELLED_PATHS,
+        respell=draws.chance(70),
+    )
+    for name in SPELLED_FILES:
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        scenario.write(path)
+    before = describe_tree(tmp_path, any_spelling=True)
+    if draws.chance(50):
+        split_devices(monkeypatch)
+
+    transaction = FileSystemTransaction(backup=draws.chance(50))
+    with pytest.raises(RuntimeError, match="abort"):
+        with transaction as txn:
+            for _ in range(1 + draws.number(8)):
+                scenario.step(txn)
+            raise RuntimeError("abort")
+
+    assert_that(transaction.rollback_errors).is_empty()
+    assert_that(describe_tree(tmp_path, any_spelling=True)).is_equal_to(before)

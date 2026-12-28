@@ -10,9 +10,8 @@ from __future__ import annotations
 
 import os
 import stat
-import unicodedata
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePath
 
 from winnow.fs._compare import (
@@ -24,6 +23,9 @@ from winnow.fs._compare import (
     entry_lineage,
     entry_present,
     locate_entry,
+    matches_snapshot,
+    plain_name,
+    record_entry,
 )
 from winnow.fs.operation_log import OperationLog
 
@@ -49,6 +51,7 @@ class RecoveryLedger:
     logs: list[OperationLog] = field(default_factory=list)
     retained: dict[Path, None] = field(default_factory=dict)
     stand_ins: dict[Identity, Identity] = field(default_factory=dict)
+    _backup_records: dict[str, EntryRecord] = field(default_factory=dict)
     _retained_marks: _Marks = field(default_factory=set)
     _enclosing_marks: _Marks = field(default_factory=set)
     _logs_by_backup_name: dict[str, OperationLog] | None = None
@@ -107,14 +110,16 @@ class RecoveryLedger:
         Returns:
             Whether it is that entry, or the staged copy restored for it.
         """
-        if entry_folder(path) != record.folder:
-            return False
+        return entry_folder(path) == record.folder and self._is_same(path, record)
+
+    def _is_same(self, path: Path, record: EntryRecord) -> bool:
+        """Return whether an entry is the recorded one, in whatever folder."""
         try:
             info = path.lstat()
         except OSError:
             return False
-        if stat.S_ISREG(info.st_mode) and info.st_size == 0:
-            # exFAT numbers an empty file anew on each rename. It holds no bytes.
+        if record.renumbered and stat.S_ISREG(info.st_mode) and info.st_size == 0:
+            # Its number says nothing on this volume, and it holds no bytes.
             return True
         current = info.st_dev, info.st_ino
         expected, seen = record.identity, set[Identity]()
@@ -124,6 +129,44 @@ class RecoveryLedger:
             seen.add(expected)
             expected = self.stand_ins.get(expected)
         return False
+
+    def record_backup(self, backup: Path) -> None:
+        """Record a backup that a step has just made.
+
+        Its name is unique, so an empty file by that name is taken for the backup
+        whatever its number is.
+
+        Args:
+            backup: Path of the backup.
+        """
+        self._backup_records[plain_name(backup.name)] = replace(
+            record_entry(backup),
+            renumbered=True,
+        )
+
+    def unchanged_backups(
+        self,
+        backups: Mapping[Path, PurePath],
+        root: Path,
+    ) -> list[PurePath]:
+        """Return what steps wrote as backups and nobody has changed since.
+
+        Args:
+            backups: Result of :meth:`backups_in` for the directory.
+            root: Where that directory is now.
+
+        Returns:
+            Path relative to ``root`` of each entry of each unchanged backup.
+        """
+        entries: list[PurePath] = []
+        for backup, relative in backups.items():
+            record = self._backup_records[plain_name(backup.name)]
+            if self._is_same(root / relative, record) and matches_snapshot(
+                root / relative,
+                record.snapshot,
+            ):
+                entries.extend(relative / inner for inner in record.snapshot or ())
+        return entries
 
     def drop_vanished_backups(self) -> None:
         """Stop logging backups that went away with a folder a step had made."""
@@ -148,7 +191,7 @@ class RecoveryLedger:
             return found
         for folder, folders, files in os.walk(root):
             for name in (*folders, *files):
-                log = logs.get(_plain_name(name))
+                log = logs.get(plain_name(name))
                 if log is None:
                     continue
                 path = Path(folder, name)
@@ -166,7 +209,7 @@ class RecoveryLedger:
             root: Directory that holds the backups now.
         """
         for backup, relative in backups.items():
-            log = self._backup_index()[_plain_name(backup.name)]
+            log = self._backup_index()[plain_name(backup.name)]
             log.backups = tuple(
                 root / relative if path == backup else path for path in log.backups
             )
@@ -175,19 +218,11 @@ class RecoveryLedger:
         """Return the log of each backup by the name of the backup."""
         if self._logs_by_backup_name is None:
             self._logs_by_backup_name = {
-                _plain_name(backup.name): log
+                plain_name(backup.name): log
                 for log in self.logs
                 for backup in log.backups
             }
         return self._logs_by_backup_name
-
-
-def _plain_name(name: str) -> str:
-    """Return a name in the one form used to look it up.
-
-    A volume may list an accented name in another Unicode form than it was given.
-    """
-    return unicodedata.normalize("NFC", name)
 
 
 def _marks(lineage: Iterable[Level]) -> _Marks:

@@ -13,6 +13,7 @@ import shutil
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 
+from winnow.fs._compare import locate_entry
 from winnow.fs._path_ops import path_exists, remove_path
 from winnow.fs._recovery import RecoveryReport, restore_entry
 from winnow.fs.errors import FileSystemOperationError
@@ -139,7 +140,7 @@ def restore_tombstone(
     if not path_exists(tombstone):
         return
     report = RecoveryReport()
-    restore_entry(tombstone, destination, report=report)
+    restore_entry(tombstone, locate_entry(destination), report=report)
     if report.problems:
         kept = ", ".join(str(path) for path in report.retained)
         raise OSError(f"{'; '.join(report.problems)} (data is kept at {kept})")

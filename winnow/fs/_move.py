@@ -23,9 +23,9 @@ from winnow.fs import transaction as _txn
 from winnow.fs._cleanup import drop_empty_directories
 from winnow.fs._compare import (
     EntryRecord,
-    Identity,
     entry_identity,
     entry_present,
+    locate_entry,
     matches_snapshot,
     record_entry,
     same_content,
@@ -49,6 +49,7 @@ from winnow.fs._path_ops import (
 )
 from winnow.fs._recovery import (
     RecoveryReport,
+    StandIn,
     claim_entry,
     discard_duplicate,
     restore_entry,
@@ -73,7 +74,7 @@ class _MoveStaging:
         source_touched: Whether the move got as far as reading the source.
         source_moved_to_temp: Whether the source was renamed into staging.
         source_copied: Whether the copy fallback staged a complete copy.
-        destination_identity: Identity of the prior destination, if any.
+        stand_in: Identity of the prior destination and of its staged form.
         moved: Evidence that identifies what the move published, used to
             recognize it at the destination during a rollback. Without it a
             rollback could not tell the original from what another program put
@@ -90,7 +91,7 @@ class _MoveStaging:
     source_touched: bool = False
     source_moved_to_temp: bool = False
     source_copied: bool = False
-    destination_identity: Identity | None = None
+    stand_in: StandIn | None = None
     moved: EntryRecord | None = None
 
 
@@ -111,8 +112,9 @@ def apply_move(
         source: Existing file, directory, or symlink to move.
         destination: Destination path to create or replace.
         backup_options: Backup configuration for a replaced destination.
-        ledger: Record shared by all steps. A failed move that restored the
-            destination from its staged copy notes there what the copy stands for.
+        ledger: Record shared by all steps, which receives the backup. A failed
+            move that restored the destination from its staged copy notes there
+            what the copy stands for.
 
     Returns:
         Applied operation with its log entry and lifecycle hooks.
@@ -120,6 +122,8 @@ def apply_move(
     Raises:
         FileSystemOperationError: When the move cannot be applied.
     """
+    given_source, source = source, locate_entry(source)
+    given_destination, destination = destination, locate_entry(destination)
     staging = _MoveStaging(temp_path=temporary_path(destination))
 
     try:
@@ -129,6 +133,7 @@ def apply_move(
                 destination=destination,
                 backup_options=backup_options,
                 staging=staging,
+                ledger=ledger,
             )
         _stage_source_into_temp(
             source=source,
@@ -142,15 +147,16 @@ def apply_move(
             destination=destination,
             staging=staging,
             ledger=ledger,
+            file_path=given_source,
             error=error,
         ) from error
 
     log = OperationLog(
         operation=FileOperation.MOVE,
-        source=source,
-        destination=destination,
+        source=given_source,
+        destination=given_destination,
         backups=tuple(staging.backups),
-        created_paths=(destination,),
+        created_paths=(given_destination,),
     )
     return AppliedOperation(
         log=log,
@@ -247,7 +253,7 @@ def _restore_prior_state(
     if staging.destination_tombstone is not None:
         _restore_prior_destination(
             tombstone=staging.destination_tombstone,
-            identity=staging.destination_identity,
+            stand_in=staging.stand_in,
             destination=destination,
             vacated=vacated,
             report=report,
@@ -296,7 +302,11 @@ def _return_renamed_source(
         matches=lambda path: (
             moved is not None
             and report.ledger.recognizes(path, moved)
-            and matches_snapshot(path, moved.snapshot, additions=backups.values())
+            and matches_snapshot(
+                path,
+                moved.snapshot,
+                additions=report.ledger.unchanged_backups(backups, path),
+            )
         ),
         report=report,
     )
@@ -350,7 +360,11 @@ def _retire_copied_source(
             matches=lambda path: (
                 moved is not None
                 and report.ledger.recognizes(path, moved)
-                and same_content(path, original, additions=backups.values())
+                and same_content(
+                    path,
+                    original,
+                    additions=report.ledger.unchanged_backups(backups, path),
+                )
             ),
             report=report,
         )
@@ -398,7 +412,8 @@ def _carry_backup(backup: Path, target: Path, *, report: RecoveryReport) -> bool
         with contextlib.suppress(OSError, shutil.Error):
             _txn._cleanup_path(staged)
         return False
-    if restore_entry(staged, target, report=report):
+    stand_in = entry_identity(backup), entry_identity(staged)
+    if restore_entry(staged, target, report=report, stand_in=stand_in):
         return True
     report.retain(backup)
     with contextlib.suppress(OSError, shutil.Error):
@@ -437,7 +452,7 @@ def _discard_staged_copy(
 def _restore_prior_destination(
     *,
     tombstone: Path,
-    identity: Identity | None,
+    stand_in: StandIn | None,
     destination: Path,
     vacated: bool,
     report: RecoveryReport,
@@ -446,7 +461,7 @@ def _restore_prior_destination(
 
     Args:
         tombstone: Staged prior destination content.
-        identity: Identity of the prior destination.
+        stand_in: Identity of the prior destination and of its staged form.
         destination: Destination path of the move.
         vacated: Whether the moved data no longer occupies the destination.
         report: Report that receives any conflict.
@@ -463,7 +478,7 @@ def _restore_prior_destination(
             tombstone,
             destination,
             report=report,
-            stands_for=identity,
+            stand_in=stand_in,
         )
     if restored:
         report.settle(destination)
@@ -485,6 +500,7 @@ def _execute_replace(
     staging.moved = record_entry(staging.temp_path)
     staging.temp_path.replace(destination)
     staging.destination_replaced = True
+    staging.moved = staging.moved.published_at(destination)
     sync_directory(destination.parent)
 
     if not staging.source_moved_to_temp:
@@ -501,6 +517,7 @@ def _move_failure(
     destination: Path,
     staging: _MoveStaging,
     ledger: RecoveryLedger,
+    file_path: Path,
     error: OSError | shutil.Error,
 ) -> Exception:
     """Build the move failure error after rolling back staged state.
@@ -510,6 +527,7 @@ def _move_failure(
         destination: Destination path of the failed move.
         staging: Staging state accumulated before the failure.
         ledger: Record shared by all steps of the transaction.
+        file_path: Source path as the caller gave it.
         error: Underlying filesystem error.
 
     Returns:
@@ -532,12 +550,12 @@ def _move_failure(
         return report.to_error(
             "failed to apply filesystem move and to restore prior state",
             operation="fs.move",
-            file_path=source,
+            file_path=file_path,
             details={"error": str(error)},
         )
     return operation_error(
         operation=FileOperation.MOVE,
-        path=source,
+        path=file_path,
         error=error,
     )
 
@@ -547,6 +565,7 @@ def _stage_existing_destination(
     destination: Path,
     backup_options: BackupOptions,
     staging: _MoveStaging,
+    ledger: RecoveryLedger,
 ) -> None:
     """Back up and stage an existing destination before replacing it.
 
@@ -554,6 +573,7 @@ def _stage_existing_destination(
         destination: Existing destination path about to be replaced.
         backup_options: Backup configuration for the replaced destination.
         staging: Staging state to record the backup and tombstone in.
+        ledger: Record shared by all steps, which receives the backup.
     """
     destination_backup = create_backup(
         destination,
@@ -562,8 +582,11 @@ def _stage_existing_destination(
     )
     if destination_backup is not None:
         staging.backups.append(destination_backup)
-    staging.destination_identity = entry_identity(destination)
-    staging.destination_tombstone, _ = stage_destination_for_replace(destination)
+        ledger.record_backup(destination_backup)
+    replaced = entry_identity(destination)
+    tombstone, _ = stage_destination_for_replace(destination)
+    staging.destination_tombstone = tombstone
+    staging.stand_in = replaced, entry_identity(tombstone)
 
 
 def _stage_source_into_temp(

@@ -1054,11 +1054,11 @@ def test_staged_content_of_a_failed_undo_is_named_and_kept(
     working_publish = recovery_module._publish_exclusive
     failures = count()
 
-    def refuse_restore(*, staged: Path, target: Path) -> Path | None:
+    def refuse_restore(*, staged: Path, target: Path, **options: Any) -> None:
         """Fail the first attempt to publish at the destination."""
         if target == destination and next(failures) == 0:
             raise OSError(errno.EIO, "injected")
-        return working_publish(staged=staged, target=target)
+        working_publish(staged=staged, target=target, **options)
 
     transaction = FileSystemTransaction(backup=False)
     with pytest.raises(RuntimeError, match="abort"):

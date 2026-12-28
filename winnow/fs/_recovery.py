@@ -14,17 +14,29 @@ same rules:
   :class:`RecoveryReport`, which becomes a
   :class:`~winnow.fs.errors.FileSystemRecoveryError`.
 
-Two gaps remain. Undoing a copy, or a move between two devices, deletes the copy, so
-a program that still has that copy open can lose an edit it writes after the last
-check, right before or after the delete. An edit made before that check keeps the
-copy. Undoing a delete or a move on one device renames the file and has no such gap.
+Some gaps remain, because no portable call checks an entry and acts on it at once:
 
-A volume without hard links, such as exFAT, cannot refuse an occupied name in the same
-call that publishes a file. The name is reserved with an empty placeholder instead.
-Bytes another program writes into the placeholder are saved under a private name and
-reported, also when they arrive after the last check. What is still lost there is a
-file that another program renames onto the placeholder between that check and the
-rename, and bytes written through a handle that is still open after the rename.
+- Undoing a copy, or a move between two devices, deletes the copy. A program that still
+  has that copy open can lose an edit it writes after the last check, right before or
+  after the delete. If the original is changed or replaced between that check and the
+  delete, the version the copy held is lost. A change made before the check keeps the
+  copy. Undoing a delete or a move on one device renames the file and has no such gap.
+- A volume without hard links, such as exFAT, cannot refuse an occupied name in the
+  same call that publishes a file. The name is reserved with an empty placeholder
+  instead. Bytes another program writes into the placeholder are saved under a private
+  name and reported, also when they arrive after the last check. If saving them fails,
+  the report says that they were lost. What is lost without a report is a file that
+  another program renames onto the placeholder between that check and the rename or
+  removal of the placeholder, and bytes written through a handle that is still open
+  after that.
+- A folder is renamed onto a name found vacant right before. An empty folder that
+  another program makes there in between is replaced. Anything else refuses the rename.
+- exFAT numbers an empty file anew on each rename. Where a step has seen that happen
+  to its own empty file, any empty file at that path is taken for it, and only an empty
+  file can be lost by that. A backup of an empty file is recognized by its unique name.
+- A changed backup inside a copied folder is noticed by its number, size, kind or
+  modification time, not by its bytes. An edit in place that sets the old time again
+  and keeps the size goes unnoticed, and the backup is deleted along with the folder.
 
 The original returns to its public path only after that delete. A program that writes
 to it there has made a normal write to a restored file, even while the rollback is
@@ -36,7 +48,7 @@ from __future__ import annotations
 import contextlib
 import os
 import shutil
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath
 from typing import BinaryIO
@@ -56,6 +68,7 @@ from winnow.fs._path_ops import remove_path
 from winnow.fs.errors import FileSystemRecoveryError
 
 EntryCheck = Callable[[Path], bool]
+StandIn = tuple[Identity | None, Identity | None]
 
 # No longer than the ".tmp" staging suffix, so a file name that could be staged
 # can always be moved aside as well.
@@ -185,7 +198,14 @@ def claim_entry(
         report.add(f"left a changed entry in place at {path}", path)
         return None
     try:
-        held = _move_aside(path)
+        held = _at_private_name(
+            path,
+            lambda name: _rename_into_reserved_slot(
+                source=path,
+                target=name,
+                report=report,
+            ),
+        )
     except OSError as error:
         report.add(f"could not move {path} aside", path, error=error)
         return None
@@ -202,34 +222,41 @@ def restore_entry(
     target: Path,
     *,
     report: RecoveryReport,
-    stands_for: Identity | None = None,
+    stand_in: StandIn | None = None,
 ) -> bool:
     """Move a privately named entry to its target if the target is vacant.
 
+    Nothing is moved when a link has taken the place of a folder on the way to the
+    target, because it would lead to another folder.
+
     Args:
         staged: Private path holding the entry.
-        target: Path the entry belongs at.
+        target: Path the entry belongs at, as :func:`locate_entry` gave it when
+            the entry was there.
         report: Report that receives any conflict.
-        stands_for: Identity of the file that the staged entry is a copy of, so
-            that the undo of earlier steps takes the one for the other.
+        stand_in: Identity of a file and of its staged copy. If the staged entry
+            still is that copy, the undo of earlier steps takes it for the file.
 
     Returns:
         Whether the entry is now at ``target`` alone. Otherwise the staged
         entry and any occupant of ``target`` both stay where they are.
     """
+    if locate_entry(target) != target:
+        report.add(f"the folder of {target} was moved or replaced", target, staged)
+        return False
     if not entry_present(staged):
         report.add(f"staged entry for {target} is missing: {staged}", target)
         return False
     identity = entry_identity(staged)
     try:
-        late = _publish_exclusive(staged=staged, target=target)
+        _publish_exclusive(staged=staged, target=target, report=report)
     except OSError as error:
         report.add(f"could not restore {target}", target, staged, error=error)
         return False
-    if late is not None:
-        report.add(f"saved bytes written to {target} during recovery", target, late)
-    if stands_for is not None and identity is not None and stands_for != identity:
-        report.ledger.stand_ins[stands_for] = identity
+    if stand_in is not None:
+        original, copy = stand_in
+        if original is not None and identity is not None and identity == copy:
+            report.ledger.stand_ins[original] = identity
     return True
 
 
@@ -238,7 +265,7 @@ def discard_duplicate(
     *,
     of: Path,
     report: RecoveryReport,
-    additions: Iterable[PurePath] = (),
+    backups: Mapping[Path, PurePath] | None = None,
     contained: bool = False,
     home: Path | None = None,
 ) -> bool:
@@ -251,7 +278,8 @@ def discard_duplicate(
         path: Private copy to delete.
         of: Entry that must hold the same bytes.
         report: Report that receives any conflict.
-        additions: Relative paths that only the copy may hold.
+        backups: Backups that steps made inside the copy, by logged path. They go
+            away with it if nobody has changed them.
         contained: Accept that the other entry holds more than the copy.
         home: Public path the copy was claimed from. It returns there when it is
             not proven to be a duplicate, because then it may be a newer file.
@@ -270,7 +298,7 @@ def discard_duplicate(
     if None in before or not same_content(
         path,
         of,
-        additions=additions,
+        additions=report.ledger.unchanged_backups(backups or {}, path),
         contained=contained,
     ):
         problem = f"kept {home or path}, which is not proven to equal {of}"
@@ -294,32 +322,31 @@ def _is_real_directory(path: Path) -> bool:
     return path.is_dir() and not path.is_symlink()
 
 
-def _move_aside(path: Path) -> Path:
-    """Rename an entry to an unused private name beside it."""
-    while True:
-        held = _private_name(path)
-        try:
-            _rename_into_reserved_slot(source=path, target=held)
-        except FileExistsError:
-            continue
-        return held
+def _at_private_name(path: Path, make: Callable[[Path], object]) -> Path:
+    """Make an entry at an unused private name beside a path.
 
-
-def _private_name(path: Path) -> Path:
-    """Return a new private name beside a path."""
-    return path.parent / f".{path.name}.{uuid4().hex}{_RECOVERY_SUFFIX}"
-
-
-def _publish_exclusive(*, staged: Path, target: Path) -> Path | None:
-    """Move a private entry to a target, failing if the target is occupied.
-
-    A hard link refuses an existing name atomically. Directories, and
-    filesystems without hard links, reserve the name with an empty placeholder
-    instead.
+    Args:
+        path: Path whose folder and name are used.
+        make: Callable that makes the entry, or raises ``FileExistsError`` when
+            the name is taken. It then gets another name.
 
     Returns:
-        File holding bytes that were written to the target in the last moment,
-        or ``None`` when there were none.
+        Private path of the entry.
+    """
+    while True:
+        name = path.parent / f".{path.name}.{uuid4().hex}{_RECOVERY_SUFFIX}"
+        try:
+            make(name)
+        except FileExistsError:
+            continue
+        return name
+
+
+def _publish_exclusive(*, staged: Path, target: Path, report: RecoveryReport) -> None:
+    """Move a private entry to a target, failing if the target is occupied.
+
+    A hard link refuses an existing name atomically. Filesystems without hard links
+    reserve the name with an empty placeholder instead.
     """
     target.parent.mkdir(parents=True, exist_ok=True)
     if not _is_real_directory(staged):
@@ -331,33 +358,32 @@ def _publish_exclusive(*, staged: Path, target: Path) -> Path | None:
             pass
         else:
             staged.unlink()
-            return None
-    return _rename_into_reserved_slot(source=staged, target=target)
+            return
+    _rename_into_reserved_slot(source=staged, target=target, report=report)
 
 
-def _rename_into_reserved_slot(*, source: Path, target: Path) -> Path | None:
+def _rename_into_reserved_slot(
+    *,
+    source: Path,
+    target: Path,
+    report: RecoveryReport,
+) -> None:
     """Reserve a vacant name with an empty placeholder, then rename onto it.
 
-    A directory can only replace an empty directory, so nothing written into
-    the placeholder can be lost. A file placeholder is checked right before the
-    rename and kept open across it, so bytes written in between can be saved.
-
-    Returns:
-        File holding such bytes, or ``None`` when there were none.
+    A file placeholder is checked right before the rename and kept open across it,
+    so bytes written in between can be saved. A directory needs no placeholder,
+    because it can only replace an empty directory, and macOS does not even allow
+    that to a read-only one.
 
     Raises:
         FileExistsError: When the target is, or becomes, occupied.
         OSError: When the rename fails. The placeholder is removed again.
     """
     if _is_real_directory(source):
-        target.mkdir()
-        try:
-            source.replace(target)
-        except OSError:
-            with contextlib.suppress(OSError):
-                target.rmdir()
-            raise
-        return None
+        if entry_present(target):
+            raise FileExistsError(target)
+        source.replace(target)
+        return
     descriptor = os.open(target, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
     with os.fdopen(descriptor, "rb") as reserved:
         placeholder = os.fstat(descriptor)
@@ -369,18 +395,38 @@ def _rename_into_reserved_slot(*, source: Path, target: Path) -> Path | None:
             if _is_untouched(target, placeholder):
                 with contextlib.suppress(OSError):
                     target.unlink()
+                    _save_late_bytes(reserved, target=target, report=report)
+            elif entry_present(target):
+                report.add(f"kept what was written to {target}", target)
             raise
-        return _save_late_bytes(reserved, target=target)
+        _save_late_bytes(reserved, target=target, report=report)
 
 
-def _save_late_bytes(reserved: BinaryIO, *, target: Path) -> Path | None:
-    """Save what was written into a placeholder that a rename has replaced."""
+def _save_late_bytes(
+    reserved: BinaryIO,
+    *,
+    target: Path,
+    report: RecoveryReport,
+) -> None:
+    """Save and report what was written into a placeholder that is gone."""
     if os.fstat(reserved.fileno()).st_size == 0:
-        return None
-    saved = _private_name(target)
-    with saved.open("xb") as file:
-        shutil.copyfileobj(reserved, file)
-    return saved
+        return
+    made: list[Path] = []
+
+    def save(name: Path) -> None:
+        """Write the bytes to a new file."""
+        with name.open("xb") as file:
+            made.append(name)
+            shutil.copyfileobj(reserved, file)
+
+    try:
+        _at_private_name(target, save)
+    except OSError as error:
+        problem = f"lost bytes written to {target} during recovery"
+        report.add(problem, target, *made, error=error)
+    else:
+        problem = f"saved bytes written to {target} during recovery"
+        report.add(problem, target, *made)
 
 
 def _is_untouched(path: Path, placeholder: os.stat_result) -> bool:

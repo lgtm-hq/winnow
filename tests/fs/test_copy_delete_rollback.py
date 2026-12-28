@@ -18,6 +18,7 @@ from tests.fs.rollback_helpers import (
     describe_tree,
     file_versions,
     named_paths,
+    refuse_hard_links,
     split_devices,
 )
 from winnow.fs import (
@@ -151,12 +152,8 @@ def test_uncontested_undo_restores_the_tree(
     (tmp_path / "sibling").write_bytes(C)
     before = describe_tree(tmp_path)
 
-    def unsupported(*args: object, **kwargs: object) -> None:
-        """Reject hard links as exFAT does."""
-        raise OSError(errno.ENOTSUP, "not supported")
-
     if not hard_links:
-        monkeypatch.setattr(os, "link", unsupported)
+        refuse_hard_links(monkeypatch)
 
     transaction = abort_after(
         lambda txn: _apply(txn, operation, tmp_path),
@@ -565,10 +562,6 @@ def test_bytes_written_into_the_reserved_name_are_kept(
     """Without hard links, a write right before the rename is saved aside."""
     contested = pair / ("b" if operation == "copy" else "a")
 
-    def unsupported(*args: object, **kwargs: object) -> None:
-        """Reject hard links as exFAT does."""
-        raise OSError(errno.ENOTSUP, "not supported")
-
     working_replace = Path.replace
 
     def write_then_replace(self: Path, target: str | Path) -> Path:
@@ -580,7 +573,7 @@ def test_bytes_written_into_the_reserved_name_are_kept(
     def steps(txn: FileSystemTransaction) -> None:
         """Apply the operation and prepare the late write."""
         _apply(txn, operation, pair)
-        monkeypatch.setattr(os, "link", unsupported)
+        refuse_hard_links(monkeypatch)
         monkeypatch.setattr(Path, "replace", write_then_replace)
 
     transaction = abort_after(steps, backup=False)

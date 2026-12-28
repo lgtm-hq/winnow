@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 from pathlib import Path
 from uuid import uuid4
 
@@ -36,11 +37,20 @@ def path_exists(path: Path) -> bool:
 
 
 def remove_path(path: Path) -> None:
-    """Remove a file, directory, or symlink path."""
-    if path.is_dir() and not path.is_symlink():
-        shutil.rmtree(path)
+    """Remove a file, directory, or symlink path.
+
+    A copy of a read-only directory is read-only too, and has to be made writable
+    before anything in it can be removed.
+    """
+    if not path.is_dir() or path.is_symlink():
+        path.unlink()
         return
-    path.unlink()
+    try:
+        shutil.rmtree(path)
+    except PermissionError:
+        for folder, _, _ in os.walk(path):
+            os.chmod(folder, stat.S_IRWXU)
+        shutil.rmtree(path)
 
 
 def temporary_path(path: Path) -> Path:

@@ -15,6 +15,7 @@ from pathlib import Path
 # both modules have fully initialized.
 from winnow.fs import transaction as _txn
 from winnow.fs._cleanup import drop_empty_directories
+from winnow.fs._compare import locate_entry
 from winnow.fs._ledger import RecoveryLedger
 from winnow.fs._operation import (
     AppliedOperation,
@@ -33,12 +34,14 @@ def apply_delete(
     *,
     path: Path,
     backup_options: BackupOptions,
+    ledger: RecoveryLedger,
 ) -> AppliedOperation:
     """Atomically delete a path using a staged tombstone.
 
     Args:
         path: Existing file, directory, or symlink to delete.
         backup_options: Backup configuration for the deleted path.
+        ledger: Record shared by all steps, which receives the backup.
 
     Returns:
         Applied operation with its log entry and lifecycle hooks.
@@ -46,6 +49,7 @@ def apply_delete(
     Raises:
         FileSystemOperationError: When the path cannot be deleted.
     """
+    given, path = path, locate_entry(path)
     tombstone = temporary_path(path)
     backups: list[Path] = []
     backup_directories: list[Path] = []
@@ -59,11 +63,12 @@ def apply_delete(
         )
         if backup_path is not None:
             backups.append(backup_path)
+            ledger.record_backup(backup_path)
         path.replace(tombstone)
     except (OSError, shutil.Error) as error:
         failure = operation_error(
             operation=FileOperation.DELETE,
-            path=path,
+            path=given,
             error=error,
         )
         _txn._run_cleanups(
@@ -78,7 +83,7 @@ def apply_delete(
 
     log = OperationLog(
         operation=FileOperation.DELETE,
-        source=path,
+        source=given,
         backups=tuple(backups),
     )
     return AppliedOperation(

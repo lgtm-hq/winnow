@@ -157,6 +157,7 @@ class FileSystemTransaction:
                 source=Path(source),
                 destination=Path(destination),
                 backup_options=self._backup_options,
+                ledger=self._ledger,
             ),
         )
 
@@ -180,6 +181,7 @@ class FileSystemTransaction:
             lambda: _delete.apply_delete(
                 path=Path(path),
                 backup_options=self._backup_options,
+                ledger=self._ledger,
             ),
         )
 

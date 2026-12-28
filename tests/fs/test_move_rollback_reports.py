@@ -9,6 +9,7 @@ import unicodedata
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import FrameType
+from typing import Any
 
 import pytest
 from assertpy import assert_that
@@ -239,9 +240,14 @@ def test_companions_made_while_returning_a_backup_are_not_a_change(
     split_devices(monkeypatch)
     publish = recovery_module._publish_exclusive
 
-    def publish_with_companion(*, staged: Path, target: Path) -> None:
+    def publish_with_companion(
+        *,
+        staged: Path,
+        target: Path,
+        **options: Any,
+    ) -> None:
         """Publish an entry, then add companions as the system would."""
-        publish(staged=staged, target=target)
+        publish(staged=staged, target=target, **options)
         if target.suffix == ".bak":
             for path in (target, target.parent):
                 path.with_name(f"._{path.name}").write_bytes(APPLE_DOUBLE)

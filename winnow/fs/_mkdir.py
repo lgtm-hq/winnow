@@ -62,7 +62,7 @@ def apply_mkdir(
                     commit=lambda: None,
                 )
             raise FileExistsError(path)
-        created = _create_directories(path=path, parents=parents)
+        _create_directories(path=path, parents=parents, created=created)
     except OSError as error:
         failure = operation_error(
             operation=FileOperation.MKDIR,
@@ -95,7 +95,9 @@ def rollback_mkdir(
     """Roll back directories created by a mkdir operation.
 
     Directories that are already gone are ignored. Nothing is removed when one
-    of them, or the folder they were made in, is now something else.
+    of them, or the folder they were made in, is now something else. If that folder
+    is replaced by a link between this check and the removal, an empty directory
+    of the same name can be removed where the link leads, but never a file.
 
     Args:
         created: Directories created by the operation, top-down, with the
@@ -107,6 +109,8 @@ def rollback_mkdir(
     """
     if not created:
         return
+    # A link on the way may lead elsewhere by now.
+    created = {record.folder[0] / path.name: record for path, record in created.items()}
     report = RecoveryReport(ledger=ledger)
     top = next(iter(created))
     if entry_folder(top) != created[top].folder:
@@ -143,7 +147,7 @@ def _remove_empty_directories(
         except FileNotFoundError:
             continue
         except OSError as error:
-            report.add(f"could not remove {path}", *paths, error=error)
+            report.add(f"could not remove {path}", path, error=error)
             return
 
 
@@ -151,23 +155,16 @@ def _create_directories(
     *,
     path: Path,
     parents: bool,
-) -> dict[Path, EntryRecord]:
-    """Create a directory path and return directories created.
+    created: dict[Path, EntryRecord],
+) -> None:
+    """Create a directory path and note the directories created.
 
     Args:
         path: Directory path to create.
         parents: Whether missing parent directories should be created.
-
-    Returns:
-        Directories created by this call, ordered from highest parent to leaf,
-        with the evidence that identifies each.
+        created: Receives each directory as soon as it is made, ordered from
+            highest parent to leaf, with the evidence that identifies it.
     """
-    if not parents:
-        path.mkdir()
-        return {path: record_entry(path)}
-
-    created: dict[Path, EntryRecord] = {}
-    for missing_path in _txn._missing_directories(path):
+    for missing_path in _txn._missing_directories(path) if parents else [path]:
         missing_path.mkdir()
         created[missing_path] = record_entry(missing_path)
-    return created

@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import os
 import shutil
+import unicodedata
 from collections.abc import Callable
 from itertools import count
 from pathlib import Path
@@ -72,19 +73,45 @@ def split_devices(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(os, "link", link)
 
 
-def describe_tree(root: Path) -> dict[str, bytes | str]:
-    """Describe every entry beneath a root except persistent backups."""
+def refuse_hard_links(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reject hard links as exFAT does."""
+
+    def unsupported(*args: object, **kwargs: object) -> None:
+        """Raise the error of a volume without hard links."""
+        raise OSError(errno.ENOTSUP, "not supported")
+
+    monkeypatch.setattr(os, "link", unsupported)
+
+
+def other_spelling(path: Path) -> Path:
+    """Return a path in another case and accent form if it leads to the entry.
+
+    On a volume that tells the forms apart this is the path itself.
+    """
+    name = unicodedata.normalize("NFD", path.name.swapcase())
+    other = path.with_name(name)
+    return other if os.path.lexists(other) else path
+
+
+def describe_tree(root: Path, *, any_spelling: bool = False) -> dict[str, bytes | str]:
+    """Describe every entry beneath a root except persistent backups.
+
+    Names that differ only in case or accent form can be described as equal.
+    """
     tree: dict[str, bytes | str] = {}
     for path in sorted(root.rglob("*")):
         relative = path.relative_to(root)
         if ".winnow-backups" in relative.parts:
             continue
+        name = str(relative)
+        if any_spelling and os.path.lexists(root / name.swapcase()):
+            name = unicodedata.normalize("NFC", name.casefold())
         if path.is_symlink():
-            tree[str(relative)] = f"-> {os.readlink(path)}"
+            tree[name] = f"-> {os.readlink(path)}"
         elif path.is_dir():
-            tree[str(relative)] = "directory"
+            tree[name] = "directory"
         else:
-            tree[str(relative)] = path.read_bytes()
+            tree[name] = path.read_bytes()
     return tree
 
 

@@ -19,11 +19,11 @@ from winnow.fs import transaction as _txn
 from winnow.fs._cleanup import drop_empty_directories
 from winnow.fs._compare import (
     EntryRecord,
-    Identity,
     entry_folder,
     entry_identity,
     entry_lineage,
     entry_present,
+    locate_entry,
     matches_snapshot,
     record_entry,
 )
@@ -43,6 +43,7 @@ from winnow.fs._path_ops import (
 )
 from winnow.fs._recovery import (
     RecoveryReport,
+    StandIn,
     claim_entry,
     discard_duplicate,
     restore_entry,
@@ -58,6 +59,7 @@ def apply_copy(
     source: Path,
     destination: Path,
     backup_options: BackupOptions,
+    ledger: RecoveryLedger,
 ) -> AppliedOperation:
     """Atomically copy a path into place.
 
@@ -65,6 +67,7 @@ def apply_copy(
         source: Existing file, directory, or symlink to copy.
         destination: Destination path to create or replace.
         backup_options: Backup configuration for a replaced destination.
+        ledger: Record shared by all steps, which receives the backup.
 
     Returns:
         Applied operation with its log entry and lifecycle hooks.
@@ -72,30 +75,34 @@ def apply_copy(
     Raises:
         FileSystemOperationError: When the copy cannot be applied.
     """
+    given, destination = destination, locate_entry(destination)
     temp_path = temporary_path(destination)
     destination_tombstone: Path | None = None
     destination_renamed = False
-    destination_identity: Identity | None = None
+    stand_in: StandIn | None = None
     backups: list[Path] = []
     backup_directories: list[Path] = []
 
     try:
         _validate_copy(source=source, destination=destination)
         _stage_source_copy(source=source, temp_path=temp_path)
-        original = entry_lineage(source)[0][0]
+        original = locate_entry(source)
         if path_exists(destination):
-            destination_identity = entry_identity(destination)
+            replaced = entry_identity(destination)
             inside = _path_inside(source, destination)
             destination_tombstone, destination_renamed = _stage_existing_destination(
                 destination=destination,
                 backup_options=backup_options,
                 backups=backups,
                 backup_directories=backup_directories,
+                ledger=ledger,
             )
+            stand_in = replaced, entry_identity(destination_tombstone)
             if inside is not None:
                 original = destination_tombstone / inside
         copied = record_entry(temp_path)
         _execute_replace(temp_path=temp_path, destination=destination)
+        copied = copied.published_at(destination)
     except (OSError, shutil.Error) as error:
         failure = _copy_failure(
             source=source,
@@ -112,9 +119,9 @@ def apply_copy(
     log = OperationLog(
         operation=FileOperation.COPY,
         source=source,
-        destination=destination,
+        destination=given,
         backups=tuple(backups),
-        created_paths=(destination,),
+        created_paths=(given,),
     )
     return AppliedOperation(
         log=log,
@@ -123,7 +130,7 @@ def apply_copy(
             destination=destination,
             copied=copied,
             destination_tombstone=destination_tombstone,
-            destination_identity=destination_identity,
+            stand_in=stand_in,
             backups=backups,
             ledger=ledger,
         ),
@@ -137,7 +144,7 @@ def rollback_copy(
     destination: Path,
     copied: EntryRecord,
     destination_tombstone: Path | None,
-    destination_identity: Identity | None,
+    stand_in: StandIn | None,
     backups: list[Path],
     ledger: RecoveryLedger,
 ) -> None:
@@ -148,7 +155,7 @@ def rollback_copy(
         destination: Destination path created by the copy.
         copied: Evidence that identifies the copy.
         destination_tombstone: Staged prior destination content, if any.
-        destination_identity: Identity of the prior destination, if any.
+        stand_in: Identity of the prior destination and of its staged form.
         backups: Persistent backups of the prior destination, which are kept.
         ledger: Paths that the whole rollback has to keep.
 
@@ -172,7 +179,7 @@ def rollback_copy(
             destination_tombstone,
             destination,
             report=report,
-            stands_for=destination_identity,
+            stand_in=stand_in,
         ):
             report.settle(destination)
     if report.problems:
@@ -192,8 +199,9 @@ def _remove_copy(
 ) -> None:
     """Delete a copy once it is proven to be an unchanged duplicate.
 
-    Backups that later steps made inside a copied folder go away with it. They
-    hold versions which the undo of those steps has already put back.
+    Backups that later steps made inside a copied folder go away with it if nobody
+    has changed them. They hold versions which the undo of those steps has already
+    put back.
 
     Args:
         original: Entry that must hold the same bytes.
@@ -211,7 +219,11 @@ def _remove_copy(
         destination,
         matches=lambda path: (
             ledger.recognizes(path, copied)
-            and matches_snapshot(path, copied.snapshot, additions=backups.values())
+            and matches_snapshot(
+                path,
+                copied.snapshot,
+                additions=ledger.unchanged_backups(backups, path),
+            )
         ),
         report=report,
     )
@@ -221,7 +233,7 @@ def _remove_copy(
         held,
         of=original,
         report=report,
-        additions=backups.values(),
+        backups=backups,
         contained=True,
         home=destination,
     )
@@ -263,9 +275,8 @@ def reject_recursive_directory_copy(
     """
     if not source.is_dir() or source.is_symlink():
         return
-    resolved_source = source.resolve()
-    resolved_destination = destination.resolve()
-    if resolved_source in resolved_destination.parents:
+    # By identity, because a volume may accept a folder name in several spellings.
+    if any(parent.samefile(source) for parent in destination.resolve().parents):
         raise OSError(
             errno.EINVAL,
             f"cannot {operation.value} directory into its own subtree: "
@@ -389,6 +400,7 @@ def _stage_existing_destination(
     backup_options: BackupOptions,
     backups: list[Path],
     backup_directories: list[Path],
+    ledger: RecoveryLedger,
 ) -> tuple[Path, bool]:
     """Back up and stage an existing destination before replacing it.
 
@@ -397,6 +409,7 @@ def _stage_existing_destination(
         backup_options: Backup configuration for the replaced destination.
         backups: Backup accumulator the created backup is appended to.
         backup_directories: Accumulator for a backup directory that is new.
+        ledger: Record shared by all steps, which receives the backup.
 
     Returns:
         Tombstone path and whether the destination was renamed rather than
@@ -409,6 +422,7 @@ def _stage_existing_destination(
     )
     if backup_path is not None:
         backups.append(backup_path)
+        ledger.record_backup(backup_path)
     return stage_destination_for_replace(destination)
 
 
