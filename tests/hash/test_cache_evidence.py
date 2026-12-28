@@ -248,10 +248,10 @@ def test_counting_pruning_and_clearing_leave_an_old_table_as_it_is(
         assert_that(_db._has_snapshot_column(connection)).is_false()
 
 
-def test_row_with_bytes_that_are_no_text_is_a_miss(
+def test_bytes_that_are_no_text_come_back_marked_as_damaged(
     tmp_path: Path, key: CacheKey
 ) -> None:
-    """A digest that is not valid UTF-8 does not end the lookup of the others."""
+    """The batch then takes the row for a miss, and other rows are still found."""
     path = tmp_path / "cache.db"
     other = replace(key, algorithm="other")
     with HashCache(db_path=path) as cache:

@@ -343,12 +343,13 @@ Inspects and manages the perceptual-hash cache database (`cache.db` under
 not exist they print `no cache database at <path>` and exit 0.
 
 A cached hash is reused only while the file looks unchanged: same path, size,
-modification time, change time, device and inode. Hashes cached by version 0.39.0 or
-earlier lack part of this, so each such file is hashed once more. An edit that keeps the
-size and restores the modification time can still go unnoticed where the file system
-stores no real change time (FAT, exFAT, some network shares) and on Windows. A cached
-hash therefore never proves that two files are equal, and never authorizes moving,
-replacing or deleting one: that takes a new comparison of their bytes.
+modification time, change time, device, inode and, where the platform reports it,
+creation time. Hashes cached by version 0.39.0 or earlier lack part of this, so each
+such file is hashed once more. An edit that keeps the size and restores the modification
+time can still go unnoticed where the file system stores no real change time (FAT,
+exFAT, some network shares) and on Windows. A cached hash therefore never proves that
+two files are equal, and never authorizes moving, replacing or deleting one: that takes
+a new comparison of their bytes.
 
 #### `winnow cache show`
 
