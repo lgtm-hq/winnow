@@ -3,16 +3,23 @@
 from __future__ import annotations
 
 import io
+import os
 import struct
+import sys
 from datetime import datetime
 from pathlib import Path
+from typing import BinaryIO
 
 import exifread
 import pytest
 from assertpy import assert_that
+from loguru import logger
 from PIL import ExifTags, Image, UnidentifiedImageError
 
+from tests.media.bmff_support import Heic, box, ftyp, looping_heic, two_image_heif
+from tests.script_runner import run_script
 from winnow.exceptions import MediaError
+from winnow.media import detect
 from winnow.media import image as image_module
 from winnow.media.image import (
     extract_image_metadata,
@@ -22,6 +29,9 @@ from winnow.media.image import (
     read_exif,
     read_maker_note_tags,
 )
+from winnow.media.readers import ExifReader
+from winnow.media.readers._bmff import is_bmff
+from winnow.models.media import MediaType
 
 _STANDARD_IMAGES: list[tuple[str, str]] = [
     ("sample.jpg", "JPEG"),
@@ -364,14 +374,14 @@ def test_extract_image_metadata_uses_exifread_when_pillow_cannot_open(
     assert_that(metadata.captured_at).is_equal_to(datetime(2024, 3, 1, 12, 34, 56))
 
 
-def test_read_exif_dated_heic_yields_no_capture_date(dated_images_dir: Path) -> None:
-    """exifread cannot supply a HEIC capture date; the mapping lacks the tag."""
+def test_read_exif_reads_the_dates_of_a_heic(dated_images_dir: Path) -> None:
+    """The bounded reader gives a HEIC's dates under exifread's names."""
     path = _require_dated(dated_images_dir, "dated.heic")
 
     tags = read_exif(path)
 
-    assert_that(tags).does_not_contain_key("EXIF DateTimeOriginal")
-    assert_that(tags).does_not_contain_key("Image DateTime")
+    assert_that(tags["EXIF DateTimeOriginal"]).is_equal_to("2024:03:01 12:34:56")
+    assert_that(tags["Image DateTime"]).is_equal_to("2024:03:02 00:00:00")
 
 
 def test_extract_image_metadata_swallows_malformed_exif(
@@ -740,3 +750,198 @@ def test_read_maker_note_tags_swallows_unexpected_pillow_error(
     monkeypatch.setattr(exifread, "process_file", lambda *a, **k: {})
 
     assert_that(read_maker_note_tags(fixtures_dir / "sample.jpg")).is_equal_to({})
+
+
+_UUID = "A1B2C3D4-E5F6-4711-8899-AABBCCDDEEFF"
+
+
+def _apple_item() -> bytes:
+    """Encode a dated Apple still's EXIF as a HEIC's EXIF item.
+
+    Returns:
+        The item, with an Apple MakerNote and the image's dimensions.
+    """
+    exif = _apple_exif(None)
+    exif[ExifTags.IFD.Exif] = {
+        0x9003: "2024:03:01 12:34:56",
+        0x9011: "+09:00",
+        0xA002: 4032,
+        0xA003: 3024,
+        0x927C: _apple_maker_note(_UUID),
+    }
+    tiff: bytes = exif.tobytes().removeprefix(b"Exif\0\0")
+    return b"\0\0\0\x06Exif\0\0" + tiff
+
+
+@pytest.mark.parametrize("command", ["info", "live-photos"])
+def test_commands_finish_on_a_heic_with_a_looping_box(
+    tmp_path: Path,
+    command: str,
+) -> None:
+    """One damaged HEIC neither hangs a command nor goes unreported (#559)."""
+    path = tmp_path / "damaged.heic"
+    path.write_bytes(looping_heic(_apple_item()))
+    target = path if command == "info" else tmp_path
+
+    result = run_script(
+        [
+            sys.executable,
+            "-c",
+            "from winnow.cli import main; main()",
+            command,
+            str(target),
+        ],
+        env=os.environ,
+        cwd=tmp_path,
+        timeout=15,
+    )
+
+    assert_that(result.returncode).is_equal_to(0)
+    assert_that(result.stderr).contains("damaged.heic could not be read: box b'hdlr'")
+
+
+def test_heic_pillow_cannot_open_keeps_its_metadata(tmp_path: Path) -> None:
+    """The fallback gives a HEIC's size, date, offset and content identifier."""
+    path = tmp_path / "a.heic"
+    path.write_bytes(Heic(_apple_item()).build())
+    with pytest.raises(UnidentifiedImageError):
+        Image.open(path)
+
+    metadata = extract_image_metadata(path)
+
+    assert_that((metadata.width, metadata.height)).is_equal_to((4032, 3024))
+    assert_that(metadata.captured_at).is_equal_to(datetime(2024, 3, 1, 12, 34, 56))
+    assert_that(read_exif(path)["EXIF OffsetTimeOriginal"]).is_equal_to("+09:00")
+    assert_that(read_maker_note_tags(path)).is_equal_to({"Tag 0x0011": _UUID})
+
+
+def test_read_exif_without_an_exif_item_is_empty(tmp_path: Path) -> None:
+    """A box file that holds no EXIF gives no tags on either path."""
+    path = tmp_path / "a.heic"
+    path.write_bytes(ftyp("heic") + box(b"meta", b"\0" * 4))
+
+    assert_that(read_exif(path)).is_empty()
+    assert_that(read_maker_note_tags(path)).is_empty()
+
+
+@pytest.mark.parametrize(
+    "head",
+    [
+        *(ftyp(brand, ("mif1",)) for brand in ("heic", "avif", "mif1", "msf1", "crx ")),
+        box(b"free") + ftyp("heic"),
+        b"\0\0\0\x0cJXL \r\n\x87\n" + ftyp("jxl "),
+    ],
+    ids=["heic", "avif", "mif1", "msf1", "cr3", "free_first", "jpeg_xl"],
+)
+def test_exifread_never_receives_a_file_made_of_boxes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    head: bytes,
+) -> None:
+    """No path hands an ISO-BMFF file to exifread, whatever its brand."""
+    built = Heic(_apple_item(), iloc_version=1, method=1).build()
+    path = tmp_path / "a.heic"
+    path.write_bytes(head + built[built.index(b"meta") - 4 :])
+    process, heads = exifread.process_file, []
+
+    def spy(handle: BinaryIO, *, details: bool = True, **_: bool) -> object:
+        heads.append(handle.read(12))
+        handle.seek(0)
+        return process(handle, details=details)
+
+    monkeypatch.setattr(exifread, "process_file", spy)
+    detection = detect(path).model_copy(update={"media_type": MediaType.IMAGE})
+
+    ExifReader().read(path, detection=detection)
+    tags = read_exif(path)
+    read_maker_note_tags(path)
+
+    assert_that([is_bmff(found) for found in heads]).does_not_contain(True)
+    assert_that(tags["EXIF DateTimeOriginal"]).is_equal_to("2024:03:01 12:34:56")
+
+
+_NEEDS_HEIF_ENCODER = pytest.mark.skipif(
+    not heif_encoding_supported(),
+    reason="pillow-heif HEIF encoder unavailable",
+)
+
+
+def _dated_exif(date: str, offset: str, size: tuple[int, int], uuid: str) -> bytes:
+    """Encode the EXIF of one image of a two-image file.
+
+    Args:
+        date: Its capture date.
+        offset: Its UTC offset.
+        size: The dimensions it names.
+        uuid: Its Apple content identifier; none when empty.
+
+    Returns:
+        The EXIF block.
+    """
+    exif = _apple_exif(_apple_maker_note(uuid) if uuid else None)
+    exif[ExifTags.IFD.Exif] = {
+        **exif[ExifTags.IFD.Exif],
+        **{0x9003: date, 0x9011: offset, 0xA002: size[0], 0xA003: size[1]},
+    }
+    data: bytes = exif.tobytes()
+    return data
+
+
+@_NEEDS_HEIF_ENCODER
+@pytest.mark.parametrize("primary", [0, 1])
+@pytest.mark.parametrize("apple", [0, 1])
+def test_two_image_heic_reads_the_primary_image_on_every_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    primary: int,
+    apple: int,
+) -> None:
+    """The fallback agrees with Pillow on whose size, date and identifier it is."""
+    path = tmp_path / "a.heic"
+    blocks = [
+        _dated_exif("2001:01:01 01:01:01", "+01:00", (64, 64), ""),
+        _dated_exif("2002:02:02 02:02:02", "+02:00", (80, 48), ""),
+    ]
+    size = ((64, 64), (80, 48))[apple]
+    date, offset = (
+        ("2001:01:01 01:01:01", "+01:00"),
+        ("2002:02:02 02:02:02", "+02:00"),
+    )[apple]
+    blocks[apple] = _dated_exif(date, offset, size, _UUID)
+    path.write_bytes(two_image_heif(blocks[0], blocks[1], primary=primary))
+    pillow = extract_image_metadata(path)
+    with Image.open(path) as image:
+        pillow_offset = image.getexif().get_ifd(ExifTags.IFD.Exif)[0x9011]
+    identifier = {"Tag 0x0011": _UUID} if apple == primary else {}
+    assert_that(read_maker_note_tags(path)).is_equal_to(identifier)
+
+    def refuse(*_args: object, **_kwargs: object) -> Image.Image:
+        raise UnidentifiedImageError("refused")
+
+    monkeypatch.setattr(Image, "open", refuse)
+    fallback = extract_image_metadata(path)
+
+    assert_that((fallback.width, fallback.height, fallback.captured_at)).is_equal_to(
+        (pillow.width, pillow.height, pillow.captured_at),
+    )
+    assert_that(read_exif(path)["EXIF OffsetTimeOriginal"]).is_equal_to(pillow_offset)
+    assert_that(read_maker_note_tags(path)).is_equal_to(identifier)
+
+
+def test_read_maker_note_tags_warns_about_a_cut_apple_note(tmp_path: Path) -> None:
+    """A damaged Apple MakerNote in a HEIC is reported like other damage."""
+    exif = _apple_exif(_apple_maker_note(_UUID)[:-8])
+    tiff = exif.tobytes().removeprefix(b"Exif\0\0")
+    path = tmp_path / "a.heic"
+    path.write_bytes(Heic(b"\0\0\0\x06Exif\0\0" + tiff).build())
+    messages: list[str] = []
+    sink = logger.add(messages.append, level="WARNING", format="{message}")
+
+    try:
+        tags = read_maker_note_tags(path)
+    finally:
+        logger.remove(sink)
+
+    assert_that(tags).is_empty()
+    assert_that(messages).is_length(1)
+    assert_that(messages[0]).contains("a.heic may be incomplete", "Apple MakerNote")

@@ -13,6 +13,10 @@ How a file is read:
   EXIF block of a JPEG, PNG, WebP, HEIC or AVIF, or the whole of a TIFF file
   (DNG and other TIFF-based RAW included). Later pages of a TIFF describe
   other images and are not read.
+- ISO-BMFF images (HEIC, HEIF, AVIF) and JPEG XL. When Pillow cannot open
+  one, or finds no EXIF in it, winnow's own bounded walk
+  (:func:`~winnow.media.readers._bmff.scan_bmff`) finds the EXIF items of
+  the primary image. What is damaged or not supported there gives an issue.
 - Blocks. A PNG or WebP is never opened as an image: winnow walks its
   chunks (:func:`~winnow.media.readers._segments.scan_chunks`), so damaged
   pixels cost nothing. A PNG chunk whose checksum is wrong is damage and
@@ -29,9 +33,9 @@ How a file is read:
 - IPTC comes from the buffer Pillow holds for a JPEG (its ``0x0404``
   Photoshop resource), from the ``APP13`` segments of a JPEG it cannot open,
   or from a TIFF's tag 33723, split by winnow's IIM parser.
-- A container none of these covers (HEIC, AVIF or a RAW that is not
-  TIFF-based, when Pillow cannot open it) is read by exifread alone. Nothing
-  checks that structure, so an issue always says the result is unverified.
+- A container none of these covers (a RAW that is not TIFF-based, when Pillow
+  cannot open it) is not read, and an issue says so. exifread only ever sees
+  the small clean structures winnow writes, never a file.
 
 Damage is reported and never published as a value: each damaged block (JPEG
 segments, image chunks, TIFF tags, EXIF, ExifIFD, GPS, MakerNote, IPTC,
@@ -90,7 +94,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import BinaryIO, Final, NamedTuple, TypeVar
+from typing import Final, NamedTuple, TypeVar
 
 import exifread
 import PIL
@@ -110,6 +114,7 @@ from winnow.media._dates import (
 )
 from winnow.media._detect_base import DetectionResult
 from winnow.media.image import decode_apple_maker_note
+from winnow.media.readers._bmff import is_bmff, scan_bmff
 from winnow.media.readers._segments import (
     IPTC_NAA,
     MAKER_NOTE,
@@ -498,7 +503,10 @@ def _read_with_pillow(
     """
     if _head(path)[:4] in _TIFF_HEADS:
         return _read_tiff(path, _PILLOW, issues)
-    observations = _exif_blocks(path, _pillow_exif(image), issues)
+    blocks = _pillow_exif(image)
+    if not blocks and is_bmff(_head(path)):
+        return _read_bmff(path, issues)
+    observations = _exif_blocks(path, blocks, issues)
     observations.extend(_iptc_observations(path, _pillow_iptc(image), issues))
     return observations
 
@@ -561,7 +569,10 @@ def _read_fallback(
         return _read_jpeg(path, issues)
     if _head(path)[:4] in _TIFF_HEADS:
         return _read_tiff(path, _EXIFREAD, issues)
-    return _read_unchecked(path, issues)
+    if is_bmff(_head(path)):
+        return _read_bmff(path, issues)
+    issues.append(_not_read("no EXIF was read: winnow cannot search this container"))
+    return []
 
 
 def _read_jpeg(path: Path, issues: list[ReadIssue]) -> list[Observation]:
@@ -611,6 +622,25 @@ def _read_chunks(path: Path, issues: list[ReadIssue]) -> list[Observation]:
         exif, problems = scan_chunks(handle)
     if problems:
         issues.append(_failed("Image chunks", "; ".join(problems)))
+    return _exif_blocks(path, exif, issues)
+
+
+def _read_bmff(path: Path, issues: list[ReadIssue]) -> list[Observation]:
+    """Read the EXIF items of an ISO-BMFF or JPEG XL image.
+
+    Args:
+        path: The file.
+        issues: Receives a ``failed`` issue when EXIF may be missing, and per
+            damaged block.
+
+    Returns:
+        The observations.
+    """
+    with path.open("rb") as handle:
+        exif, problems = scan_bmff(handle)
+    if problems:
+        state = "EXIF may be incomplete" if exif else "EXIF could not be read"
+        issues.append(_not_read(f"{state}: {'; '.join(problems)}"))
     return _exif_blocks(path, exif, issues)
 
 
@@ -824,31 +854,16 @@ def _decode_with_exifread(data: bytes) -> dict[tuple[str, int], object]:
     Returns:
         ``(ifd, tag) -> value``.
     """
-    return _exifread_values(io.BytesIO(data))
-
-
-def _exifread_values(handle: BinaryIO) -> dict[tuple[str, int], object]:
-    """Run exifread without MakerNote details or thumbnails.
-
-    Args:
-        handle: The file or structure.
-
-    Returns:
-        ``(ifd, tag) -> value`` of every tag this reader uses. A
-        ``GPSTimeStamp`` that is not RATIONAL is given as text, which is no
-        time.
-    """
-    found = exifread.process_file(handle, details=False, extract_thumbnail=False)
-    values = {
+    found = exifread.process_file(
+        io.BytesIO(data),
+        details=False,
+        extract_thumbnail=False,
+    )
+    return {
         (tag.ifd, tag.tag): getattr(found[tag.exifread], "values", None)
         for tag in _ALL_TAGS
         if tag.exifread in found
     }
-    stamp = found.get(_GPS_TIME.exifread)
-    if stamp is not None and getattr(stamp, "field_type", None) != _RATIONAL_TYPE:
-        key = (_GPS_TIME.ifd, _GPS_TIME.tag)
-        values[key] = _raw(values[key])
-    return values
 
 
 @dataclass(frozen=True, slots=True)
@@ -887,35 +902,16 @@ def _head(path: Path) -> bytes:
         return handle.read(12)
 
 
-def _read_unchecked(path: Path, issues: list[ReadIssue]) -> list[Observation]:
-    """Read a container only exifread knows how to search.
-
-    exifread keeps one value per tag, reads past the end of the EXIF block
-    and does not say when it found nothing it could read, so an issue is
-    always added.
+def _not_read(message: str) -> ReadIssue:
+    """Report EXIF that is, or may be, in the file and was not read.
 
     Args:
-        path: The file, which Pillow cannot open.
-        issues: Receives that issue, or one for exifread's failure.
+        message: What was not read, and why.
 
     Returns:
-        The EXIF observations.
+        A ``failed`` issue for this reader.
     """
-    with path.open("rb") as handle:
-        values = _guarded("exifread", issues, partial(_exifread_values, handle))
-    if values is None:
-        return []
-    found = "its values are not checked" if values else "no EXIF was read"
-    issues.append(
-        ReadIssue(
-            reader=READER_NAME,
-            status="failed",
-            message=f"EXIF unverified: only exifread reads this container; {found}",
-        ),
-    )
-    writer = _Writer(path, SourceKind.EXIF, "exif", _EXIFREAD.name, _EXIFREAD.version)
-    copies = {key: [_Copy(0, 0, value)] for key, value in values.items()}
-    return _exif_observations(_Tags(copies, writer))
+    return ReadIssue(reader=READER_NAME, status="failed", message=message)
 
 
 def _failed(block: str, detail: str) -> ReadIssue:
