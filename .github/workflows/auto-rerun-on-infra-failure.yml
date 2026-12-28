@@ -88,9 +88,11 @@ jobs:
       # the ::error:: line lgtm-ci's Docker readiness wait prints when
       # `docker info` hangs after harden-runner starts, which lgtm-ci itself
       # classifies as infrastructure (infra_canary_signatures). Seen in Docker
-      # run 43917277896 attempt 1, which passed when re-run by hand.
-      signatures: |-
-        Docker info timed out after harden-runner initialized
+      # runs 43917277896 and 45171088000. The text before the tab names the
+      # step: the line counts only when that step is the one that failed, so
+      # a real failure elsewhere in the job is not re-run (#481).
+      signatures: "Wait for hardener Docker readiness\tDocker info timed out\
+        \ after harden-runner initialized"
       egress-policy: block
       # github-results: GitHub's API plus the results storage hosts that
       # job-log downloads redirect to.
