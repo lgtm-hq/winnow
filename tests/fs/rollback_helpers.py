@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from winnow.fs import FileSystemTransaction
+from winnow.fs import FileSystemTransaction, _path_ops
 
 
 def abort_after(
@@ -150,7 +150,7 @@ def before_mutation(
         (Path, "unlink"),
         (Path, "mkdir"),
         (os, "link"),
-        (shutil, "rmtree"),
+        (_path_ops, "remove_tree"),
         (shutil, "copy2"),
     ):
         monkeypatch.setattr(owner, name, hook(getattr(owner, name)))

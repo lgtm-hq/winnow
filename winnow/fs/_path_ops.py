@@ -15,6 +15,8 @@ import stat
 from pathlib import Path
 from uuid import uuid4
 
+from winnow.fs._tree_removal import remove_tree
+
 
 def copy_path(
     *,
@@ -69,7 +71,7 @@ def remove_path(path: Path) -> None:
         path.unlink()
         return
     try:
-        shutil.rmtree(path)
+        remove_tree(path)
     except PermissionError:
         modes: list[tuple[str, int]] = []
 
@@ -86,7 +88,7 @@ def remove_path(path: Path) -> None:
                     child = os.path.join(folder, name)
                     if not os.path.islink(child):
                         unlock(child)
-            shutil.rmtree(path)
+            remove_tree(path)
         except OSError:
             for folder, mode in reversed(modes):
                 with contextlib.suppress(OSError):
