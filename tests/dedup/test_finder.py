@@ -564,14 +564,11 @@ def test_band_index_finds_every_brute_force_near_match() -> None:
 def test_equal_hash_bucket_preserves_all_verified_pairs() -> None:
     """Three files with one equal digest retain all three pair claims."""
     digest = f"phash:8:{_ONES}"
-    groups = find_duplicates(
-        [_image("/a.jpg", digest), _image("/b.jpg", digest), _image("/c.jpg", digest)],
-        threshold=0,
-    )
+    files = [_image(f"/{name}.jpg", digest) for name in "abc"]
 
-    assert_that(groups).is_length(1)
-    pairs = {(pair.path_a, pair.path_b) for pair in groups[0].pairs}
-    assert_that(pairs).is_equal_to(
+    kept, _ = _collect(list(DuplicateFinder(threshold=0).iter_candidate_batches(files)))
+
+    assert_that({(pair.path_a, pair.path_b) for pair in kept}).is_equal_to(
         {
             (Path("/a.jpg"), Path("/b.jpg")),
             (Path("/a.jpg"), Path("/c.jpg")),
@@ -605,18 +602,13 @@ def test_chain_does_not_invent_endpoint_edge() -> None:
 
 def test_near_buckets_with_multiple_files_emit_all_cross_pairs() -> None:
     """Multiple files in two near buckets retain all six actual pairs."""
-    groups = find_duplicates(
-        [
-            _image("/a1.jpg", "0000"),
-            _image("/a2.jpg", "0000"),
-            _image("/b1.jpg", "0001"),
-            _image("/b2.jpg", "0001"),
-        ],
-        threshold=1,
-    )
+    hashes = {"a1": "0000", "a2": "0000", "b1": "0001", "b2": "0001"}
+    files = [_image(f"/{name}.jpg", value) for name, value in hashes.items()]
 
-    assert_that(groups).is_length(1)
-    assert_that(groups[0].pairs).is_length(6)
+    kept, _ = _collect(list(DuplicateFinder(threshold=1).iter_candidate_batches(files)))
+
+    assert_that({(pair.path_a, pair.path_b) for pair in kept}).is_length(6)
+    assert_that([pair.distance for pair in kept]).is_equal_to([0, 0, 1, 1, 1, 1])
 
 
 @pytest.mark.parametrize(

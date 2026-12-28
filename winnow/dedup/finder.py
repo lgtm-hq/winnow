@@ -209,6 +209,9 @@ class DuplicateFinder:
     ) -> list[DuplicateGroup]:
         """Group similar files into duplicate groups sorted by size.
 
+        A group's pairs are the links that joined it, not every close pair in it;
+        :meth:`iter_candidate_batches` gives those.
+
         Args:
             files: Media files paired with their perceptual hashes.
             assume_algorithm: Algorithm, or its name as in
@@ -406,19 +409,14 @@ class DuplicateFinder:
         """
         union_find = UnionFind(len(items))
         edges: list[_Edge] = []
-        for left, right, distance in self._iter_partition_edges(
-            decoded=decoded,
+        buckets = _build_buckets(decoded=decoded, indices=indices)
+        _link_exact_duplicates(buckets=buckets, union_find=union_find, edges=edges)
+        self._link_similar_hashes(
+            buckets=buckets,
             bit_length=bit_length,
-            indices=indices,
-        ):
-            union_find.union(left, right)
-            edges.append(
-                _Edge(
-                    index_a=left,
-                    index_b=right,
-                    similarity=_similarity(distance=distance, bit_length=bit_length),
-                ),
-            )
+            union_find=union_find,
+            edges=edges,
+        )
         return _assemble_groups(
             items=items,
             media_type=media_type,
@@ -426,6 +424,41 @@ class DuplicateFinder:
             union_find=union_find,
             edges=edges,
         )
+
+    def _link_similar_hashes(
+        self,
+        *,
+        buckets: dict[int, list[int]],
+        bit_length: int,
+        union_find: UnionFind,
+        edges: list[_Edge],
+    ) -> None:
+        """Union bucket representatives within the distance threshold.
+
+        Args:
+            buckets: Mapping of hash value to member indices.
+            bit_length: Hash bit length shared by every bucket.
+            union_find: Disjoint-set structure to update in place.
+            edges: Edge list to append near-match relationships to.
+        """
+        representatives = {value: members[0] for value, members in buckets.items()}
+        candidates = candidate_pairs(
+            values=list(representatives),
+            bit_length=bit_length,
+            threshold=self.threshold,
+        )
+        for value_a, value_b in candidates:
+            distance = (value_a ^ value_b).bit_count()
+            index_a = representatives[value_a]
+            index_b = representatives[value_b]
+            union_find.union(index_a, index_b)
+            edges.append(
+                _Edge(
+                    index_a=index_a,
+                    index_b=index_b,
+                    similarity=_similarity(distance=distance, bit_length=bit_length),
+                ),
+            )
 
     @staticmethod
     def _reject_duplicate_paths(items: list[HashedFile]) -> None:
@@ -547,6 +580,25 @@ def _build_buckets(
     return buckets
 
 
+def _link_exact_duplicates(
+    *,
+    buckets: dict[int, list[int]],
+    union_find: UnionFind,
+    edges: list[_Edge],
+) -> None:
+    """Union files with identical hashes and record exact-match edges.
+
+    Args:
+        buckets: Mapping of hash value to member indices.
+        union_find: Disjoint-set structure to update in place.
+        edges: Edge list to append exact-match relationships to.
+    """
+    for members in buckets.values():
+        for previous, current in zip(members, members[1:], strict=False):
+            union_find.union(previous, current)
+            edges.append(_Edge(index_a=previous, index_b=current, similarity=1.0))
+
+
 def _assemble_groups(
     *,
     items: list[HashedFile],
@@ -579,24 +631,18 @@ def _assemble_groups(
     for root, members in members_by_root.items():
         if len(members) < 2:
             continue
-        groups.append(
-            DuplicateGroup(
-                group_number=1,
-                media_type=media_type,
-                files=[items[index].path for index in members],
-                pairs=[
-                    DuplicatePair(
-                        path_a=items[edge.index_a].path,
-                        path_b=items[edge.index_b].path,
-                        similarity=edge.similarity,
-                    )
-                    for edge in sorted(
-                        edges_by_root[root],
-                        key=lambda edge: (edge.index_a, edge.index_b),
-                    )
-                ],
-            ),
-        )
+        group = DuplicateGroup(group_number=1, media_type=media_type)
+        for path in sorted(items[index].path for index in members):
+            group.add_file(path)
+        for edge in edges_by_root[root]:
+            group.add_pair(
+                DuplicatePair(
+                    path_a=items[edge.index_a].path,
+                    path_b=items[edge.index_b].path,
+                    similarity=edge.similarity,
+                ),
+            )
+        groups.append(group)
     return groups
 
 
