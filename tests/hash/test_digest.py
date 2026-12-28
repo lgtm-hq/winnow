@@ -6,7 +6,13 @@ import pytest
 from assertpy import assert_that
 
 from winnow.exceptions import HashError
-from winnow.hash import PerceptualHash, hamming_distance, parse_digest
+from winnow.hash import (
+    DecodedDigest,
+    PerceptualHash,
+    decode_digest,
+    hamming_distance,
+    parse_digest,
+)
 from winnow.models.enums import HashAlgorithm
 
 
@@ -65,9 +71,37 @@ def test_parse_digest_accepts_serialize_output() -> None:
     ],
 )
 def test_parse_digest_rejects_invalid_input(value: str) -> None:
-    """Invalid strings raise ``HashError`` rather than a builtin exception."""
-    with pytest.raises(HashError):
+    """Invalid strings raise the same ``HashError`` from both readers."""
+    with pytest.raises(HashError) as parse_error:
         parse_digest(value)
+    with pytest.raises(HashError) as decode_error:
+        decode_digest(value)
+
+    assert_that(str(decode_error.value)).is_equal_to(str(parse_error.value))
+
+
+@pytest.mark.parametrize(
+    ("value", "algorithm"),
+    [
+        ("8000000000000000", None),
+        ("0x8000000000000000", None),
+        ("ahash:8:8000000000000000", "ahash"),
+        ("dhash:8:8000000000000000", "dhash"),
+        ("  phash:8:8000000000000000  ", "phash"),
+        ("whash:8:8000000000000000", "whash"),
+    ],
+    ids=["bare", "prefixed", "ahash", "dhash", "phash_padded", "whash"],
+)
+def test_decode_digest_keeps_the_algorithm(value: str, algorithm: str | None) -> None:
+    """A serialized digest names its algorithm; a bare one has none."""
+    decoded = decode_digest(value)
+
+    assert_that(decoded).is_equal_to(
+        DecodedDigest(value=1 << 63, bit_length=64, algorithm=algorithm),
+    )
+    assert_that(parse_digest(value)).is_equal_to(
+        (decoded.value, decoded.bit_length),
+    )
 
 
 @pytest.mark.parametrize(

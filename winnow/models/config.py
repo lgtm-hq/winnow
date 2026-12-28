@@ -10,6 +10,9 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from winnow.models.enums import HashAlgorithm, MediaCategory, SortOrder, SymlinkPolicy
 
+DEFAULT_HASH_DISTANCE_THRESHOLD = 8
+"""Default maximum Hamming distance for two perceptual hashes to match."""
+
 
 class CacheSettings(BaseModel):
     """Cache behavior used by duplicate scanning and metadata extraction."""
@@ -125,7 +128,10 @@ class WinnowConfig(BaseModel):
 
     hash_algorithm: HashAlgorithm = HashAlgorithm.SHA256
     exact_hash_match_threshold: float = Field(default=1.0, ge=0.0, le=1.0)
-    perceptual_hash_distance_threshold: int = Field(default=8, ge=0)
+    perceptual_hash_distance_threshold: int = Field(
+        default=DEFAULT_HASH_DISTANCE_THRESHOLD,
+        ge=0,
+    )
     sort_order: SortOrder = SortOrder.BY_QUALITY
     media_categories: list[MediaCategory] = Field(
         default_factory=lambda: [MediaCategory.ALL],
