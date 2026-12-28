@@ -21,6 +21,48 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+## [0.38.1] - 2026-12-28
+
+### Changed
+
+- **ci**: generate the egress reference from pinned lgtm-ci (#552) (57ce5c8)
+- **deps**: update lintro to 0.195.0 (minor) (#550) (7bcf82b)
+- **deps**: update dependency lgtm-hq/lgtm-ci to v0.130.0 (minor) (#534) (d6b9ce9)
+- **deps**: update lintro to 0.194.0 (minor) (#535) (655b093)
+- **deps**: update dependency lgtm-hq/lgtm-ci to v0.129.0 (minor) (#523) (db9c225)
+- **deps**: update python:3.15-slim docker digest to 0f67aa5 (#530) (fbda057)
+- **deps**: update lintro to 0.193.0 (minor) (#533) (d0a2c3b)
+- **security**: time-box the unfixed pillow ImageMath advisory (#532) (ca4e265)
+- **deps**: update lintro to 0.192.0 (minor) (#529) (1d28165)
+- **deps**: update lintro to 0.191.0 (minor) (#528) (8b92c5d)
+- **deps**: lock file maintenance (#527) (7cbedfe)
+- **deps**: update python:3.15-slim docker digest to 614f360 (#526) (5829ec4)
+- **deps**: update python:3.15-slim docker digest to 5983850 (#525) (ca86c7d)
+- **deps**: update python:3.15-slim docker digest to edf7a16 (#524) (a269e1b)
+- **deps**: update step-security/harden-runner action to v2.24.1 (patch) (#522)
+  (427d5cc)
+- **deps**: catch up on all Renovate updates (#521) (52dfdf8)
+- **deps**: lock file maintenance (#518) (a409b1f)
+- **deps**: update dependency astral-sh/uv to 0.13.17 (patch) (#508) (473d85e)
+- **deps**: update dependency lgtm-hq/lgtm-ci to v0.125.0 (minor) (#510) (ca09ea7)
+- **deps**: update lintro to 0.190.0 (minor) (#515) (941febb)
+- **deps**: catch up on all Renovate updates (#517) (489d8cc)
+- **deps**: lock file maintenance (#516) (5358e2a)
+- **deps**: update lintro to 0.189.0 (minor) (#514) (a13040f)
+- **deps**: update lintro to 0.188.2 (minor) (#513) (44928ad)
+- **deps**: update lintro to 0.187.0 (minor) (#499) (e525551)
+- **deps**: update python:3.15-slim docker digest to b70a7fb (#512) (3cb7d28)
+- **deps**: catch up on all Renovate updates (#511) (d9e5e74)
+- **deps**: catch up on all Renovate updates (#507) (42c9fed)
+- **deps**: catch up on all Renovate updates (#506) (3f82d68)
+- **deps**: update python:3.15-slim docker digest to 41ffdbb (#504) (c31e387)
+
+### Fixed
+
+- **media**: make the default media type fallback reproducible across hosts (#480)
+  (7b92052)
+- **security**: restore Gitleaks default detector rules (#551) (ac5a763)
+
 ## [0.38.0] - 2026-12-09
 
 ### Added
