@@ -147,7 +147,9 @@ The full rules are in [ADR 0004](adr/0004-capture-date-resolver.md).
 
 Edit, copy, arrival, upload, release, digitizing, recording, container and filesystem
 times never date a file. Evidence collected while the file changed dates nothing
-(`stale-evidence`). The first rule below with usable evidence fires:
+(`stale-evidence`). The first rule below with usable evidence fires. The numbers only
+show the order; ADR 0004 and the code number the rules as #396 does, so cite a rule by
+its id:
 
 1. `exif-original-offset`: EXIF or XMP `DateTimeOriginal` with an offset from the file.
 2. `quicktime-creationdate`: `com.apple.quicktime.creationdate` with its offset.

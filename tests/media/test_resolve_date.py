@@ -110,14 +110,6 @@ PREEMPTED: dict[str, tuple[Scenario, str]] = {
         lambda: [gps("2019-07-04T01:10:12"), iptc("2019-07-04T10:10:10")],
         "iptc-xmp-date-created",
     ),
-    "sidecar-takeout": (
-        lambda: [takeout("2019-07-04T01:10:10"), iptc("2019-07-04T10:10:10", 540)],
-        "iptc-xmp-date-created",
-    ),
-    "sidecar-xmp": (
-        lambda: [sidecar_xmp("2019-07-04T10:10:10"), iptc("2019-07-04T10:10:10")],
-        "iptc-xmp-date-created",
-    ),
     "png-creation-time": (
         lambda: [png("2019-07-04T10:10:10"), iptc("2019-07-04T10:10:10")],
         "iptc-xmp-date-created",
@@ -128,6 +120,18 @@ PREEMPTED: dict[str, tuple[Scenario, str]] = {
     ),
 }
 """Per rule: its input plus an agreeing input of a higher rule, and the winner."""
+
+SIDECAR_HINTS: dict[str, Scenario] = {
+    "sidecar-takeout": lambda: [
+        takeout("2019-07-04T01:10:10"),
+        iptc("2019-07-04T10:10:10", 540),
+    ],
+    "sidecar-xmp": lambda: [
+        sidecar_xmp("2019-07-04T10:10:10"),
+        iptc("2019-07-04T10:10:10"),
+    ],
+}
+"""Per rule awaiting #402: its input plus an agreeing embedded date."""
 
 
 @pytest.fixture
@@ -141,11 +145,17 @@ def default_policy() -> DatePolicy:
 
 
 def test_every_rule_has_cases() -> None:
-    """Each rule fires in a case or awaits #402; all but the first can be preempted."""
+    """Each rule fires in a case and, but for the first, is preempted in one.
+
+    The sidecar rules do neither until #402: their inputs are only hints.
+    """
     rule_ids = [rule.rule_id for rule in CAPTURE_RULES]
 
     assert_that(sorted([*FIRES, *AWAITING_ASSOCIATION])).is_equal_to(sorted(rule_ids))
-    assert_that(sorted(PREEMPTED)).is_equal_to(sorted(rule_ids[1:]))
+    assert_that(sorted([*PREEMPTED, *AWAITING_ASSOCIATION])).is_equal_to(
+        sorted(rule_ids[1:]),
+    )
+    assert_that(sorted(SIDECAR_HINTS)).is_equal_to(sorted(AWAITING_ASSOCIATION))
 
 
 @pytest.mark.parametrize("rule_id", list(FIRES), ids=list(FIRES))
@@ -184,6 +194,26 @@ def test_rule_preempted(rule_id: str, default_policy: DatePolicy) -> None:
     assert_that(decision.rule_id).is_equal_to(winner)
     assert_that(decision.value).is_equal_to(observations[1].value)
     assert_that(decision.conflicts).is_empty()
+
+
+@pytest.mark.parametrize("rule_id", list(SIDECAR_HINTS), ids=list(SIDECAR_HINTS))
+def test_sidecar_stays_a_hint_beside_an_embedded_date(
+    rule_id: str,
+    default_policy: DatePolicy,
+) -> None:
+    """Until #402 a sidecar is set aside before any rule sees it.
+
+    Args:
+        rule_id: The rule its input is meant for.
+        default_policy: The default policy.
+    """
+    observations = SIDECAR_HINTS[rule_id]()
+
+    decision = resolve_capture_date(evidence(*observations), policy=default_policy)
+
+    assert_that(decision.rule_id).is_equal_to("iptc-xmp-date-created")
+    assert_that(decision.value).is_equal_to(observations[1].value)
+    assert_that(reasons(decision)).is_equal_to({0: "sidecar-unverified"})
 
 
 def test_gps_only_fires_only_alone(default_policy: DatePolicy) -> None:
@@ -312,7 +342,9 @@ def test_gps_agreement_confirms_under_explicit_tolerance() -> None:
         pytest.param(
             timedelta(seconds=1), Certainty.CONFIRMED, id="gap-equals-tolerance"
         ),
-        pytest.param(timedelta(milliseconds=999), Certainty.PROBABLE, id="gap-over"),
+        pytest.param(
+            timedelta(microseconds=999_999), Certainty.PROBABLE, id="gap-over"
+        ),
     ],
 )
 def test_gps_tolerance_boundary(tolerance: timedelta, certainty: Certainty) -> None:
@@ -1020,14 +1052,33 @@ def test_policy_rejects_invalid_values(
         )
 
 
-def test_policy_accepts_any_aware_clock() -> None:
-    """``now`` in another zone means the same instant."""
-    tokyo = NOW.astimezone(timezone(timedelta(hours=9)))
-    observations = [dto("2026-11-14T08:30:00", 540)]
+@pytest.mark.parametrize(
+    ("value", "offset", "expected"),
+    [
+        pytest.param("2026-11-14T08:30:00", 540, {}, id="instant-before"),
+        pytest.param("2026-11-14T09:30:00", 540, {0: "future"}, id="instant-after"),
+        pytest.param("2026-11-14T14:00:00", None, {}, id="wall-possible"),
+        pytest.param("2026-11-14T14:00:01", None, {0: "future"}, id="wall-too-late"),
+    ],
+)
+def test_policy_accepts_any_aware_clock(
+    value: str,
+    offset: int | None,
+    expected: dict[int, str],
+) -> None:
+    """``now`` in another zone means the same instant, not its wall reading.
 
-    decision = resolve_capture_date(evidence(*observations), policy=policy(now=tokyo))
+    Args:
+        value: The capture time.
+        offset: Its offset in minutes, if any.
+        expected: The rejections.
+    """
+    tokyo = policy(now=NOW.astimezone(timezone(timedelta(hours=9))))
 
-    assert_that(reasons(decision)).is_equal_to({})
+    decision = resolve_capture_date(evidence(dto(value, offset)), policy=tokyo)
+
+    assert_that(reasons(decision)).is_equal_to(expected)
+    assert_that(tokyo.now_utc.isoformat()).is_equal_to(NOW.isoformat())
 
 
 @pytest.fixture
