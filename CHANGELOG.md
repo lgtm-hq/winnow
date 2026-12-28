@@ -21,6 +21,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+## [0.40.0] - 2026-12-28
+
+### Added
+
+- **models**: add relationship tiers and their pure rules (#594) (3de17b4)
+
 ## [0.39.5] - 2026-12-28
 
 ### Fixed
