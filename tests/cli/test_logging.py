@@ -197,7 +197,7 @@ logger.error("through any other handler")
 """
     result = run_script(
         [sys.executable, "-c", code],
-        env=os.environ,
+        env=os.environ | {"LOGURU_AUTOINIT": "true"},
         cwd=tmp_path,
         timeout=60,
         check=True,
@@ -206,3 +206,25 @@ logger.error("through any other handler")
     assert_that(result.stdout).is_equal_to("True\n")
     assert_that(result.stderr.count("through the default handler")).is_equal_to(1)
     assert_that(result.stderr).does_not_contain("through any other handler")
+
+
+def test_first_sink_survives_without_a_default_sink(tmp_path: Path) -> None:
+    """With loguru's default sink switched off, sink 0 is the caller's own."""
+    code = """
+from click.testing import CliRunner
+from loguru import logger
+from winnow.cli import main
+sink = logger.add(lambda line: print(line, end=""), format="{message}")
+CliRunner().invoke(main, [])
+CliRunner().invoke(main, [])
+logger.error(f"sink {sink} is alive")
+"""
+    result = run_script(
+        [sys.executable, "-c", code],
+        env=os.environ | {"LOGURU_AUTOINIT": "False"},
+        cwd=tmp_path,
+        timeout=60,
+        check=True,
+    )
+
+    assert_that(result.stdout).is_equal_to("sink 0 is alive\n")

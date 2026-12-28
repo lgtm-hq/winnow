@@ -8,6 +8,7 @@ alone, loguru prints every debug line on stderr. Only the root command calls
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import Final
@@ -18,6 +19,9 @@ from loguru import logger
 __all__ = ["configure_logging"]
 
 _LOGURU_DEFAULT_SINK: Final = 0
+_LOGURU_OFF: Final = frozenset({"0", "false", "no", "n", "nok", "off"})
+"""The values of ``LOGURU_AUTOINIT`` that loguru reads as "no default sink"."""
+
 _DEBUG_FORMAT: Final = "%(levelname)s | %(name)s - %(message)s"
 
 
@@ -69,7 +73,11 @@ def _configure_loguru(level: int) -> None:
     Args:
         level: The lowest level to show.
     """
-    for sink in (_LOGURU_DEFAULT_SINK, _INSTALLED.sink):
+    sinks = [_INSTALLED.sink]
+    if os.environ.get("LOGURU_AUTOINIT", "").lower() not in _LOGURU_OFF:
+        # Without a default sink, its number belongs to someone else's.
+        sinks.append(_LOGURU_DEFAULT_SINK)
+    for sink in sinks:
         if sink is not None:
             with suppress(ValueError):  # already removed
                 logger.remove(sink)
