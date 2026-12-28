@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
+import struct
 import sys
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -70,17 +72,17 @@ def _hash(path: Path) -> object:
 
 
 def _write_oversized_icon(path: Path) -> None:
-    """Write an ICO that says it is 2x2 but holds a 10x10 PNG.
+    """Write an ICNS whose 16x16 entry holds a 32x32 PNG.
 
     Pillow only finds the real size, and refuses it, when it decodes the pixels.
 
     Args:
         path: The file to write.
     """
-    Image.new("RGB", (10, 10), "red").save(path, format="ICO", sizes=[(10, 10)])
-    data = bytearray(path.read_bytes())
-    data[6:8] = b"\x02\x02"
-    path.write_bytes(data)
+    png = io.BytesIO()
+    Image.new("RGB", (32, 32), "red").save(png, format="PNG")
+    entry = b"icp4" + struct.pack(">I", 8 + png.tell()) + png.getvalue()
+    path.write_bytes(b"icns" + struct.pack(">I", 8 + len(entry)) + entry)
 
 
 def _run_python(code: str, *, cwd: Path) -> list[object]:
@@ -168,9 +170,12 @@ def test_image_found_oversized_while_decoding_is_a_documented_failure(
     expected: type[WinnowError] | None,
 ) -> None:
     """The limit is also handled when only decoding the pixels reaches it."""
-    path = tmp_path / "large.ico"
+    path = tmp_path / "large.icns"
     _write_oversized_icon(path)
-    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", _PIXEL_LIMIT)
+    # Pillow refuses twice this: more than 16x16 pixels, fewer than 32x32.
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 300)
+    with Image.open(path) as image:
+        assert_that(image.size).is_equal_to((16, 16))
 
     _check_documented_failure(entry_point, path, expected)
 
@@ -236,12 +241,25 @@ print(json.dumps([before, winnow.media.heif_supported()]))
     assert_that(_run_python(code, cwd=tmp_path)).is_equal_to([False, True])
 
 
-def test_a_missing_heif_decoder_disables_heic_only(tmp_path: Path) -> None:
-    """Without pillow-heif a HEIC is a failed file and a PNG is still hashed."""
-    code = """
+@pytest.mark.parametrize(
+    "module",
+    ["pillow_heif", "_pillow_heif"],
+    ids=["missing", "broken"],
+)
+def test_without_a_working_heif_decoder_only_heic_fails(
+    tmp_path: Path,
+    module: str,
+) -> None:
+    """A HEIC is a failed file then, and a PNG is still hashed.
+
+    Args:
+        tmp_path: Working directory.
+        module: What cannot be imported: the package or its compiled part.
+    """
+    code = f"""
 import json, sys
 from pathlib import Path
-sys.modules["pillow_heif"] = None
+sys.modules["{module}"] = None
 from winnow.exceptions import HashError
 from winnow.hash import ImageHasher
 from winnow.media import heif_supported
@@ -287,3 +305,37 @@ def test_only_the_opener_calls_image_open() -> None:
     ]
 
     assert_that(found).is_equal_to(["_image_open.py"])
+
+
+def test_the_heif_decoder_is_registered_once_by_many_threads(tmp_path: Path) -> None:
+    """Threads that open the first image together do not load it twice."""
+    code = """
+import json, threading
+from concurrent.futures import ThreadPoolExecutor
+import pillow_heif
+from winnow._image_open import register_heif_decoder
+calls, start = [], threading.Barrier(8)
+register = pillow_heif.register_heif_opener
+def slow():
+    calls.append(1)
+    threading.Event().wait(0.05)
+    register()
+pillow_heif.register_heif_opener = slow
+def first():
+    start.wait()
+    return register_heif_decoder()
+with ThreadPoolExecutor(8) as pool:
+    found = [job.result() for job in [pool.submit(first) for _ in range(8)]]
+print(json.dumps([len(calls), all(found)]))
+"""
+
+    assert_that(_run_python(code, cwd=tmp_path)).is_equal_to([1, True])
+
+
+def test_a_heic_cut_short_is_a_documented_failure(tmp_path: Path) -> None:
+    """The decoder reports damage as a ``ValueError``; classifying maps it."""
+    path = tmp_path / "cut.heic"
+    path.write_bytes((_FIXTURES / "sample.heic").read_bytes()[:-1])
+
+    with pytest.raises(MediaError):
+        _open_for_classifying(path)

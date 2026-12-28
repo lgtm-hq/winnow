@@ -62,7 +62,12 @@ def open_image(path: Path) -> Iterator[Image.Image]:
     with ExitStack() as stack:
         try:
             image = stack.enter_context(open_image_file(path, load=True))
-        except (OSError, UnidentifiedImageError, ImageTooLargeError) as error:
+        except (
+            OSError,
+            UnidentifiedImageError,
+            ValueError,
+            ImageTooLargeError,
+        ) as error:
             raise MediaError(
                 f"could not read image: {error}",
                 operation="classify",

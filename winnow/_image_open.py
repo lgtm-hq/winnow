@@ -16,6 +16,8 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from functools import cache
 from pathlib import Path
+from threading import Lock
+from typing import Final
 
 from loguru import logger
 from PIL import Image, ImageFile
@@ -27,7 +29,9 @@ class ImageTooLargeError(WinnowError):
     """Raised when an image has more pixels than Pillow agrees to decode."""
 
 
-@cache
+_HEIF_LOCK: Final[Lock] = Lock()
+
+
 def register_heif_decoder() -> bool:
     """Let Pillow open HEIF/HEIC files, once per process.
 
@@ -37,9 +41,24 @@ def register_heif_decoder() -> bool:
     Returns:
         ``True`` when HEIF/HEIC files can be decoded.
     """
+    with _HEIF_LOCK:
+        return _load_heif_decoder()
+
+
+@cache
+def _load_heif_decoder() -> bool:
+    """Load ``pillow-heif`` and register it, if it works.
+
+    It imports without an error when its compiled part is broken, and would then
+    fail on every image Pillow is asked to open. So that part is called first.
+
+    Returns:
+        ``True`` when the decoder is registered.
+    """
     try:
         import pillow_heif
 
+        pillow_heif.libheif_info()
         pillow_heif.register_heif_opener()
     except Exception as exc:
         logger.debug("pillow-heif unavailable; HEIF/HEIC support disabled: {}", exc)
