@@ -614,6 +614,16 @@ _PREFIXED = b'<svg:svg xmlns:svg="' + _SVG_NS + b'"/>\n'
         + b'<!DOCTYPE svg:svg [ <!ENTITY ns_svg "'
         + _SVG_NS
         + b'"> ]>\n<svg:svg xmlns:svg="&ns_svg;"/>\n',
+        _XML + b'<p:svg xmlns:p="http://www.w3.org/2000/sv&#103;"/>\n',
+        _XML
+        + b"<!DOCTYPE p:svg [ <!ENTITY a 'http://www.w3.org/'>"
+        + b" <!ENTITY b '2000/svg'> ]>\n<p:svg xmlns:p=\"&a;&b;\"/>\n",
+        _XML
+        + b"<!DOCTYPE p:svg [ <!ATTLIST p:svg xmlns:p CDATA #FIXED '"
+        + _SVG_NS
+        + b"'> ]>\n<p:svg/>\n",
+        b"<!DOCTYPE svg [<?editor ]?>]>" + _DRAWING,
+        b"<!DOCTYPE svg [<?editor it's > \" [ ?>]>" + _DRAWING,
         _filled_prolog(_DRAWING, visible=0),
         _filled_prolog(_DRAWING, visible=1),
         _filled_prolog(_DRAWING, visible=3),
@@ -631,6 +641,11 @@ _PREFIXED = b'<svg:svg xmlns:svg="' + _SVG_NS + b'"/>\n'
         "prefix-spaced-binding",
         "prefix-tag-end-in-a-value",
         "prefix-bound-by-an-entity",
+        "prefix-bound-with-a-character-reference",
+        "prefix-bound-by-two-entities",
+        "prefix-bound-by-a-dtd-default",
+        "doctype-instruction-with-a-bracket",
+        "doctype-instruction-with-quotes",
         "root-just-past-the-window",
         "window-ends-after-the-bracket",
         "window-ends-in-the-name",

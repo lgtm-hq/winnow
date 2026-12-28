@@ -64,6 +64,7 @@ _HOSTILE_NAMED: dict[str, tuple[str, bytes]] = {
     "dxf-long-line": ("x.dxf", b" " * (_HEAD - 4)),
     "xpm1-long-line": ("x.xpm", b"#define " + b"a" * (_HEAD - 10)),
     "svg-xml-start-spaces": ("x.svg", b" " * (_HEAD - 8) + b"<?xml"),
+    "svg-doctype-instructions": ("x.svg", b"<!DOCTYPE svg [" + b"<??>" * 16380),
     "svg-long-root-name": ("x.svg", b"<!---->" + b"<" + b"a" * _HEAD),
     "svg-many-attributes": ("x.svg", b"<!----><p:svg " + b'a="" ' * 13100),
     "svg-attribute-spaces": ("x.svg", b"<!----><p:svg" + b" " * _HEAD),

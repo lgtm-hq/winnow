@@ -363,10 +363,10 @@ def _svg_root_possible(content: Content) -> bool:
 
     The marker a plain-text ``.svg`` needs when :func:`svg` did not
     recognise it: the root element lies past the bytes read (a long
-    prolog), or its start tag binds the SVG namespace in a way that check
-    does not read (through an entity, or past the bytes read). A root
-    element that was read and is not ``svg`` in the SVG namespace is not an
-    image, nor is a whole file without a root element.
+    prolog), or it is a prefixed ``svg`` whose namespace cannot be read
+    without an XML parser. A root element that was read and is not ``svg``
+    in the SVG namespace is not an image, nor is a whole file without a
+    root element.
 
     Args:
         content: File content.
@@ -384,16 +384,21 @@ def _svg_root_possible(content: Content) -> bool:
 
 
 def _svg_prefixed_or_cut(content: Content, root: int) -> bool:
-    """Report whether the root tag is a prefixed ``svg``, or is cut.
+    """Report whether the root tag may be a prefixed ``svg``, or is cut.
+
+    Namespaces in XML 1.0, 3: the binding may be written with references
+    (``&ns_svg;``, ``&#103;``) or come from a default in the DTD. Neither
+    is resolved here, so such a file stays an image: a drawing must not be
+    lost to a guess.
 
     Args:
         content: File content that :func:`svg` did not recognise.
         root: Position after the prolog.
 
     Returns:
-        Whether the root is ``svg`` with a prefix bound to the SVG
-        namespace, directly or by an entity the prolog declares, or the
-        bytes read end before that can be told.
+        Whether the root is ``svg`` with a prefix that is, or may be, bound
+        to the SVG namespace, or the bytes read end before that can be
+        told.
     """
     head = content.head
     cut = content.size > len(head)
@@ -408,9 +413,9 @@ def _svg_prefixed_or_cut(content: Content, root: int) -> bool:
     namespace = attribute_value(head, name_end, b"xmlns:" + prefix[1:])
     if namespace is None:
         return cut
-    if namespace.startswith(b"&"):
-        return _SVG_NAMESPACE in head[:root]
-    return namespace == _SVG_NAMESPACE
+    if not namespace:
+        return b"<!DOCTYPE" in head[:root]
+    return b"&" in namespace or namespace == _SVG_NAMESPACE
 
 
 def _xpm1(content: Content) -> bool:

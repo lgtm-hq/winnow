@@ -92,9 +92,9 @@ def _past_doctype(data: bytes, position: int) -> int | None:
     """Return the position after a DOCTYPE starting at ``position``.
 
     W3C XML 1.0, 2.8 and 4.2: quoted system and public literals and entity
-    values may hold ``>``, ``[`` or ``]``; comments may hold quotes. The
-    scan skips quoted literals and comments whole and tracks the internal
-    subset's brackets, moving forward only.
+    values may hold ``>``, ``[`` or ``]``; comments and processing
+    instructions may hold those and quotes. The scan skips all of them
+    whole and tracks the internal subset's brackets, moving forward only.
 
     Args:
         data: Bytes to scan.
@@ -116,11 +116,13 @@ def _past_doctype(data: bytes, position: int) -> int | None:
                 return None
             index = end + 1
             continue
-        if data.startswith(b"<!--", index):
-            end = data.find(b"-->", index + 4)
-            if end < 0:
+        if byte == _TAG_START:
+            after = _past(data, index, b"<!--", b"-->")
+            if after == -1:
+                after = _past(data, index, b"<?", b"?>")
+            if after is None:
                 return None
-            index = end + 3
+            index = index + 1 if after == -1 else after
             continue
         if byte == _OPEN_SUBSET:
             depth += 1
@@ -135,6 +137,7 @@ def _past_doctype(data: bytes, position: int) -> int | None:
 _QUOTES: Final[frozenset[int]] = frozenset(b"\"'")
 _OPEN_SUBSET: Final[int] = ord("[")
 _CLOSE_SUBSET: Final[int] = ord("]")
+_TAG_START: Final[int] = ord("<")
 _TAG_END: Final[int] = ord(">")
 
 
