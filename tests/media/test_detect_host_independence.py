@@ -106,6 +106,8 @@ RULE_2_ADDITIONS: dict[str, MediaType] = {
     "qtif": IMAGE,
     "sgi": IMAGE,
     "webp": IMAGE,
+    "3gp": VIDEO,
+    "3g2": VIDEO,
     "wmv": VIDEO,
     "dv": VIDEO,
     "flv": VIDEO,
@@ -130,7 +132,8 @@ REPRESENTATIVE_ANSWERS: dict[str, MediaType | None] = {
     "mpa": VIDEO,
     "fli": VIDEO,
     "mp3": AUDIO,
-    "3gp": AUDIO,
+    "3gp": VIDEO,
+    "3g2": VIDEO,
     "3gpp": AUDIO,
     "ass": AUDIO,
     "669": AUDIO,
@@ -362,9 +365,12 @@ def test_builtin_media_names_are_in_the_table_or_excluded() -> None:
         media_type = _builtin_media_type(extension)
         if media_type is None or extension in EXCLUDED_EXTENSIONS:
             continue
+        # A rule 2 entry may overrule the built-in table: host files call
+        # .3gp and .3g2 video where CPython calls them audio.
+        expected = RULE_2_ADDITIONS.get(extension, media_type)
         assert_that(EXTENSION_MEDIA_TYPES.get(extension)).described_as(
             extension,
-        ).is_equal_to(media_type)
+        ).is_equal_to(expected)
 
 
 def test_host_dependent_additions_are_deliberate() -> None:

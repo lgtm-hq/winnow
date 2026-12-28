@@ -167,6 +167,31 @@ def test_registry_can_be_created_from_config_mapping() -> None:
     assert_that(registry.lookup("jpg")).is_none()
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("film.mkv.", ""),
+        ("mkv.", ""),
+        (".film.", ""),
+        ("/library/film.mkv.", ""),
+        ("C:\\library\\..mkv", ""),
+        ("/library/.mkv", ""),
+        ("...", ""),
+        (".mkv", "mkv"),
+        ("..MKV", "mkv"),
+        ("mkv", "mkv"),
+        ("Film.MKV", "mkv"),
+        ("archive.tar.gz", "gz"),
+    ],
+)
+def test_extension_normalization_is_the_same_on_every_python(
+    value: str,
+    expected: str,
+) -> None:
+    """Dots at either end of a name never change with the Python version."""
+    assert_that(registry_module.normalize_extension(value)).is_equal_to(expected)
+
+
 def test_unknown_extensions_return_none() -> None:
     """Lookup returns None for unknown extensions instead of raising."""
     registry = create_default_format_registry()

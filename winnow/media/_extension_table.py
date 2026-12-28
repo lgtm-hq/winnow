@@ -26,8 +26,10 @@ extension is in the table only under one of these rules:
    has a content rule for that format, so a real file is recognised by its
    content anyway and the name only fills in for unreadable or
    unrecognised content. These are :data:`HOST_DEPENDENT_ADDITIONS`, each
-   with its format and content rule. The others are
-   :data:`EXCLUDED_EXTENSIONS`, each with the reason.
+   with its format and content rule. :data:`EXCLUDED_EXTENSIONS` gives the
+   reason for each such name with a content rule that was left out. Names
+   that only a host file knew and winnow has no content rule for
+   (``.wbmp``, ``.mp4v``) are in neither list.
 
 Any extension no supported Python typed as media by name stays out of the
 table, even when a content rule recognises its format: content still types
@@ -60,8 +62,9 @@ _VIDEO = MediaType.VIDEO
 _STABLE_GROUPS: Final[tuple[tuple[MediaType, str], ...]] = (
     # --- Rule 1: CPython's built-in table, the same in 3.11 to 3.15 --------
     # (Lib/mimetypes.py, _types_map_default; .svgz through its suffix_map,
-    # as .svg.gz). Kept exactly as CPython types them: .3gp, .3g2, .3gpp
-    # and .3gpp2 are audio/3gpp*, .ass is audio/aac, .mpa is video/mpeg.
+    # as .svg.gz). Kept exactly as CPython types them: .3gpp and .3gpp2 are
+    # audio/3gpp*, .ass is audio/aac, .mpa is video/mpeg. (.3gp and .3g2
+    # are under rule 2: host files type them as video.)
     (
         _IMAGE,
         "avif bmp gif heic heif ico ief jpe jpeg jpg pbm pgm png pnm ppm ras"
@@ -69,8 +72,7 @@ _STABLE_GROUPS: Final[tuple[tuple[MediaType, str], ...]] = (
     ),
     (
         _AUDIO,
-        "3g2 3gp 3gpp 3gpp2 aac adts aif aifc aiff ass au loas mp2 mp3 opus ra"
-        " snd wav",
+        "3gpp 3gpp2 aac adts aif aifc aiff ass au loas mp2 mp3 opus ra snd wav",
     ),
     (_VIDEO, "avi m1v mov movie mp4 mpa mpe mpeg mpg qt webm"),
     # --- Rule 1: the registry's own formats --------------------------------
@@ -143,6 +145,12 @@ HOST_DEPENDENT_ADDITIONS: Final[Mapping[str, MediaType]] = MappingProxyType(
         # WebP (RFC 9649); content rule: RIFF form type WEBP.
         "webp": _IMAGE,
         # --- Rule 2: video --------------------------------------------------
+        # 3GPP and 3GPP2 mobile video (RFC 3839, RFC 4393); content rule:
+        # ISO-BMFF. CPython says audio/3gpp*, host files such as Apache's say
+        # video/3gpp*. Phones write video under these names; a file with only
+        # an audio track is still typed as audio by its content.
+        "3gp": _VIDEO,
+        "3g2": _VIDEO,
         # Windows Media Video; content rule: ASF stream declarations.
         # (.asf is left out, see EXCLUDED_EXTENSIONS.)
         "wmv": _VIDEO,

@@ -471,13 +471,10 @@ def normalize_extension(extension: str) -> str:
     if not candidate:
         return ""
     candidate = candidate.replace("\\", "/")
-    has_separator = "/" in candidate
-    if has_separator or "." in candidate:
-        suffix = name_suffix(PurePath(candidate).name)
-        if not suffix and has_separator:
-            return ""
-        candidate = suffix or candidate
-    return candidate.lstrip(".").casefold()
+    token = candidate.lstrip(".")
+    if "/" in candidate or "." in token:
+        token = name_suffix(PurePath(candidate).name).removeprefix(".")
+    return token.casefold()
 
 
 @functools.cache
