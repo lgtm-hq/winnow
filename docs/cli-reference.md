@@ -24,11 +24,17 @@ winnow [OPTIONS] COMMAND [ARGS]...
 
 #### Options
 
-| Flag         | Description                 |
-| ------------ | --------------------------- |
-| `--version`  | Show the version and exit.  |
-| `--no-color` | Disable colored output.     |
-| `--help`     | Show this message and exit. |
+| Flag         | Description                  |
+| ------------ | ---------------------------- |
+| `--version`  | Show the version and exit.   |
+| `--no-color` | Disable colored output.      |
+| `--debug`    | Show debug output on stderr. |
+| `--help`     | Show this message and exit.  |
+
+Of the log output of winnow and the libraries it uses, commands print only warnings and
+errors, on stderr. `--debug` goes before the command name and adds the debug output,
+also on stderr; stdout stays the same. In the interactive mode, `winnow --debug` holds
+for the whole session and `--debug <command>` for that one command.
 
 #### Examples
 
@@ -611,6 +617,7 @@ across the CLI.
 | `--dry-run`  | —     | flag    | `false` | Preview changes without modifying files. |
 | `--yes`      | `-y`  | flag    | `false` | Skip confirmation prompts.               |
 | `--no-color` | —     | flag    | `false` | Disable colored output (root only).      |
+| `--debug`    | —     | flag    | `false` | Show debug output on stderr (root only). |
 | `--format`   | `-f`  | choice  | `table` | Output format (see values below).        |
 | `--output`   | `-o`  | path    | none    | Output file path.                        |
 | `--workers`  | `-w`  | int ≥ 1 | `4`     | Number of worker threads.                |

@@ -32,6 +32,7 @@ __all__ = [
     "OutputFormat",
     "cache_options",
     "config_path_option",
+    "debug_option",
     "dry_run_option",
     "format_option",
     "no_color_option",
@@ -113,6 +114,20 @@ def no_color_option() -> OptionDecorator:
         is_flag=True,
         default=False,
         help="Disable colored output.",
+    )
+
+
+def debug_option() -> OptionDecorator:
+    """Create the root debug option decorator.
+
+    Returns:
+        A decorator that adds ``--debug``.
+    """
+    return _option(
+        "--debug",
+        is_flag=True,
+        default=False,
+        help="Show debug output on stderr.",
     )
 
 
