@@ -56,8 +56,12 @@ def register_heif_decoder() -> bool:
 def _load_heif_decoder() -> str | None:
     """Load ``pillow-heif`` and register it, if it works.
 
-    It imports without an error when its compiled part is broken; registering it
-    is what fails then.
+    It imports without an error when its compiled part is broken, and registering
+    it then leaves a handler that fails behind. So that part is called first.
+
+    Pillow asks its handlers in the order they were added. Its own are all added
+    first, so that this one only gets what they decline: it would also claim an
+    AVIF that starts with the general ``mif1`` brand.
 
     Returns:
         Why the decoder cannot be used, or ``None`` when it is registered.
@@ -65,6 +69,8 @@ def _load_heif_decoder() -> str | None:
     try:
         import pillow_heif
 
+        pillow_heif.libheif_info()
+        Image.init()
         pillow_heif.register_heif_opener()
     except Exception as exc:
         return repr(exc)
@@ -81,7 +87,8 @@ def open_image_file(
 
     An ``OSError`` or ``ValueError`` from opening or decoding passes through, so a
     caller can still tell "not an image" (``UnidentifiedImageError``) apart. So
-    does whatever is raised inside the ``with`` block.
+    does a ``MemoryError``, which says nothing about the file, and whatever is
+    raised inside the ``with`` block.
 
     Args:
         path: Filesystem path to the image.
@@ -93,7 +100,7 @@ def open_image_file(
 
     Raises:
         ImageReadError: If the image is over Pillow's pixel limit, or opening or
-            decoding it fails with anything but an ``OSError`` or ``ValueError``.
+            decoding it fails with anything not named above.
     """
     register_heif_decoder()
     with ExitStack() as stack:
@@ -101,7 +108,7 @@ def open_image_file(
             image = stack.enter_context(Image.open(path))
             if load:
                 image.load()
-        except (OSError, ValueError):
+        except (OSError, ValueError, MemoryError):
             raise
         except Exception as error:
             reason = (

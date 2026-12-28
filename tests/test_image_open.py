@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 from assertpy import assert_that
-from PIL import Image
+from PIL import Image, ImageFile, features
 
 from tests.script_runner import run_script
 from winnow.classify._image import open_image
@@ -269,11 +269,12 @@ for name in ("sample.heic", "sample.png", "sample.tiff"):
         found.append(len(ImageHasher().hash_file(Path(sys.argv[1]) / name).digest))
     except HashError:
         found.append("HashError")
-print(json.dumps([*found, heif_supported()]))
+from PIL import Image
+print(json.dumps([*found, heif_supported(), "HEIF" in Image.OPEN]))
 """
 
     assert_that(_run_python(code, cwd=tmp_path)).is_equal_to(
-        ["HashError", 16, 16, False],
+        ["HashError", 16, 16, False, False],
     )
 
 
@@ -377,6 +378,59 @@ def test_a_failing_decoder_is_a_documented_failure(
         assert_that(entry_point(path)).is_none()
         return
     with pytest.raises(expected):
+        entry_point(path)
+
+
+@pytest.mark.parametrize("ask_first", [False, True])
+def test_the_heif_decoder_leaves_an_avif_to_pillow(
+    tmp_path: Path,
+    ask_first: bool,
+) -> None:
+    """An AVIF may start with the general brand that HEIC files also use.
+
+    Args:
+        tmp_path: Working directory.
+        ask_first: Whether HEIF support is asked for before any image is opened.
+    """
+    if not features.check("avif"):
+        pytest.skip("Pillow was built without AVIF")
+    path = tmp_path / "photo.avif"
+    Image.new("RGB", (64, 64), "red").save(path)
+    data = path.read_bytes()
+    assert_that(data[16 : struct.unpack(">I", data[:4])[0]]).contains(b"avif")
+    path.write_bytes(data[:8] + b"mif1" + data[12:])
+    code = f"""
+import json
+from winnow.hash import ImageHasher
+if {ask_first}:
+    from winnow.media import heif_supported
+    heif_supported()
+print(json.dumps([len(ImageHasher().hash_file({str(path)!r}).digest)]))
+"""
+
+    assert_that(_run_python(code, cwd=tmp_path)).is_equal_to([16])
+
+
+@pytest.mark.parametrize(
+    "entry_point",
+    [_thumbnail, _hash, _open_for_classifying, laplacian_sharpness],
+    ids=["thumbnail", "hash", "classify", "sharpness"],
+)
+def test_running_out_of_memory_is_not_a_failed_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entry_point: Callable[[Path], object],
+) -> None:
+    """Otherwise the sharper of two images could be dropped for no fault of its own."""
+    path = tmp_path / "photo.png"
+    Image.new("RGB", (6, 6), "red").save(path)
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise MemoryError
+
+    monkeypatch.setattr(ImageFile.ImageFile, "load", fail)
+
+    with pytest.raises(MemoryError):
         entry_point(path)
 
 
