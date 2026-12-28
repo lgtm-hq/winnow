@@ -16,6 +16,8 @@ from pathlib import Path
 # patchable helper bindings. Attributes are only resolved at call time, after
 # both modules have fully initialized.
 from winnow.fs import transaction as _txn
+from winnow.fs._cleanup import drop_empty_directories
+from winnow.fs._compare import entry_present
 from winnow.fs._operation import (
     AppliedOperation,
     RollbackStep,
@@ -29,6 +31,7 @@ from winnow.fs._path_ops import (
     sync_path,
     temporary_path,
 )
+from winnow.fs._recovery import RecoveryReport
 from winnow.fs.backup import create_backup
 from winnow.fs.backup_options import BackupOptions
 from winnow.fs.operation_log import OperationLog
@@ -58,6 +61,7 @@ def apply_copy(
     destination_tombstone: Path | None = None
     destination_renamed = False
     backups: list[Path] = []
+    backup_directories: list[Path] = []
 
     try:
         _validate_copy(source=source, destination=destination)
@@ -67,10 +71,11 @@ def apply_copy(
                 destination=destination,
                 backup_options=backup_options,
                 backups=backups,
+                backup_directories=backup_directories,
             )
         _execute_replace(temp_path=temp_path, destination=destination)
     except (OSError, shutil.Error) as error:
-        raise _copy_failure(
+        failure = _copy_failure(
             source=source,
             destination=destination,
             temp_path=temp_path,
@@ -78,7 +83,9 @@ def apply_copy(
             destination_renamed=destination_renamed,
             backups=backups,
             error=error,
-        ) from error
+        )
+        drop_empty_directories(backup_directories)
+        raise failure from error
 
     log = OperationLog(
         operation=FileOperation.COPY,
@@ -89,11 +96,13 @@ def apply_copy(
     )
     return AppliedOperation(
         log=log,
-        rollback=lambda: rollback_copy(
+        rollback=lambda _ledger: rollback_copy(
             destination=destination,
             destination_tombstone=destination_tombstone,
         ),
         commit=lambda: _txn._commit_tombstones(destination_tombstone),
+        clears=(destination,),
+        staged=() if destination_tombstone is None else (destination_tombstone,),
     )
 
 
@@ -202,7 +211,9 @@ def _copy_failure(
         error: Underlying filesystem error.
 
     Returns:
-        Structured operation error annotated with any cleanup failures.
+        Structured operation error annotated with any cleanup failures. When a
+        directory that was renamed aside could not be put back it is a
+        ``FileSystemRecoveryError`` naming where the directory is.
     """
     failure = operation_error(
         operation=FileOperation.COPY,
@@ -223,7 +234,24 @@ def _copy_failure(
             cleanups.append(lambda: _txn._cleanup_path(tombstone))
     cleanups.append(lambda: _txn._cleanup_backups(backups))
     _txn._run_cleanups(failure, cleanups)
-    return failure
+    if (
+        destination_tombstone is None
+        or not destination_renamed
+        or not entry_present(destination_tombstone)
+    ):
+        return failure
+    report = RecoveryReport()
+    report.watch(destination, *backups)
+    report.add(f"could not restore {destination}", destination_tombstone)
+    recovery_error = report.to_error(
+        "failed to apply filesystem copy and to restore prior state",
+        operation="fs.copy",
+        file_path=source,
+        details={"error": str(error)},
+    )
+    for note in getattr(failure, "__notes__", ()):
+        recovery_error.add_note(note)
+    return recovery_error
 
 
 def _execute_replace(
@@ -246,6 +274,7 @@ def _stage_existing_destination(
     destination: Path,
     backup_options: BackupOptions,
     backups: list[Path],
+    backup_directories: list[Path],
 ) -> tuple[Path, bool]:
     """Back up and stage an existing destination before replacing it.
 
@@ -253,12 +282,17 @@ def _stage_existing_destination(
         destination: Existing destination path about to be replaced.
         backup_options: Backup configuration for the replaced destination.
         backups: Backup accumulator the created backup is appended to.
+        backup_directories: Accumulator for a backup directory that is new.
 
     Returns:
         Tombstone path and whether the destination was renamed rather than
         copied.
     """
-    backup_path = create_backup(destination, options=backup_options)
+    backup_path = create_backup(
+        destination,
+        options=backup_options,
+        created_directories=backup_directories,
+    )
     if backup_path is not None:
         backups.append(backup_path)
     return stage_destination_for_replace(destination)

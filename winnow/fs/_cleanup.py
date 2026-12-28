@@ -8,8 +8,9 @@ stricter error-aggregation semantics as the only behavior.
 
 from __future__ import annotations
 
+import contextlib
 import shutil
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 
 from winnow.fs._path_ops import path_exists, remove_path
@@ -68,6 +69,20 @@ def cleanup_backups(
     for secondary_error in errors[1:]:
         aggregate_error.add_note(f"backup cleanup failed: {secondary_error}")
     raise aggregate_error from errors[0]
+
+
+def drop_empty_directories(directories: Iterable[Path]) -> None:
+    """Remove directories that a failed operation created and left empty.
+
+    A missing or an extra entry would make a folder look changed to the rollback
+    of the step that moved it.
+
+    Args:
+        directories: Directories the failed operation created.
+    """
+    for directory in directories:
+        with contextlib.suppress(OSError):
+            directory.rmdir()
 
 
 def commit_tombstones(*tombstones: Path | None) -> None:

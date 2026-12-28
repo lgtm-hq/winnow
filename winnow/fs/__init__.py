@@ -12,7 +12,11 @@ from winnow.fs.empty_dirs import (
     remove_empty_tree,
     scan_empty_directories,
 )
-from winnow.fs.errors import FileSystemOperationError, FileSystemRollbackError
+from winnow.fs.errors import (
+    FileSystemOperationError,
+    FileSystemRecoveryError,
+    FileSystemRollbackError,
+)
 from winnow.fs.operation_log import OperationLog
 from winnow.fs.operations import FileOperation, OperationStatus
 from winnow.fs.transaction import (
@@ -29,6 +33,7 @@ __all__ = [
     "EmptyDirScan",
     "FileOperation",
     "FileSystemOperationError",
+    "FileSystemRecoveryError",
     "FileSystemRollbackError",
     "FileSystemTransaction",
     "OperationLog",

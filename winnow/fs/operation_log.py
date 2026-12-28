@@ -19,6 +19,8 @@ class OperationLog:
         backups: Persistent backup paths created for the operation.
         created_paths: Filesystem paths created or staged by the operation.
         status: Current lifecycle state of the operation.
+        retained_paths: Paths that still hold data because rolling the operation
+            back could not finish. Empty unless a rollback was incomplete.
     """
 
     operation: FileOperation
@@ -27,6 +29,7 @@ class OperationLog:
     backups: tuple[Path, ...] = field(default_factory=tuple)
     created_paths: tuple[Path, ...] = field(default_factory=tuple)
     status: OperationStatus = OperationStatus.APPLIED
+    retained_paths: tuple[Path, ...] = field(default_factory=tuple)
 
     def as_dict(self) -> dict[str, object]:
         """Return a JSON-friendly representation of the operation log.
@@ -46,4 +49,6 @@ class OperationLog:
             result["backups"] = [str(path) for path in self.backups]
         if self.created_paths:
             result["created_paths"] = [str(path) for path in self.created_paths]
+        if self.retained_paths:
+            result["retained_paths"] = [str(path) for path in self.retained_paths]
         return result

@@ -14,6 +14,7 @@ from pathlib import Path
 # patchable helper bindings. Attributes are only resolved at call time, after
 # both modules have fully initialized.
 from winnow.fs import transaction as _txn
+from winnow.fs._cleanup import drop_empty_directories
 from winnow.fs._operation import (
     AppliedOperation,
     operation_error,
@@ -45,10 +46,15 @@ def apply_delete(
     """
     tombstone = temporary_path(path)
     backups: list[Path] = []
+    backup_directories: list[Path] = []
 
     try:
         validate_source(source=path, operation=FileOperation.DELETE)
-        backup_path = create_backup(path, options=backup_options)
+        backup_path = create_backup(
+            path,
+            options=backup_options,
+            created_directories=backup_directories,
+        )
         if backup_path is not None:
             backups.append(backup_path)
         path.replace(tombstone)
@@ -65,6 +71,7 @@ def apply_delete(
                 lambda: _txn._cleanup_backups(backups),
             ],
         )
+        drop_empty_directories(backup_directories)
         raise failure from error
 
     log = OperationLog(
@@ -74,9 +81,11 @@ def apply_delete(
     )
     return AppliedOperation(
         log=log,
-        rollback=lambda: _txn._restore_tombstone(
+        rollback=lambda _ledger: _txn._restore_tombstone(
             tombstone=tombstone,
             destination=path,
         ),
         commit=lambda: _txn._commit_tombstones(tombstone),
+        clears=(path,),
+        staged=(tombstone,),
     )
