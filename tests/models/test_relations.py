@@ -32,6 +32,7 @@ from winnow.models.relations import (
     EndpointSnapshots,
     HashDistance,
     MetadataDifference,
+    NamedValue,
     PassOutcome,
     PictureMeasurements,
     RelationTier,
@@ -55,6 +56,7 @@ BYTES_DIFFER = outcome("no_match", "byte_digest")
 CONTENT_MATCH = outcome("match", "decoded_content", tier="identical_content")
 SAME = outcome("match", "aligned_picture", tier="same_picture")
 EQUAL_BYTES: dict[str, Any] = {"byte_digest_a": "d" * 64, "byte_digest_b": "d" * 64}
+EQUAL_CONTENT: dict[str, Any] = {"decoded_a": CONTENT, "decoded_b": CONTENT}
 PARTIAL: dict[str, Any] = {"completeness": "partial"}
 CHANGED = SECOND.model_copy(
     update={"after": SECOND.before.model_copy(update={"mtime_ns": 2})},
@@ -274,6 +276,9 @@ def test_screen_capture_cap_may_differ_from_the_rule() -> None:
             },
             id="content-pass-denies-it",
         ),
+        pytest.param(None, EQUAL_CONTENT, id="content-without-a-pass"),
+        pytest.param("same_picture", EQUAL_CONTENT, id="content-under-same-picture"),
+        pytest.param("similar", EQUAL_CONTENT, id="content-under-similar"),
     ],
 )
 def test_equal_digests_are_never_understated(
@@ -317,6 +322,11 @@ def test_content_digest_and_tier_need_their_origin() -> None:
         ContentDigest(digest="c" * 64, descriptor=())
     with pytest.raises(ValidationError, match="tools"):
         evidence(RelationTier.IDENTICAL_CONTENT, tool_versions=())
+    with pytest.raises(ValidationError, match="tools"):
+        evidence(
+            RelationTier.IDENTICAL_CONTENT,
+            tool_versions=(NamedValue(name="pillow", value=None),),
+        )
 
 
 @pytest.mark.parametrize(
@@ -409,6 +419,32 @@ def test_stream_methods_compare_streams() -> None:
         evidence(RelationTier.IDENTICAL_CONTENT, **fields, streams_b=(CONTENT, CONTENT))
 
 
+@pytest.mark.parametrize(
+    ("second", "message"),
+    [
+        pytest.param(None, "both snapshots", id="missing"),
+        pytest.param(CHANGED, "unchanged", id="changed"),
+    ],
+)
+def test_completed_pass_beside_a_skipped_one_needs_fresh_snapshots(
+    second: EndpointSnapshots | None,
+    message: str,
+) -> None:
+    """A completed pass that does not decide is held to its files as well."""
+    with pytest.raises(ValidationError, match=message):
+        evidence(
+            None,
+            **PARTIAL,
+            status="untested",
+            reason="candidate_cap",
+            measurements=None,
+            byte_digest_a="d" * 64,
+            byte_digest_b="e" * 64,
+            other_passes=(BYTES_DIFFER,),
+            snapshots_b=second,
+        )
+
+
 def test_skipped_pair_needs_no_snapshots() -> None:
     """A pair beyond the cap is stored with its reason and as partial."""
     pair = evidence(
@@ -490,6 +526,7 @@ def test_outcome_refuses_a_contradiction(
         pytest.param({"coverage_a": None}, id="no-coverage"),
         pytest.param({"shared_region": False}, id="transform-without-region"),
         pytest.param({"coverage_a": 1.01}, id="coverage-above-one"),
+        pytest.param({"axis_scale_ratio": 1.0}, id="ratio-of-another-transform"),
         pytest.param({"axis_scale_ratio": 0.99}, id="ratio-below-one"),
         pytest.param({"axis_scale_ratio": float("inf")}, id="infinite-ratio"),
         pytest.param({"changed_area": float("nan")}, id="nan-area"),

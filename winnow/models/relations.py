@@ -27,6 +27,7 @@ from collections.abc import Sequence
 from enum import StrEnum, auto
 from functools import lru_cache, partial
 from itertools import pairwise
+from math import isclose
 from operator import attrgetter
 from typing import Annotated, Final, Literal, Self
 
@@ -439,8 +440,8 @@ class PictureMeasurements(BaseModel):
             The validated measurements.
 
         Raises:
-            ValueError: If a mapping has no shared region, or a completed alignment
-                lacks a measurement.
+            ValueError: If a mapping has no shared region or another axis scale
+                ratio, or a completed alignment lacks a measurement.
         """
         if self.transform is None:
             return self
@@ -451,6 +452,12 @@ class PictureMeasurements(BaseModel):
             or any(getattr(self, name) is None for name in Measurement)
         ):
             raise ValueError("a completed alignment needs every measurement")
+        low, high = sorted((self.transform.scale_x, self.transform.scale_y))
+        if self.axis_scale_ratio is not None and not isclose(
+            self.axis_scale_ratio,
+            high / low,
+        ):
+            raise ValueError("axis_scale_ratio is not the transform's")
         return self
 
 
@@ -742,38 +749,56 @@ class PairEvidence(PassOutcome):
             raise ValueError("another pass decides this pair")
         if self.completeness is not completeness_of(passes):
             raise ValueError("completeness does not match the passes")
-        self._check_snapshots()
+        self._check_snapshots(passes)
         self._check_measurements(passes)
         for outcome in passes:
             if outcome.method is ComparisonMethod.ALIGNED_PICTURE:
                 self._check_visual(outcome)
             elif outcome.status not in _UNFINISHED:
                 self._check_exact(outcome)
-        if (
-            self.byte_digest_a is not None
-            and self.byte_digest_a == self.byte_digest_b
-            and self.tier is not RelationTier.IDENTICAL_BYTES
-            and self.reason is not RelationReason.FILE_CHANGED
-        ):
-            raise ValueError("equal byte digests mean identical_bytes")
+        self._check_understated()
         return self
 
-    def _check_snapshots(self) -> None:
+    def _check_understated(self) -> None:
+        """Refuse equal digests under a weaker tier or none, unless a file changed.
+
+        Streams are left out: an unfinished pass may hold only the first few.
+
+        Raises:
+            ValueError: If the digests show more than the record says.
+        """
+        if self.reason is RelationReason.FILE_CHANGED:
+            return
+        rank = len(RelationTier) if self.tier is None else self.tier.rank
+        for first, second, shown in (
+            (self.byte_digest_a, self.byte_digest_b, RelationTier.IDENTICAL_BYTES),
+            (self.decoded_a, self.decoded_b, RelationTier.IDENTICAL_CONTENT),
+        ):
+            if first is not None and first == second and rank > shown.rank:
+                raise ValueError(f"equal digests mean {shown}")
+
+    def _check_snapshots(self, passes: tuple[PassOutcome, ...]) -> None:
         """Require fresh snapshots of both files behind a completed comparison.
+
+        Args:
+            passes: Every pass on the pair.
 
         Raises:
             ValueError: If a snapshot is not its endpoint's, or a completed
                 comparison has a file that changed or was not checked again.
         """
+        completed = self.reason is not RelationReason.FILE_CHANGED and any(
+            outcome.status not in _UNFINISHED for outcome in passes
+        )
         sides = ((self.a, self.snapshots_a), (self.b, self.snapshots_b))
         for endpoint, snapshots in sides:
             if snapshots is None:
-                if self.status not in _UNFINISHED:
+                if completed:
                     raise ValueError("a completed comparison needs both snapshots")
                 continue
             if _fingerprint(snapshots.before) != endpoint:
                 raise ValueError("a snapshot does not belong to its endpoint")
-            if self.status not in _UNFINISHED and not snapshots.unchanged():
+            if completed and not snapshots.unchanged():
                 raise ValueError("a completed comparison needs unchanged files")
 
     def _check_exact(self, outcome: PassOutcome) -> None:
@@ -806,7 +831,8 @@ class PairEvidence(PassOutcome):
             return  # both stream methods share these fields, so equal ones prove less
         if not (first and second) or (first == second) != matched:
             raise ValueError(f"{outcome.status} contradicts or lacks its digests")
-        if matched and not by_bytes and not self.tool_versions:
+        named = self.tool_versions and all(tool.value for tool in self.tool_versions)
+        if matched and not by_bytes and not named:
             raise ValueError("identical_content needs the tools that decoded it")
 
     def _check_measurements(self, passes: tuple[PassOutcome, ...]) -> None:

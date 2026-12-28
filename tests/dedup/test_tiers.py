@@ -33,6 +33,7 @@ from winnow.models.relations import (
     ComparisonStatus,
     PassOutcome,
     PictureMeasurements,
+    PictureTransform,
     RelatedDate,
     RelatedDateKind,
     RelationReason,
@@ -160,7 +161,14 @@ def test_strictest_bounds_accept_only_a_perfect_pair() -> None:
             "max_axis_stretch": 1.0,
         },
     )
-    perfect: dict[str, float] = {
+    perfect: dict[str, Any] = {
+        "transform": PictureTransform(
+            orientation=1,
+            scale_x=0.5,
+            scale_y=0.5,
+            translate_x=0.0,
+            translate_y=0.0,
+        ),
         "coverage_a": 1.0,
         "coverage_b": 1.0,
         "changed_area": 0.0,
