@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -146,6 +146,7 @@ def test_same_size_rewrite_with_restored_mtime_is_hashed_again(
         pytest.param("dhash:8:000000000000000g", id="not_hexadecimal"),
         pytest.param("dhash:8:", id="no_digest"),
         pytest.param("not-a-hash", id="malformed"),
+        pytest.param("\ufffd", id="damaged_text"),
         pytest.param("", id="empty"),
     ],
 )
@@ -296,6 +297,110 @@ def test_symlink_turned_to_another_file_while_hashed_is_hashed_again(
 
     assert_that(result.perceptual_hash.digest).is_equal_to(_RISING)
     assert_that(rows).is_equal_to([None, f"dhash:8:{_RISING}"])
+
+
+def test_symlink_turned_away_and_back_does_not_mix_two_files(
+    gradient: MediaFile,
+    tmp_path: Path,
+) -> None:
+    """The file the key names is read, whatever the link does meanwhile."""
+    other = tmp_path / "other.bmp"
+    _write_gradient(other, falling=False)
+    link = tmp_path / "link.bmp"
+    link.symlink_to(gradient.path)
+
+    class _TurningHasher(_InterruptedHasher):
+        """Hasher that reads while the link leads to another file."""
+
+        def hash_file(self, path: Path) -> PerceptualHash:
+            """Hash the given path while the link is turned away."""
+            link.unlink()
+            link.symlink_to(other)
+            try:
+                return super().hash_file(path)
+            finally:
+                link.unlink()
+                link.symlink_to(gradient.path)
+
+    with HashCache(db_path=":memory:") as cache:
+        result = hash_media_files(
+            [gradient.model_copy(update={"path": link})],
+            hashers={MediaType.IMAGE: _TurningHasher()},
+            cache=cache,
+        ).hashed[0]
+        row = cache.get(CacheKey.from_file(gradient.path, _DHASH.cache_algorithm))
+
+    assert_that(result.media.path).is_equal_to(link)
+    assert_that(result.perceptual_hash.digest).is_equal_to(_FALLING)
+    assert_that(row).is_equal_to(f"dhash:8:{_FALLING}")
+
+
+def test_file_changed_while_the_list_is_still_being_made_is_hashed_again(
+    gradient: MediaFile,
+    tmp_path: Path,
+) -> None:
+    """Files are checked once the whole list is known, not one by one before."""
+    second = tmp_path / "second.bmp"
+    _write_gradient(second, falling=True)
+    hashers = {MediaType.IMAGE: _DHASH}
+
+    def slowly() -> Iterator[MediaFile]:
+        """Yield two files and rewrite the first one in between."""
+        yield gradient
+        _rewrite_unnoticed(gradient.path, falling=False)
+        yield gradient.model_copy(update={"path": second})
+
+    with HashCache(db_path=":memory:") as cache:
+        hash_media_files([gradient], hashers=hashers, cache=cache)
+        result = hash_media_files(slowly(), hashers=hashers, cache=cache).hashed[0]
+
+    assert_that(result.from_cache).is_false()
+    assert_that(result.perceptual_hash.digest).is_equal_to(_RISING)
+
+
+def test_bits_beyond_the_hash_size_are_a_miss(gradient: MediaFile) -> None:
+    """25 bits fill 7 digits, but not every value of 7 digits."""
+    hasher = ImageHasher(HashAlgorithm.DHASH, hash_size=5)
+    with HashCache(db_path=":memory:") as cache:
+        cache.set(
+            CacheKey.from_file(gradient.path, hasher.cache_algorithm),
+            "dhash:5:fffffff",
+        )
+        result = hash_media_files(
+            [gradient],
+            hashers={MediaType.IMAGE: hasher},
+            cache=cache,
+        ).hashed[0]
+
+    assert_that(result.from_cache).is_false()
+
+
+def test_hasher_that_returns_another_algorithm_fails_and_replaces_nothing(
+    gradient: MediaFile,
+) -> None:
+    """A hasher that breaks its own description cannot overwrite a good row."""
+
+    class _WrongHasher(_InterruptedHasher):
+        """Hasher that says dHash and returns aHash."""
+
+        def hash_file(self, path: Path) -> PerceptualHash:
+            """Hash the file with the wrong algorithm."""
+            return ImageHasher(HashAlgorithm.AHASH).hash_file(path)
+
+    with HashCache(db_path=":memory:") as cache:
+        key = CacheKey.from_file(gradient.path, _DHASH.cache_algorithm)
+        cache.set(key, f"dhash:8:{_FALLING}")
+        result = hash_media_files(
+            [gradient],
+            hashers={MediaType.IMAGE: _WrongHasher()},
+            cache=cache,
+            cache_policy=CachePolicy.REFRESH,
+        )
+        stored = cache.get(key)
+
+    assert_that(result.hashed).is_empty()
+    assert_that(result.failures[0].error).is_instance_of(HashError)
+    assert_that(stored).is_equal_to(f"dhash:8:{_FALLING}")
 
 
 @pytest.mark.parametrize(

@@ -76,6 +76,7 @@ class HashCache:
             self._db_path = Path(db_path)
         self._hits = 0
         self._misses = 0
+        self._has_snapshot_column = False
         self._connection = _db.connect(
             db_path=self._db_path,
             in_memory=self._in_memory,
@@ -84,6 +85,22 @@ class HashCache:
             connection=self._connection,
             db_path=self._db_path,
         )
+
+    def _require_snapshot_column(self) -> None:
+        """Bring a table of an older version up to date before its rows are used.
+
+        Counting, pruning and clearing work on either version, so they leave the
+        database as it is.
+
+        Raises:
+            CacheError: If the column cannot be added.
+        """
+        if not self._has_snapshot_column:
+            _db.add_snapshot_column(
+                connection=self._connection,
+                db_path=self._db_path,
+            )
+            self._has_snapshot_column = True
 
     def get(self, key: CacheKey) -> str | None:
         """Look up the digest stored for a key, if the entry is still valid.
@@ -102,6 +119,7 @@ class HashCache:
         Raises:
             CacheError: If the lookup query fails.
         """
+        self._require_snapshot_column()
         digest = _db.lookup_digest(connection=self._connection, key=key)
         if digest is None:
             self._misses += 1
@@ -130,6 +148,7 @@ class HashCache:
         key_list = list(keys)
         if not key_list:
             return {}
+        self._require_snapshot_column()
         paths = {str(key.path) for key in key_list}
         stored = _db.fetch_rows_for_paths(
             connection=self._connection,
@@ -193,6 +212,7 @@ class HashCache:
         ]
         if not rows:
             return
+        self._require_snapshot_column()
         try:
             with self._connection:
                 self._connection.executemany(

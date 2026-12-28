@@ -73,14 +73,14 @@ class CacheKey:
         Raises:
             CacheError: If the file metadata cannot be read.
         """
-        resolved = Path(path).resolve()
         try:
+            resolved = Path(path).resolve()
             stat = resolved.stat()
-        except OSError as exc:
+        except (OSError, RuntimeError) as exc:  # RuntimeError: a symlink loop.
             raise CacheError(
                 "Unable to read file metadata for cache key",
                 operation="cache_key.from_file",
-                file_path=resolved,
+                file_path=path,
             ) from exc
         return cls(
             path=resolved,

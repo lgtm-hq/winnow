@@ -103,6 +103,8 @@ def connect(*, db_path: Path, in_memory: bool) -> sqlite3.Connection:
         connection = sqlite3.connect(target)
         if not in_memory:
             connection.execute("PRAGMA journal_mode=WAL")
+        # Damaged text must be a miss, not an error that ends a whole batch.
+        connection.text_factory = _decode_text
         return connection
     except (OSError, sqlite3.Error) as exc:
         if connection is not None:
@@ -114,14 +116,27 @@ def connect(*, db_path: Path, in_memory: bool) -> sqlite3.Connection:
         ) from exc
 
 
+def _decode_text(raw: bytes) -> str:
+    """Decode stored text, marking bytes that are not valid UTF-8.
+
+    Args:
+        raw: Bytes of a text value.
+
+    Returns:
+        The text; a marked digest is malformed and a marked path matches no file.
+    """
+    return raw.decode("utf-8", errors="replace")
+
+
 def initialize_schema(
     *,
     connection: sqlite3.Connection,
     db_path: Path,
 ) -> None:
-    """Create the cache table, or add the column an older one lacks.
+    """Create the cache table when it does not already exist.
 
-    Existing rows are left as they are. Nothing else in the database is touched.
+    A table made by an older version is left as it is, so that looking at a
+    database does not change it: see :func:`add_snapshot_column`.
 
     Args:
         connection: Open connection to run the schema statement on.
@@ -133,16 +148,42 @@ def initialize_schema(
     try:
         with connection:
             connection.execute(SCHEMA)
-        if not _has_snapshot_column(connection):
-            with connection:
-                # Another process may add it first, so look again under the lock.
-                connection.execute("BEGIN IMMEDIATE")
-                if not _has_snapshot_column(connection):
-                    connection.execute(ADD_SNAPSHOT_COLUMN)
     except sqlite3.Error as exc:
         raise CacheError(
             "Unable to initialize hash cache schema",
             operation="cache.initialize",
+            file_path=db_path,
+        ) from exc
+
+
+def add_snapshot_column(
+    *,
+    connection: sqlite3.Connection,
+    db_path: Path,
+) -> None:
+    """Add the snapshot column to a table made by an older version.
+
+    Existing rows are left as they are. Nothing else in the database is touched.
+
+    Args:
+        connection: Open connection to run the statement on.
+        db_path: Database location, used for error reporting.
+
+    Raises:
+        CacheError: If the column cannot be added.
+    """
+    try:
+        if _has_snapshot_column(connection):
+            return
+        with connection:
+            # Another process may add it first, so look again under the lock.
+            connection.execute("BEGIN IMMEDIATE")
+            if not _has_snapshot_column(connection):
+                connection.execute(ADD_SNAPSHOT_COLUMN)
+    except sqlite3.Error as exc:
+        raise CacheError(
+            "Unable to upgrade hash cache schema",
+            operation="cache.upgrade",
             file_path=db_path,
         ) from exc
 

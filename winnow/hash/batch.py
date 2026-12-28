@@ -111,7 +111,8 @@ def _hash_job(job: _Job) -> tuple[CacheKey, HashedMedia | HashFailure]:
 
     The file is inspected again after it was hashed. If it changed meanwhile, the
     hash may belong to either state or mix the two, so it is dropped and the file is
-    hashed once more.
+    hashed once more. The hasher reads the resolved path the key names: a symlink
+    that is turned away and back cannot put another file's hash under it.
 
     Args:
         job: The file to hash.
@@ -128,7 +129,14 @@ def _hash_job(job: _Job) -> tuple[CacheKey, HashedMedia | HashFailure]:
         for attempt in range(_MAX_ATTEMPTS):
             if attempt:
                 key = CacheKey.from_file(path, job.hasher.cache_algorithm)
-            perceptual_hash = job.hasher.hash_file(path)
+            perceptual_hash = job.hasher.hash_file(key.path)
+            if not _fits_hasher(perceptual_hash, job.hasher):
+                raise HashError(
+                    "hasher returned a hash that does not fit its own description",
+                    operation=_OPERATION,
+                    file_path=path,
+                    details={"hash": perceptual_hash.serialize()},
+                )
             changes = _changes_since(job, key)
             if not changes:
                 return key, HashedMedia(
@@ -151,17 +159,18 @@ def _hash_job(job: _Job) -> tuple[CacheKey, HashedMedia | HashFailure]:
 
 
 def _fits_hasher(perceptual_hash: PerceptualHash, hasher: PerceptualHasher) -> bool:
-    """Return whether a stored hash is one that a hasher could have made.
+    """Return whether a hash is one that a hasher could have made.
 
     The hash profile needs no check here: it is part of the hasher's
     ``cache_algorithm``, which has to match as a whole for a row to be found.
 
     Args:
-        perceptual_hash: Hash read from the cache.
+        perceptual_hash: Hash read from the cache, or returned by the hasher.
         hasher: Hasher selected for the file.
 
     Returns:
-        ``True`` when the algorithm, the hash size and the digest width all fit.
+        ``True`` when the algorithm, the hash size and the digest width all fit,
+        and no bit is set that a hash of this size does not have.
     """
     bits = hasher.hash_size**2
     width = (bits + _BITS_PER_HEX_DIGIT - 1) // _BITS_PER_HEX_DIGIT
@@ -170,6 +179,7 @@ def _fits_hasher(perceptual_hash: PerceptualHash, hasher: PerceptualHasher) -> b
         and perceptual_hash.hash_size == hasher.hash_size
         and len(perceptual_hash.digest) == width
         and all(character in hexdigits for character in perceptual_hash.digest)
+        and int(perceptual_hash.digest, 16).bit_length() <= bits
     )
 
 
@@ -218,7 +228,9 @@ def _prepare_jobs(
     jobs: list[_Job] = []
     skipped: list[Path] = []
     failures: dict[int, HashFailure] = {}
-    for index, media in enumerate(files):
+    # Collect them all first: a slow generator must not leave time for a file to
+    # change between the check of its state here and the lookup.
+    for index, media in enumerate(list(files)):
         hasher = hashers.get(media.media_type)
         if hasher is None:
             skipped.append(media.path)

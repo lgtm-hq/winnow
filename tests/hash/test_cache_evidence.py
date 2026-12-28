@@ -151,7 +151,7 @@ def test_row_whose_digest_is_not_text_is_a_miss(tmp_path: Path, key: CacheKey) -
         assert_that(_look_up(cache, key)).is_equal_to([None, None])
 
 
-def test_opening_an_old_database_adds_one_column_and_keeps_every_row(
+def test_using_an_old_database_adds_one_column_and_keeps_every_row(
     old_database: Path,
     key: CacheKey,
 ) -> None:
@@ -196,6 +196,7 @@ def test_old_version_still_works_on_an_opened_database(
 
 def test_column_added_by_another_process_meanwhile_is_accepted(
     old_database: Path,
+    key: CacheKey,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Two processes may open an old database at the same moment."""
@@ -212,18 +213,64 @@ def test_column_added_by_another_process_meanwhile_is_accepted(
 
     monkeypatch.setattr(_db, "_has_snapshot_column", look_then_lose_the_race)
     with HashCache(db_path=old_database) as cache:
-        assert_that(cache.stats().entry_count).is_equal_to(1)
+        assert_that(_look_up(cache, key)).is_equal_to([None, None])
 
     assert_that(looks).is_equal_to([False, True])
 
 
-def test_database_that_cannot_get_the_column_raises_cache_error(tmp_path: Path) -> None:
+def test_database_that_cannot_get_the_column_raises_cache_error(
+    tmp_path: Path,
+    key: CacheKey,
+) -> None:
     """A view in place of the table is reported, not worked around."""
     path = tmp_path / "cache.db"
     with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("CREATE VIEW hash_cache AS SELECT 1 AS path")
 
-    with pytest.raises(CacheError) as excinfo:
-        HashCache(db_path=path)
+    with HashCache(db_path=path) as cache, pytest.raises(CacheError) as excinfo:
+        cache.get(key)
 
-    assert_that(excinfo.value.context.operation).is_equal_to("cache.initialize")
+    assert_that(excinfo.value.context.operation).is_equal_to("cache.upgrade")
+
+
+def test_counting_pruning_and_clearing_leave_an_old_table_as_it_is(
+    old_database: Path,
+) -> None:
+    """Looking at the cache of an older version does not upgrade it."""
+    with HashCache(db_path=old_database) as cache:
+        assert_that(cache.stats().entry_count).is_equal_to(1)
+        assert_that(cache.stale_paths()).is_empty()
+        assert_that(cache.prune_stale()).is_equal_to(0)
+        cache.clear()
+        assert_that(cache.stats().entry_count).is_equal_to(0)
+
+    with closing(sqlite3.connect(old_database)) as connection:
+        assert_that(_db._has_snapshot_column(connection)).is_false()
+
+
+def test_row_with_bytes_that_are_no_text_is_a_miss(
+    tmp_path: Path, key: CacheKey
+) -> None:
+    """A digest that is not valid UTF-8 does not end the lookup of the others."""
+    path = tmp_path / "cache.db"
+    other = replace(key, algorithm="other")
+    with HashCache(db_path=path) as cache:
+        cache.set(key, _DIGEST)
+        cache.set(other, _DIGEST)
+        with closing(sqlite3.connect(path)) as connection, connection:
+            connection.execute(
+                "UPDATE hash_cache SET hash = CAST(x'ff' AS TEXT) WHERE algorithm = ?",
+                (key.algorithm,),
+            )
+
+        assert_that(_look_up(cache, key)).is_equal_to(["\ufffd", "\ufffd"])
+        assert_that(_look_up(cache, other)).is_equal_to([_DIGEST, _DIGEST])
+
+
+def test_key_of_a_symlink_loop_is_a_cache_error(tmp_path: Path) -> None:
+    """Older versions of Python report a loop as a RuntimeError."""
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+
+    with pytest.raises(CacheError):
+        CacheKey.from_file(loop, _ALGORITHM)
