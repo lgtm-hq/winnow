@@ -163,17 +163,17 @@ times never date a file. Evidence collected while the file changed dates nothing
 10. `undated`: nothing above.
 
 The camera's native EXIF original is the authority for the written date and time: an
-embedded XMP copy of the original never replaces it, at any rank. This differs from
-issue #396, which ranks EXIF and XMP originals together. A disjoint zoned copy is a
-contradiction. A zoned copy of a naive EXIF original is only an incomparable hint. Other
-candidates of one rule must overlap exactly and write the same calendar date, unless
-they state the same instant. Candidates that disagree give `conflicting-capture` and no
-date. A lower embedded value that disagrees lowers certainty one level. A disagreeing
-GPS fix or file name is only a hint, and a reset-like midnight that is contradicted
-dates nothing. A wall clock is compared with an instant only as two representations of
-one property (an IPTC timestamp and the XMP date of the same `DateCreated`), by the
-readings they write. No timezone is ever derived. A digitized time is decided separately
-and never fills the capture date. Nothing prints decisions yet (#397).
+embedded XMP copy of the original never replaces it, at any rank. A disjoint zoned copy
+is a contradiction. A zoned copy of a naive EXIF original is only an incomparable hint.
+Other candidates of one rule must overlap exactly and write the same calendar date,
+unless they state the same instant. Candidates that disagree give `conflicting-capture`
+and no date. A lower embedded value that disagrees lowers certainty one level. A
+disagreeing GPS fix or file name is only a hint, and a reset-like midnight that is
+contradicted dates nothing. A wall clock is compared with an instant only as two
+representations of one property (two `DateCreated` fields, two originals, or a zoned
+EXIF original and its XMP copy), by the readings they write. No timezone is ever
+derived. A digitized time is decided separately and never fills the capture date.
+Nothing prints decisions yet (#397).
 
 ## Planned domain modules
 

@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
-from winnow.media._date_fields import field_kind
+from winnow.media._date_fields import field_kind, names_field
 from winnow.media._date_policy import (
     DatePolicy,
     DateRule,
@@ -285,16 +285,17 @@ def _check_reset(
         context: Set-wide inputs.
 
     Returns:
-        ``placeholder`` when a known clock default for this file's make and
-        model names this exact locator and raw text, otherwise ``None``.
+        ``placeholder`` when a known clock default for this file's one make
+        and one model names this exact locator and raw text, otherwise
+        ``None``. A file that names two cameras matches no profile.
     """
     del value
     for default in context.policy.known_clock_defaults:
         if (
             default.locator == observation.locator
             and default.raw == observation.raw
-            and default.make in context.makes
-            and default.model in context.models
+            and context.makes == {default.make}
+            and context.models == {default.model}
         ):
             return Reason.PLACEHOLDER
     return None
@@ -356,6 +357,30 @@ _CHECKS: Final[tuple[_Check, ...]] = (
 """Screening checks in order; the first rejection wins."""
 
 
+def file_texts(evidence: EvidenceSet, *, claim: Claim) -> tuple[Observation, ...]:
+    """Return the parsed observations of a claim that describe the file itself.
+
+    A sidecar, or a field read from another file, may describe another
+    photograph, so it must never change how this file is dated.
+
+    Args:
+        evidence: The file's evidence.
+        claim: The claim, such as ``device`` or ``software``.
+
+    Returns:
+        The observations read from the file, in evidence order.
+    """
+    path = None if evidence.snapshot is None else evidence.snapshot.path
+    return tuple(
+        observation
+        for observation in evidence.observations
+        if observation.claim is claim
+        and observation.status is ParseStatus.OK
+        and observation.source not in _SIDECARS
+        and observation.origin == path
+    )
+
+
 def _device_texts(evidence: EvidenceSet, *, field: str) -> frozenset[str]:
     """Return the file's camera make or model texts.
 
@@ -365,16 +390,12 @@ def _device_texts(evidence: EvidenceSet, *, field: str) -> frozenset[str]:
             written in the model field never selects a reset profile.
 
     Returns:
-        The stripped text of every parsed ``device`` observation whose
-        locator names that field.
+        The stripped text of every parsed ``device`` observation of the file
+        itself whose locator names that field.
     """
     names: set[str] = set()
-    for observation in evidence.observations:
-        if observation.claim is not Claim.DEVICE:
-            continue
-        if observation.status is not ParseStatus.OK:
-            continue
-        if field not in observation.locator.lower():
+    for observation in file_texts(evidence, claim=Claim.DEVICE):
+        if not names_field(observation.locator, field):
             continue
         text = observation.value if isinstance(observation.value, str) else None
         text = text if text is not None else observation.raw

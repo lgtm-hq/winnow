@@ -1,14 +1,15 @@
 """Name the kind of date field an observation is (#396).
 
 Rule matching reads the observation's claim, source and locator. Locators
-are written by the readers (#395, #402); the resolver matches the field
-names they contain case-insensitively, not their exact spelling, so a
-reader may add a ``#<n>`` occurrence counter or a namespace URI without
-changing the rule that reads the field.
+are written by the readers (#395, #402) as ``<where>:<field>#<n>``. The
+resolver matches the whole field name, ignoring case, so a reader may add a
+``#<n>`` occurrence counter or a namespace URI without changing the rule that
+reads the field, and a longer name that contains a known one matches no rule.
 """
 
 from __future__ import annotations
 
+import re
 from typing import Final
 
 from winnow.media._date_policy import FieldKind
@@ -20,12 +21,27 @@ _NAMED_FIELDS: Final[dict[SourceKind, tuple[str, FieldKind]]] = {
         "com.apple.quicktime.creationdate",
         FieldKind.APPLE_CREATIONDATE,
     ),
-    SourceKind.SIDECAR_TAKEOUT: ("phototakentime", FieldKind.TAKEOUT),
+    SourceKind.SIDECAR_TAKEOUT: ("phototakentime.timestamp", FieldKind.TAKEOUT),
     SourceKind.PNG_TEXT: ("creation time", FieldKind.PNG_CREATION),
     SourceKind.FILENAME: ("", FieldKind.FILENAME),
 }
-"""Sources whose capture field is named by one lower-case locator fragment
-(empty: every capture observation from that source)."""
+"""Sources whose capture field has one lower-case name (empty: every capture
+observation from that source)."""
+
+
+def names_field(locator: str, field: str) -> bool:
+    """Tell whether a locator names a field, by the field's whole name.
+
+    Args:
+        locator: The locator; its case is ignored.
+        field: The lower-case field name.
+
+    Returns:
+        Whether the name stands between the start, ``:`` or ``/`` and the
+        end, ``#`` or ``[``.
+    """
+    pattern = rf"(?:^|[:/]){re.escape(field)}(?:$|[#\[])"
+    return re.search(pattern, locator.lower()) is not None
 
 
 def field_kind(observation: Observation) -> FieldKind | None:
@@ -41,14 +57,14 @@ def field_kind(observation: Observation) -> FieldKind | None:
         if observation.source in {SourceKind.EXIF, SourceKind.XMP}:
             return FieldKind.DIGITIZED
         return None
-    locator = observation.locator.lower()
+    locator = observation.locator
     source = observation.source
     if source in {SourceKind.EXIF, SourceKind.XMP}:
         return _embedded_kind(source, locator)
     if source is SourceKind.SIDECAR_XMP:
         return _xmp_kind(locator, original=FieldKind.SIDECAR_XMP)
     match = _NAMED_FIELDS.get(source)
-    if match is None or match[0] not in locator:
+    if match is None or (match[0] and not names_field(locator, match[0])):
         return None
     return match[1]
 
@@ -58,15 +74,15 @@ def _embedded_kind(source: SourceKind, locator: str) -> FieldKind | None:
 
     Args:
         source: ``exif`` or ``xmp``.
-        locator: The lower-cased locator.
+        locator: The locator.
 
     Returns:
         GPS for an EXIF GPS field, otherwise the XMP-style field kind.
     """
     if source is SourceKind.EXIF:
-        if "gps" in locator:
+        if locator.lower().startswith("gps:"):
             return FieldKind.GPS
-        if "datetimeoriginal" in locator:
+        if names_field(locator, "datetimeoriginal"):
             return FieldKind.ORIGINAL
         return None
     return _xmp_kind(locator, original=FieldKind.ORIGINAL)
@@ -76,16 +92,16 @@ def _xmp_kind(locator: str, *, original: FieldKind) -> FieldKind | None:
     """Name an XMP capture field.
 
     Args:
-        locator: The lower-cased locator.
+        locator: The locator.
         original: The kind to give ``DateTimeOriginal`` and, for a sidecar,
             ``DateCreated``.
 
     Returns:
         The field kind, or ``None``.
     """
-    if "datetimeoriginal" in locator:
+    if names_field(locator, "datetimeoriginal"):
         return original
-    if "datecreated" in locator:
+    if names_field(locator, "datecreated"):
         if original is FieldKind.SIDECAR_XMP:
             return original
         return FieldKind.DATE_CREATED

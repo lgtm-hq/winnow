@@ -23,7 +23,8 @@ class ClockDefault:
     """A documented reset value one camera model writes when its clock is unset.
 
     A capture observation is rejected as ``placeholder`` only when the file
-    names this make and model (in its ``device`` observations), the
+    names this make and model and no other (in its own ``device``
+    observations), the
     observation's locator is exactly ``locator`` and its raw text is
     exactly ``raw``.
 

@@ -35,7 +35,7 @@ from winnow.media._date_policy import (
     Reason,
     WarningCode,
 )
-from winnow.media._date_screen import Screened
+from winnow.media._date_screen import Screened, file_texts
 from winnow.media._date_spans import (
     Agreement,
     compare,
@@ -43,6 +43,7 @@ from winnow.media._date_spans import (
     is_suspicious_default,
     same_instant,
     span_of,
+    states_as_much,
     written_dates_differ,
     written_span,
 )
@@ -88,11 +89,10 @@ _EDITOR: Final[re.Pattern[str]] = re.compile(
 """A known editor's name as the leading token(s) of a case-folded text."""
 
 _LOWER: Final[dict[Certainty, Certainty]] = {
-    Certainty.CONFIRMED: Certainty.PROBABLE,
     Certainty.PROBABLE: Certainty.WEAK,
     Certainty.WEAK: Certainty.NONE,
-    Certainty.NONE: Certainty.NONE,
 }
+"""One level down, for the certainties a rule can give."""
 
 _CONTAINER_HINTS: Final[dict[Agreement, Reason]] = {
     Agreement.AGREE: Reason.CONTAINER_COMPATIBLE,
@@ -110,7 +110,7 @@ class Outcome:
     incomparable: list[Screened] = field(default_factory=list)
     rejected: list[tuple[Screened, Reason]] = field(default_factory=list)
     copy_conflicts: list[Screened] = field(default_factory=list)
-    gps_agrees: bool = False
+    gps_confirms: bool = False
 
 
 def rule_of(entry: Screened) -> DateRule:
@@ -275,6 +275,7 @@ def compare_rest(
     kind = rule_of(top[0]).kind
     families = frozenset(entry.observation.family for entry in top)
     native_chosen = any(is_native_original(entry) for entry in top)
+    native_outranked = not native_chosen and any(map(is_native_original, screened))
     outcome = Outcome(chosen=list(top))
     for entry in screened:
         if entry in top:
@@ -287,6 +288,9 @@ def compare_rest(
         if native_chosen and is_xmp_original(entry):
             _place_copy(entry, native=value, outcome=outcome)
             continue
+        if native_outranked and is_xmp_original(entry):
+            outcome.incomparable.append(entry)
+            continue
         agreement = relate(
             value,
             kind,
@@ -298,7 +302,13 @@ def compare_rest(
                 else policy.agreement_tolerance
             ),
         )
-        _place(entry, agreement=agreement, families=families, outcome=outcome)
+        _place(
+            entry,
+            value=value,
+            agreement=agreement,
+            families=families,
+            outcome=outcome,
+        )
     return outcome
 
 
@@ -324,6 +334,7 @@ def _place_copy(entry: Screened, *, native: TimeValue, outcome: Outcome) -> None
 def _place(
     entry: Screened,
     *,
+    value: TimeValue,
     agreement: Agreement,
     families: frozenset[str],
     outcome: Outcome,
@@ -332,6 +343,7 @@ def _place(
 
     Args:
         entry: The entry.
+        value: The chosen value.
         agreement: How it relates to the chosen value.
         families: Provenance families of the firing rule's entries; a GPS
             fix in one of them is not an independent witness.
@@ -341,7 +353,11 @@ def _place(
     if agreement is Agreement.AGREE:
         outcome.chosen.append(entry)
         independent = entry.observation.family not in families
-        outcome.gps_agrees |= kind is FieldKind.GPS and independent
+        outcome.gps_confirms |= (
+            kind is FieldKind.GPS
+            and independent
+            and states_as_much(value_of(entry), value)
+        )
     elif agreement is Agreement.INCOMPARABLE:
         outcome.incomparable.append(entry)
     elif kind is FieldKind.GPS:
@@ -423,14 +439,10 @@ def _names_an_editor(evidence: EvidenceSet) -> bool:
         evidence: The file's evidence.
 
     Returns:
-        Whether a parsed ``software`` text starts with a
+        Whether a parsed ``software`` text of the file itself starts with a
         :data:`KNOWN_EDITORS` name as its leading token(s), ignoring case.
     """
-    for observation in evidence.observations:
-        if observation.claim is not Claim.SOFTWARE:
-            continue
-        if observation.status is not ParseStatus.OK:
-            continue
+    for observation in file_texts(evidence, claim=Claim.SOFTWARE):
         text = observation.value if isinstance(observation.value, str) else None
         text = (text if text is not None else observation.raw) or ""
         if _EDITOR.match(text.strip(" \x00").casefold()):
@@ -498,10 +510,10 @@ def _confirms(
         warnings: The decision's warnings.
 
     Returns:
-        Whether the rule is confirmable, an independent GPS fix agrees,
-        nothing conflicts, every incomparable capture field is a file name or
-        a date-only ``DateCreated`` on the chosen value's written day, and no
-        warning in :data:`BLOCKS_CONFIRMED` applies.
+        Whether the rule is confirmable, an independent GPS fix agrees at the
+        value's own precision, nothing conflicts, every incomparable capture
+        field is a file name or a date-only ``DateCreated`` on the chosen
+        value's written day, and no warning in :data:`BLOCKS_CONFIRMED` applies.
     """
     blocking_incomparable = any(
         _blocks_confirmation(entry, value=value) for entry in outcome.incomparable
@@ -509,7 +521,7 @@ def _confirms(
     return (
         rule.confirmable
         and certainty is Certainty.PROBABLE
-        and outcome.gps_agrees
+        and outcome.gps_confirms
         and not outcome.conflicts
         and not blocking_incomparable
         and not warnings & BLOCKS_CONFIRMED

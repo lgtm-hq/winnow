@@ -106,8 +106,12 @@ documented writer profile, is reserved until #395 PR B or #398 documents one. A 
 `1970-01-01T00:00:00Z` is not a zero read: FFmpeg applies an epoch heuristic (#395). It
 is a container hint like any other container creation time (step 3).
 
-A reset profile matches the make against `device` observations whose locator names the
-make field, and the model against those naming the model field.
+A reset profile matches only when the file's own `device` observations name exactly one
+make and one model, and they are the profile's. A file that names two cameras matches no
+profile, and a sidecar's camera names are never used.
+
+A field is recognised by its whole name in the locator, ignoring case:
+`ExifIFD:DateTimeOriginal#1` is an original, `ExifIFD:DateTimeOriginalBackup#0` is not.
 
 #### Sidecars
 
@@ -157,12 +161,11 @@ assumes a file-name pattern is UTC.
 
 #### The native EXIF original is the authority
 
-**Difference from #396.** The issue's table puts an embedded EXIF or XMP
-`DateTimeOriginal` at the same rank: rank 1 with an offset, rank 4 without. Under the
-orchestrator's ruling on PR #486, the camera's native EXIF original is the authority for
-the written local date and time. So when a file has an eligible EXIF original, an
-embedded XMP `exif:DateTimeOriginal` is a copy. It never competes for the value,
-whatever its rank, and it is placed relative to the EXIF value instead (`_date_copies`):
+EXIF and XMP `DateTimeOriginal` share a rank in the table (1 with an offset, 4 without),
+but the camera's native EXIF original is the authority for the written local date and
+time. So when a file has an eligible EXIF original, an embedded XMP
+`exif:DateTimeOriginal` is a copy. It never competes for the value, whatever its rank,
+and it is placed relative to the EXIF value instead (`_date_copies`):
 
 | EXIF original | XMP copy                                                 | Outcome                                                            |
 | ------------- | -------------------------------------------------------- | ------------------------------------------------------------------ |
@@ -183,6 +186,10 @@ Examples on a month boundary:
   date: the finer XMP digits are supporting evidence only.
 - Naive EXIF `2019-08-01T00:10:10` with XMP `2019-07-31T15:10:10Z`, with or without a
   UTC GPS stamp, gives August 1 under `exif-original-wallclock`, never July.
+
+When the EXIF original is naive and another rule outranks it (an Apple creation date),
+an XMP copy of the original is `incomparable` whatever it says: it never lowers the
+certainty of a field it is not a copy of.
 
 Without an EXIF original (a PNG, or an export that carries only XMP), the XMP original
 dates the file under rules 1 and 4 as the table says. Only `DateTimeOriginal` is treated
@@ -228,7 +235,9 @@ compared with the chosen value:
 
 - **Agrees** (spans overlap, or are within the tolerance when it is positive): `chosen`.
   Copies and coarser values keep their provenance there. Only a GPS fix from another
-  provenance family counts as an independent witness; copies never raise certainty.
+  provenance family counts as an independent witness, and only when it states at least
+  as much as the value: a fix in whole seconds supports a subsecond value but does not
+  confirm it. Copies never raise certainty.
 - **Incomparable** (a wall clock against an instant of another property):
   `incomparable`. No timezone is ever derived, from GPS, from rounding, from siblings or
   from the host.
@@ -246,13 +255,13 @@ a value are `lower-rank`.
 
 ### Step 4: certainty and warnings
 
-| Warning                    | When                                                       | Effect                         |
-| -------------------------- | ---------------------------------------------------------- | ------------------------------ |
-| `zone-unknown`             | the value is a wall clock                                  | none                           |
-| `suspicious-clock-default` | 00:00:00 on 1 January 1904, 1970, 1980 or 2000, unprofiled | WEAK; undated if contradicted  |
-| `editing-software`         | a `software` value's leading token(s) name a known editor  | never CONFIRMED                |
-| `read-issues`              | a reader failed or was unavailable                         | never CONFIRMED                |
-| `stale-evidence`           | the file changed during collection                         | undated (see "Stale evidence") |
+| Warning                    | When                                                        | Effect                         |
+| -------------------------- | ----------------------------------------------------------- | ------------------------------ |
+| `zone-unknown`             | the value is a wall clock                                   | none                           |
+| `suspicious-clock-default` | 00:00:00 on 1 January 1904, 1970, 1980 or 2000, unprofiled  | WEAK; undated if contradicted  |
+| `editing-software`         | the file's own `software` starts with a known editor's name | never CONFIRMED                |
+| `read-issues`              | a reader failed or was unavailable                          | never CONFIRMED                |
+| `stale-evidence`           | the file changed during collection                          | undated (see "Stale evidence") |
 
 The known editors are a short list in `winnow/media/_date_policy.py` (`KNOWN_EDITORS`).
 Each entry cites a public source for the string its program writes: Adobe Photoshop (and
@@ -264,16 +273,20 @@ and a name inside another word do not. An entry is added only with a source.
 
 A reset-like value that stands alone is kept, with the warning and capped at WEAK. When
 a different capture field contradicts it, the result is `conflicting-capture`: the
-reset-like value is not asserted over the contradiction. The undated decision keeps the
-`suspicious-clock-default` warning, so it says both things.
+reset-like value is not asserted over the contradiction. An undated decision with a
+reset-like value among its conflicts keeps the `suspicious-clock-default` warning, so it
+says both things.
 
 A lone timestamp is at most PROBABLE. CONFIRMED requires all of these:
 
 - rule 1 or 2;
-- a GPS fix from another provenance family that agrees within `gps_tolerance`;
+- a GPS fix from another provenance family that agrees within `gps_tolerance` and is at
+  least as precise as the value (a value with more than six fraction digits is never
+  confirmed, because the rest is not stored);
 - no conflict;
 - no incomparable capture field, except a file name or a date-only `DateCreated` that
-  writes the chosen value's calendar day;
+  agrees with the chosen value's written date as far as it goes (`2019-08` agrees with 1
+  August 2019);
 - none of the warnings above that block it.
 
 A documented reset is rejected. A plausible but wrong camera clock cannot always be
@@ -294,6 +307,8 @@ detected; that uncertainty is what PROBABLE means.
 - Sidecar dates date nothing until #402 records verified unique associations.
 - CONFIRMED needs an explicit offset and an independent agreeing GPS fix, so it stays
   uncommon. #399 measures how often.
+- Many phones write subseconds in the original and whole seconds in GPS. Those files
+  stay PROBABLE even when both agree.
 - Rule matching depends on the locator spellings #395 and #402 write. Their tests must
   pin those locators against this resolver.
 

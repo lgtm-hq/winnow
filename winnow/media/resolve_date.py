@@ -29,9 +29,10 @@ selection and grading in ``_date_select``:
    capture clock). A reset-like value with a conflict dates nothing.
    Container creation is compared as a hint only.
 4. **Certainty.** A lone timestamp is at most PROBABLE. CONFIRMED needs an
-   explicit-offset rule, an agreeing GPS fix from another provenance family,
-   no conflict, no incomparable capture field other than a file name and no
-   warning in :data:`BLOCKS_CONFIRMED`.
+   explicit-offset rule, an agreeing GPS fix from another provenance family
+   that is as precise as the value, no conflict, no incomparable capture
+   field other than a file name or a date-only ``DateCreated`` that does not
+   contradict the written date, and no warning in :data:`BLOCKS_CONFIRMED`.
 
 Evidence collected while the file changed (a ``file-changed`` issue) dates
 nothing: the decision is ``undated`` with ``stale-evidence``. Sidecar dates
@@ -69,8 +70,10 @@ from winnow.media._date_select import (
     rule_of,
     single_value,
     top_candidates,
+    value_of,
     warnings_for,
 )
+from winnow.media._date_spans import is_suspicious_default
 from winnow.models.evidence import (
     Certainty,
     Claim,
@@ -184,7 +187,6 @@ def _resolve(
             claim=claim,
             rule_id=conflict_rule,
             conflicts=[*top, *outcome.conflicts],
-            suspicious=WarningCode.SUSPICIOUS_CLOCK_DEFAULT in warnings,
         )
     return Decision(
         claim=claim,
@@ -207,7 +209,6 @@ def _without_value(
     claim: Claim,
     rule_id: str,
     conflicts: Sequence[Screened] = (),
-    suspicious: bool = False,
 ) -> Decision:
     """Build an undated or conflicting decision.
 
@@ -216,9 +217,9 @@ def _without_value(
         screened: Every screened entry.
         claim: The claim decided.
         rule_id: ``undated`` or the claim's conflict rule.
-        conflicts: The contradicting candidates.
-        suspicious: Whether a reset-like value was among them; its warning
-            is kept so the explanation says both things.
+        conflicts: The contradicting candidates. When a reset-like value is
+            among them its warning is kept, so the explanation says both
+            things.
 
     Returns:
         A decision with no value and certainty NONE; every eligible entry
@@ -229,7 +230,9 @@ def _without_value(
         for entry in screened
         if entry not in conflicts
     ]
-    found = {WarningCode.SUSPICIOUS_CLOCK_DEFAULT} if suspicious else set()
+    found: set[WarningCode] = set()
+    if any(is_suspicious_default(value_of(entry)) for entry in conflicts):
+        found.add(WarningCode.SUSPICIOUS_CLOCK_DEFAULT)
     if evidence.issues:
         found.add(WarningCode.READ_ISSUES)
     warnings = tuple(code.value for code in WarningCode if code in found)

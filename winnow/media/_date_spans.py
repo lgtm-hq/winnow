@@ -201,12 +201,29 @@ def compare(first: Span, second: Span, *, tolerance: timedelta) -> Agreement:
     """
     if first.is_instant != second.is_instant:
         return Agreement.INCOMPARABLE
-    if first.start < second.end and second.start < first.end:
+    if first == second or (first.start < second.end and second.start < first.end):
         return Agreement.AGREE
     gap = max(first.start, second.start) - min(first.end, second.end)
     if tolerance > timedelta(0) and gap <= tolerance:
         return Agreement.AGREE
     return Agreement.DIFFER
+
+
+def states_as_much(witness: TimeValue, value: TimeValue) -> bool:
+    """Tell whether a witness states every digit of a value.
+
+    Args:
+        witness: The independent value.
+        value: The value it may confirm.
+
+    Returns:
+        Whether the witness is at least as fine. A value with more fraction
+        digits than are stored cannot be compared in full, so nothing
+        confirms it.
+    """
+    if (value.fraction_digits or 0) > _MICROSECOND_DIGITS:
+        return False
+    return fineness(witness) >= fineness(value)
 
 
 def is_future(value: TimeValue, *, now_utc: datetime) -> bool:
