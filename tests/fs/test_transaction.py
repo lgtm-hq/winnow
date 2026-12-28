@@ -14,6 +14,7 @@ from winnow.fs import (
     FileOperation,
     FileSystemOperationError,
     FileSystemRollbackError,
+    FileSystemTransaction,
     OperationLog,
     OperationStatus,
     atomic_copy,
@@ -22,8 +23,10 @@ from winnow.fs import (
     atomic_move,
     transactional_file_ops,
 )
+from winnow.fs import _recovery as recovery_module
 from winnow.fs import transaction as transaction_module
 from winnow.fs._path_ops import copy_path as copy_path_helper
+from winnow.fs._path_ops import remove_path
 
 
 def test_atomic_copy_overwrites_destination_and_records_backup(
@@ -112,6 +115,31 @@ def test_transaction_rolls_back_delete_and_preserves_backup(
     assert_that(delete_log.backups[0].read_text(encoding="utf-8")).is_equal_to(
         "dry_run: true\n",
     )
+
+
+@pytest.mark.parametrize("backup", [False, True], ids=["unbacked", "backed"])
+@pytest.mark.parametrize("operation", ["copy", "delete"])
+def test_rollback_keeps_new_occupant(
+    tmp_path: Path,
+    backup: bool,
+    operation: str,
+) -> None:
+    """Keep the new occupant and all displaced bytes after a conflict."""
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.write_bytes(b"A")
+    b.write_bytes(b"B")
+    occupied = b if operation == "copy" else a
+    with pytest.raises(RuntimeError, match="abort"):
+        with FileSystemTransaction(backup=backup) as txn:
+            log = txn.copy(a, b) if operation == "copy" else txn.delete(a)
+            occupied.write_bytes(b"C")
+            raise RuntimeError("abort")
+
+    versions = [p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()]
+    assert_that(versions).contains(b"A", b"B", b"C")
+    assert_that(occupied.read_bytes()).is_equal_to(b"C")
+    assert_that(txn.rollback_errors).is_not_empty()
+    assert_that(log.status).is_not_equal_to(OperationStatus.ROLLED_BACK)
 
 
 def test_transaction_rolls_back_move_over_existing_destination(
@@ -465,15 +493,13 @@ def test_rollback_failure_keeps_failed_log_applied(
     source_a.write_text("a\n", encoding="utf-8")
     source_b.write_text("b\n", encoding="utf-8")
 
-    original_cleanup = transaction_module._cleanup_path
-
-    def selective_cleanup(path: Path) -> None:
-        """Fail cleanup only for the second destination during rollback."""
-        if path == destination_b:
+    def selective_remove(path: Path) -> None:
+        """Fail to remove only the second copy, set aside, during rollback."""
+        if path.name.startswith(f".{destination_b.name}."):
             raise OSError("cleanup failed")
-        original_cleanup(path)
+        remove_path(path)
 
-    monkeypatch.setattr(transaction_module, "_cleanup_path", selective_cleanup)
+    monkeypatch.setattr(recovery_module, "remove_path", selective_remove)
 
     transaction = transactional_file_ops(backup=False)
     log_a: OperationLog | None = None
@@ -720,7 +746,7 @@ def test_rollback_or_raise_raises_on_failed_rollback_step(
     transaction = transactional_file_ops(backup=False)
     with transaction as active_transaction:
         active_transaction.copy(source=source, destination=destination)
-        monkeypatch.setattr(transaction_module, "_cleanup_path", failing_cleanup)
+        monkeypatch.setattr(recovery_module, "remove_path", failing_cleanup)
         with pytest.raises(FileSystemRollbackError):
             active_transaction.rollback_or_raise()
 

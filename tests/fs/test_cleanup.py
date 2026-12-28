@@ -39,30 +39,18 @@ def test_restore_tombstone_recreates_missing_destination_parent(
     assert_that(tombstone.exists()).is_false()
 
 
-def test_restore_tombstone_aggregates_failures_and_raises_first(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Secondary restore failures are attached as notes to the first failure."""
+def test_restore_tombstone_keeps_an_occupied_destination(tmp_path: Path) -> None:
+    """What took the destination stays, and the error says where the rest is."""
     destination = tmp_path / "profile"
     destination.mkdir()
     (destination / "keep.txt").write_text("data\n", encoding="utf-8")
     tombstone = tmp_path / ".profile.tomb.tmp"
     tombstone.write_text("old\n", encoding="utf-8")
 
-    def fail_remove(path: Path) -> None:
-        """Raise a deterministic destination removal failure."""
-        del path
-        raise OSError("destination removal failed")
-
-    monkeypatch.setattr(cleanup_module, "remove_path", fail_remove)
-
-    with pytest.raises(OSError, match="destination removal failed") as exc_info:
+    with pytest.raises(OSError, match="could not restore") as exc_info:
         restore_tombstone(tombstone=tombstone, destination=destination)
 
-    notes = getattr(exc_info.value, "__notes__", [])
-    assert_that(notes).is_length(1)
-    assert_that(notes[0]).starts_with("tombstone restore failed:")
+    assert_that(str(exc_info.value)).contains(str(tombstone))
     assert_that(tombstone.read_text(encoding="utf-8")).is_equal_to("old\n")
     assert_that((destination / "keep.txt").exists()).is_true()
 

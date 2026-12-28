@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 import stat
 from collections.abc import Iterable
+from dataclasses import dataclass
 from pathlib import Path, PurePath
 
 _COMPARE_CHUNK_BYTES = 1024 * 1024
@@ -23,6 +24,22 @@ _ROOT = PurePath()
 
 Snapshot = dict[PurePath, str]
 Identity = tuple[int, int]
+Level = tuple[Path, Identity | None]
+
+
+@dataclass(frozen=True, slots=True)
+class EntryRecord:
+    """What a step put on disk, recorded so that its undo can recognize it.
+
+    Attributes:
+        folder: Location and identity of the folder the entry is in.
+        identity: Identity of the entry itself.
+        snapshot: Description of the entry and everything beneath it.
+    """
+
+    folder: Level
+    identity: Identity | None
+    snapshot: Snapshot | None
 
 
 def entry_present(path: Path) -> bool:
@@ -72,7 +89,36 @@ def entry_identity(path: Path) -> Identity | None:
     return info.st_dev, info.st_ino
 
 
-def entry_lineage(path: Path) -> list[tuple[Path, Identity | None]]:
+def entry_folder(path: Path) -> Level:
+    """Return where the folder of an entry really is and what it is.
+
+    Args:
+        path: Path of the entry. The entry itself is not followed.
+
+    Returns:
+        Location and identity of the folder with every symlink resolved.
+    """
+    folder = locate_entry(path).parent
+    return folder, entry_identity(folder)
+
+
+def record_entry(path: Path) -> EntryRecord:
+    """Record an entry that a step made, before or after it is published.
+
+    Args:
+        path: Path of the entry, or of its staged form in the same folder.
+
+    Returns:
+        Evidence that identifies the entry later.
+    """
+    return EntryRecord(
+        folder=entry_folder(path),
+        identity=entry_identity(path),
+        snapshot=take_snapshot(path),
+    )
+
+
+def entry_lineage(path: Path) -> list[Level]:
     """Return where an entry is and what it is, followed by its parents.
 
     Identities see through case-insensitive names, and resolved locations through
@@ -184,6 +230,7 @@ def same_content(
     right: Path,
     *,
     additions: Iterable[PurePath] = (),
+    contained: bool = False,
 ) -> bool:
     """Return whether two entries are proven to hold the same bytes.
 
@@ -191,6 +238,9 @@ def same_content(
         left: First file, directory, or symlink.
         right: Second file, directory, or symlink.
         additions: Relative paths that only ``left`` may hold.
+        contained: Accept anything that only ``right`` holds, because it is
+            enough to know that no file in ``left`` is unique. Attributes in
+            companion files are not compared, as on a volume that stores them.
 
     Returns:
         ``True`` only when kinds, names, raw symlink targets, and file bytes all
@@ -208,13 +258,17 @@ def same_content(
                 return False
             if kind == stat.S_IFDIR:
                 names, expected = set(os.listdir(first)), set(os.listdir(second))
-                if not all(_is_companion(second / name) for name in expected - names):
+                if not contained and not all(
+                    _is_companion(second / name) for name in expected - names
+                ):
                     return False
                 pending.extend(relative / name for name in expected & names)
                 for name in names - expected:
                     extra = take_snapshot(first / name) or {_ROOT: ""}
                     added.update(relative / name / child for child in extra)
-            elif not _same_leaf(first, second, kind=kind):
+            elif not _same_leaf(first, second, kind=kind) and not (
+                contained and _is_companion(first) and _is_companion(second)
+            ):
                 return False
     except OSError:
         return False

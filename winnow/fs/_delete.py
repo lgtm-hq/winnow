@@ -1,6 +1,6 @@
 """Delete operation: forward apply and tombstone handling.
 
-Patchable filesystem helpers (``_cleanup_path``, ``_restore_tombstone``, ...)
+Patchable filesystem helpers (``_cleanup_path``, ``_commit_tombstones``, ...)
 are resolved through :mod:`winnow.fs.transaction` at call time so
 failure-injection tests keep a single stable patch point.
 """
@@ -15,12 +15,14 @@ from pathlib import Path
 # both modules have fully initialized.
 from winnow.fs import transaction as _txn
 from winnow.fs._cleanup import drop_empty_directories
+from winnow.fs._ledger import RecoveryLedger
 from winnow.fs._operation import (
     AppliedOperation,
     operation_error,
     validate_source,
 )
 from winnow.fs._path_ops import temporary_path
+from winnow.fs._recovery import RecoveryReport, restore_entry
 from winnow.fs.backup import create_backup
 from winnow.fs.backup_options import BackupOptions
 from winnow.fs.operation_log import OperationLog
@@ -81,11 +83,41 @@ def apply_delete(
     )
     return AppliedOperation(
         log=log,
-        rollback=lambda _ledger: _txn._restore_tombstone(
+        rollback=lambda ledger: rollback_delete(
+            path=path,
             tombstone=tombstone,
-            destination=path,
+            backups=backups,
+            ledger=ledger,
         ),
         commit=lambda: _txn._commit_tombstones(tombstone),
-        clears=(path,),
-        staged=(tombstone,),
     )
+
+
+def rollback_delete(
+    *,
+    path: Path,
+    tombstone: Path,
+    backups: list[Path],
+    ledger: RecoveryLedger,
+) -> None:
+    """Return a deleted entry to its path if that is still vacant.
+
+    Args:
+        path: Path the entry was deleted from.
+        tombstone: Private name that holds the entry.
+        backups: Persistent backups of the entry, which are kept.
+        ledger: Paths that the whole rollback has to keep.
+
+    Raises:
+        FileSystemRecoveryError: When the entry could not be returned. It names
+            every path that still holds data.
+    """
+    report = RecoveryReport(ledger=ledger)
+    report.watch(path, tombstone, *backups)
+    restore_entry(tombstone, path, report=report)
+    if report.problems:
+        raise report.to_error(
+            "could not fully roll back filesystem delete",
+            operation="fs.delete.rollback",
+            file_path=path,
+        )

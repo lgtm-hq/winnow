@@ -34,16 +34,11 @@ class AppliedOperation:
         rollback: Callable that restores the pre-operation state. It receives
             the ledger of paths the whole rollback has to keep.
         commit: Callable that discards staging artifacts after commit.
-        clears: Paths the rollback removes without asking the ledger itself. The
-            transaction asks for it, and skips the rollback if one is retained.
-        staged: Staging paths that hold prior content until the rollback runs.
     """
 
     log: OperationLog
     rollback: UndoStep
     commit: CommitStep
-    clears: tuple[Path, ...] = ()
-    staged: tuple[Path, ...] = ()
 
 
 def operation_error(

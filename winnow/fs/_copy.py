@@ -10,14 +10,24 @@ from __future__ import annotations
 
 import errno
 import shutil
-from pathlib import Path
+from pathlib import Path, PurePath
 
 # Circular by design: winnow.fs.transaction imports this module and hosts the
 # patchable helper bindings. Attributes are only resolved at call time, after
 # both modules have fully initialized.
 from winnow.fs import transaction as _txn
 from winnow.fs._cleanup import drop_empty_directories
-from winnow.fs._compare import entry_present
+from winnow.fs._compare import (
+    EntryRecord,
+    Identity,
+    entry_folder,
+    entry_identity,
+    entry_lineage,
+    entry_present,
+    matches_snapshot,
+    record_entry,
+)
+from winnow.fs._ledger import RecoveryLedger
 from winnow.fs._operation import (
     AppliedOperation,
     RollbackStep,
@@ -31,7 +41,12 @@ from winnow.fs._path_ops import (
     sync_path,
     temporary_path,
 )
-from winnow.fs._recovery import RecoveryReport
+from winnow.fs._recovery import (
+    RecoveryReport,
+    claim_entry,
+    discard_duplicate,
+    restore_entry,
+)
 from winnow.fs.backup import create_backup
 from winnow.fs.backup_options import BackupOptions
 from winnow.fs.operation_log import OperationLog
@@ -60,19 +75,26 @@ def apply_copy(
     temp_path = temporary_path(destination)
     destination_tombstone: Path | None = None
     destination_renamed = False
+    destination_identity: Identity | None = None
     backups: list[Path] = []
     backup_directories: list[Path] = []
 
     try:
         _validate_copy(source=source, destination=destination)
         _stage_source_copy(source=source, temp_path=temp_path)
+        original = entry_lineage(source)[0][0]
         if path_exists(destination):
+            destination_identity = entry_identity(destination)
+            inside = _path_inside(source, destination)
             destination_tombstone, destination_renamed = _stage_existing_destination(
                 destination=destination,
                 backup_options=backup_options,
                 backups=backups,
                 backup_directories=backup_directories,
             )
+            if inside is not None:
+                original = destination_tombstone / inside
+        copied = record_entry(temp_path)
         _execute_replace(temp_path=temp_path, destination=destination)
     except (OSError, shutil.Error) as error:
         failure = _copy_failure(
@@ -96,33 +118,125 @@ def apply_copy(
     )
     return AppliedOperation(
         log=log,
-        rollback=lambda _ledger: rollback_copy(
+        rollback=lambda ledger: rollback_copy(
+            original=original,
             destination=destination,
+            copied=copied,
             destination_tombstone=destination_tombstone,
+            destination_identity=destination_identity,
+            backups=backups,
+            ledger=ledger,
         ),
         commit=lambda: _txn._commit_tombstones(destination_tombstone),
-        clears=(destination,),
-        staged=() if destination_tombstone is None else (destination_tombstone,),
     )
 
 
 def rollback_copy(
     *,
+    original: Path,
     destination: Path,
+    copied: EntryRecord,
     destination_tombstone: Path | None,
+    destination_identity: Identity | None,
+    backups: list[Path],
+    ledger: RecoveryLedger,
 ) -> None:
     """Roll back a completed copy operation.
 
     Args:
+        original: Where the copied entry is, also if the copy replaced it.
         destination: Destination path created by the copy.
+        copied: Evidence that identifies the copy.
         destination_tombstone: Staged prior destination content, if any.
+        destination_identity: Identity of the prior destination, if any.
+        backups: Persistent backups of the prior destination, which are kept.
+        ledger: Paths that the whole rollback has to keep.
+
+    Raises:
+        FileSystemRecoveryError: When prior state could not be fully restored.
+            It names every path that still holds data.
     """
-    _txn._cleanup_path(destination)
-    if destination_tombstone is not None:
-        _txn._restore_tombstone(
-            tombstone=destination_tombstone,
+    report = RecoveryReport(ledger=ledger)
+    report.watch(destination, destination_tombstone, *backups)
+    if destination_tombstone is not None and not entry_present(destination_tombstone):
+        report.add(f"staged content is missing: {destination_tombstone}")
+    else:
+        _remove_copy(
+            original=original,
             destination=destination,
+            copied=copied,
+            report=report,
         )
+        # An occupied destination refuses this, and the staged content is named.
+        if destination_tombstone is not None and restore_entry(
+            destination_tombstone,
+            destination,
+            report=report,
+            stands_for=destination_identity,
+        ):
+            report.settle(destination)
+    if report.problems:
+        raise report.to_error(
+            "could not fully roll back filesystem copy",
+            operation="fs.copy.rollback",
+            file_path=destination,
+        )
+
+
+def _remove_copy(
+    *,
+    original: Path,
+    destination: Path,
+    copied: EntryRecord,
+    report: RecoveryReport,
+) -> None:
+    """Delete a copy once it is proven to be an unchanged duplicate.
+
+    Backups that later steps made inside a copied folder go away with it. They
+    hold versions which the undo of those steps has already put back.
+
+    Args:
+        original: Entry that must hold the same bytes.
+        destination: Path the copy was published at.
+        copied: Evidence that identifies the copy.
+        report: Report that receives any conflict.
+    """
+    if not entry_present(destination):
+        if entry_folder(destination) != copied.folder:
+            report.add(f"the folder of {destination} was moved or replaced")
+        return
+    ledger = report.ledger
+    backups = ledger.backups_in(destination)
+    held = claim_entry(
+        destination,
+        matches=lambda path: (
+            ledger.recognizes(path, copied)
+            and matches_snapshot(path, copied.snapshot, additions=backups.values())
+        ),
+        report=report,
+    )
+    if held is None:
+        return
+    discard_duplicate(
+        held,
+        of=original,
+        report=report,
+        additions=backups.values(),
+        contained=True,
+        home=destination,
+    )
+    if entry_present(held):
+        ledger.relocate_backups(backups, held)
+
+
+def _path_inside(path: Path, root: Path) -> PurePath | None:
+    """Return where a path lies in an entry, or ``None`` when it is outside."""
+    lineage = entry_lineage(path)
+    identity = entry_identity(root)
+    for level, level_identity in lineage:
+        if identity is not None and level_identity == identity:
+            return lineage[0][0].relative_to(level)
+    return None
 
 
 def reject_recursive_directory_copy(

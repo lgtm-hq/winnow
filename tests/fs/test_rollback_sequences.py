@@ -1,8 +1,4 @@
-"""Random sequences of steps, late writes and failures never lose a version.
-
-Late writes skip paths whose latest step was a copy or a delete: undoing those
-steps does not look at what the path holds yet, which is issue #546.
-"""
+"""Random sequences of steps, late writes and failures never lose a version."""
 
 from __future__ import annotations
 
@@ -66,9 +62,9 @@ class _Scenario:
         root: Directory everything happens in.
         draws: Seeded source of every choice.
         expected: Versions no program has overwritten in place.
-        touched: Steps applied so far, as whether each was a move, and its paths.
-        copied: Versions a step duplicated. Undoing it removes the duplicate, so
-            they are gone for good once another program overwrites the original.
+        touched: Paths that each step applied so far has changed.
+        leftover: Versions a failed step may have left a spare copy of. They count
+            as gone once another program overwrites the original.
         written: Paths another program wrote to.
         failures: Number of injected failures.
     """
@@ -76,8 +72,8 @@ class _Scenario:
     root: Path
     draws: _Draws
     expected: set[bytes] = field(default_factory=set)
-    touched: list[tuple[bool, tuple[Path, ...]]] = field(default_factory=list)
-    copied: set[bytes] = field(default_factory=set)
+    touched: list[tuple[Path, ...]] = field(default_factory=list)
+    leftover: set[bytes] = field(default_factory=set)
     written: set[Path] = field(default_factory=set)
     failures: int = 0
 
@@ -89,14 +85,14 @@ class _Scenario:
             payload = f"version-{self.draws.number(10**9)}".encode()
         overwritten = path.read_bytes() if path.is_file() else None
         path.write_bytes(payload)
-        self.expected.add(payload)
-        if overwritten in self.copied or overwritten not in file_versions(self.root):
+        if overwritten in self.leftover or overwritten not in file_versions(self.root):
             self.expected.discard(overwritten or b"")
+        self.expected.add(payload)
 
     def write_late(self) -> None:
-        """Write to a random path that a copy or delete did not touch last."""
+        """Write to a random path, preferring ones the latest step touched."""
         path = self._pick(PATHS)
-        if path.is_dir() or not path.parent.is_dir() or not self._moved_last(path):
+        if path.is_dir() or not path.parent.is_dir():
             return
         self.write(path)
         self.written.add(path)
@@ -106,8 +102,6 @@ class _Scenario:
         kind = self.draws.pick(("copy", "move", "move", "delete"))
         present = [name for name in PATHS if (self.root / name).exists()]
         source, destination = self._pick(present or PATHS), self._pick(PATHS)
-        if kind == "copy":
-            self.copied.update(_versions_at(source))
         try:
             if kind == "delete":
                 transaction.delete(source)
@@ -116,10 +110,9 @@ class _Scenario:
                 getattr(transaction, kind)(source, destination)
                 paths = (source, destination) if kind == "move" else (destination,)
         except FileSystemOperationError:
-            # A failed step may leave a duplicate of what it was about to replace.
-            self.copied.update(_versions_at(source), _versions_at(destination))
+            self.leftover.update(_versions_at(source), _versions_at(destination))
             return
-        self.touched.append((kind == "move", paths))
+        self.touched.append(paths)
 
     def fail_sometimes(self, index: int) -> None:
         """Fail about one filesystem call in eight."""
@@ -130,20 +123,13 @@ class _Scenario:
     def _pick(self, names: Sequence[str]) -> Path:
         """Choose a path, preferring ones that overlap the latest step."""
         paths = [self.root / name for name in names]
-        latest = self.touched[-1][1] if self.touched else ()
+        latest = self.touched[-1] if self.touched else ()
         near = [
             path
             for path in paths
             if any(path in (step, *step.parents, *step.glob("*")) for step in latest)
         ]
         return self.draws.pick(near if near and self.draws.chance(60) else paths)
-
-    def _moved_last(self, path: Path) -> bool:
-        """Return whether no copy or delete was the latest step on a path."""
-        for was_move, paths in reversed(self.touched):
-            if any(touched in (path, *path.parents) for touched in paths):
-                return was_move
-        return True
 
 
 def _versions_at(path: Path) -> list[bytes]:
@@ -161,7 +147,8 @@ def _assert_accounted_for(
     for error in transaction.rollback_errors:
         if isinstance(error, FileSystemRecoveryError):
             named.extend(error.retained_paths)
-    for path in named:
+    backups = [path for log in transaction.logs for path in log.backups]
+    for path in (*named, *backups):
         assert_that(os.path.lexists(path)).described_as(str(path)).is_true()
     for log in transaction.logs:
         if log.retained_paths:

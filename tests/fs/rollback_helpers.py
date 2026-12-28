@@ -11,6 +11,31 @@ from pathlib import Path
 
 import pytest
 
+from winnow.fs import FileSystemTransaction
+
+
+def abort_after(
+    steps: Callable[[FileSystemTransaction], object],
+    *,
+    backup: bool = False,
+) -> FileSystemTransaction:
+    """Run steps in a transaction, abort it, and return it."""
+    transaction = FileSystemTransaction(backup=backup)
+    with pytest.raises(RuntimeError, match="abort"):
+        with transaction as txn:
+            steps(txn)
+            raise RuntimeError("abort")
+    return transaction
+
+
+def named_paths(transaction: FileSystemTransaction) -> list[Path]:
+    """Return every path that the logs and the rollback errors name."""
+    return [
+        path
+        for reporter in (*transaction.logs, *transaction.rollback_errors)
+        for path in getattr(reporter, "retained_paths", ())
+    ]
+
 
 def file_versions(root: Path) -> list[bytes]:
     """Return the bytes of every file beneath a root, hidden files included."""

@@ -9,13 +9,17 @@ path that was once named is still there when the rollback ends, whatever it hold
 from __future__ import annotations
 
 import os
+import stat
 import unicodedata
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath
 
 from winnow.fs._compare import (
+    EntryRecord,
     Identity,
+    Level,
+    entry_folder,
     entry_identity,
     entry_lineage,
     entry_present,
@@ -38,10 +42,13 @@ class RecoveryLedger:
             complete before the first question about them.
         retained: Paths named by a step that could not restore prior state, as
             keys in the order they were named.
+        stand_ins: Identity of a staged copy by the identity of the file it was
+            restored for. Earlier steps recorded that file, not the copy.
     """
 
     logs: list[OperationLog] = field(default_factory=list)
     retained: dict[Path, None] = field(default_factory=dict)
+    stand_ins: dict[Identity, Identity] = field(default_factory=dict)
     _retained_marks: _Marks = field(default_factory=set)
     _enclosing_marks: _Marks = field(default_factory=set)
     _logs_by_backup_name: dict[str, OperationLog] | None = None
@@ -85,6 +92,43 @@ class RecoveryLedger:
             self._enclosing_marks.isdisjoint(_marks(lineage[:1]))
             and self._retained_marks.isdisjoint(_marks(lineage))
         )
+
+    def recognizes(self, path: Path, record: EntryRecord) -> bool:
+        """Return whether a path still leads to the entry a step recorded.
+
+        The folder has to be the one the step worked in, or a link that took its
+        place would lead to a file of the same name elsewhere. This says nothing
+        about what was written to the entry since.
+
+        Args:
+            path: Recorded path, or a private name in the same folder.
+            record: Evidence taken when the step was applied.
+
+        Returns:
+            Whether it is that entry, or the staged copy restored for it.
+        """
+        if entry_folder(path) != record.folder:
+            return False
+        try:
+            info = path.lstat()
+        except OSError:
+            return False
+        if stat.S_ISREG(info.st_mode) and info.st_size == 0:
+            # exFAT numbers an empty file anew on each rename. It holds no bytes.
+            return True
+        current = info.st_dev, info.st_ino
+        expected, seen = record.identity, set[Identity]()
+        while expected is not None and expected not in seen:
+            if expected == current:
+                return True
+            seen.add(expected)
+            expected = self.stand_ins.get(expected)
+        return False
+
+    def drop_vanished_backups(self) -> None:
+        """Stop logging backups that went away with a folder a step had made."""
+        for log in self.logs:
+            log.backups = tuple(path for path in log.backups if entry_present(path))
 
     def backups_in(self, root: Path) -> dict[Path, PurePath]:
         """Return this transaction's backups stored beneath a directory.
@@ -146,6 +190,6 @@ def _plain_name(name: str) -> str:
     return unicodedata.normalize("NFC", name)
 
 
-def _marks(lineage: Iterable[tuple[Path, Identity | None]]) -> _Marks:
+def _marks(lineage: Iterable[Level]) -> _Marks:
     """Return the known locations and identities of some levels of a lineage."""
     return {mark for level in lineage for mark in level if mark is not None}
