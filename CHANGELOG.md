@@ -21,6 +21,17 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+## [0.39.1] - 2026-12-28
+
+### Changed
+
+- run the test suite in parallel, locally and in CI (#572) (2454be0)
+
+### Fixed
+
+- **fs**: keep a newer file when a copy or delete rolls back (#566) (52c5096)
+- **media**: open every image through one safe opener (#573) (e2ae27d)
+
 ## [0.39.0] - 2026-12-28
 
 ### Added
