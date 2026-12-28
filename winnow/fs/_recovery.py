@@ -31,8 +31,10 @@ Some gaps remain, because no portable call checks an entry and acts on it at onc
   after that.
 - A folder is renamed onto a name found vacant right before. An empty folder that
   another program makes there in between is replaced. Anything else refuses the rename.
-- What is added to a copied folder under its private name after the last check, for
-  example by a program that works inside it, is deleted along with the copy.
+- What is added to a copied folder under its private name after the last check, but
+  before the removal lists the folder it is in, is deleted along with the copy. What is
+  added later stays, and is reported, unless a missing permission stops the removal:
+  it then starts again, and lists what is there by then.
 - After a hard link has published a file, its private name is removed. A file that
   another program renames onto that name between the check of its number and the
   removal is lost.

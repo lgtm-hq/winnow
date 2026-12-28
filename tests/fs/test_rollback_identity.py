@@ -364,7 +364,7 @@ def test_folder_that_cannot_be_removed_keeps_its_modes(
         seen.append(path.stat().st_mode & 0o777)
         raise PermissionError(errno.EPERM, "injected")
 
-    monkeypatch.setattr(shutil, "rmtree", refuse)
+    monkeypatch.setattr(path_ops_module, "remove_tree", refuse)
     with pytest.raises(PermissionError):
         path_ops_module.remove_path(top)
     monkeypatch.undo()
