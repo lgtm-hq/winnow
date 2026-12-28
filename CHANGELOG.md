@@ -21,6 +21,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+## [0.40.2] - 2026-12-28
+
+### Fixed
+
+- **media**: use the shared EXIF, SVG and extension rules everywhere (#603) (b695148)
+
 ## [0.40.1] - 2026-12-28
 
 ### Changed
