@@ -19,8 +19,9 @@ program that still has that copy open can lose an edit it writes after the last
 check, right before or after the delete. An edit made before that check keeps the
 copy. Undoing a move on one device renames the file and has no such gap.
 
-A program that replaces the original once it is back at its public path has made a
-normal write after the undo, which this module does not guard against.
+The original returns to its public path only after that delete. A program that writes
+to it there has made a normal write to a restored file, even while the rollback is
+still busy elsewhere, and this module does not guard against that.
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ from uuid import uuid4
 
 from winnow.fs._compare import (
     entry_present,
+    locate_entry,
     same_content,
     same_entry,
     take_snapshot,
@@ -103,14 +105,18 @@ class RecoveryReport:
         self.retain(*paths)
 
     def retain(self, *paths: Path) -> None:
-        """Record paths that still hold data, skipping absent ones.
+        """Record where data still is, skipping absent paths.
+
+        Parent symlinks are resolved, because undoing an earlier step may remove
+        a link that a path goes through.
 
         Args:
             *paths: Paths to record.
         """
         for path in paths:
-            if path not in self.retained and entry_present(path):
-                self.retained.append(path)
+            located = locate_entry(path)
+            if located not in self.retained and entry_present(located):
+                self.retained.append(located)
 
     def to_error(
         self,
@@ -129,9 +135,11 @@ class RecoveryReport:
             details: Additional structured metadata.
 
         Returns:
-            Error naming every problem, and every retained or watched path.
+            Error naming every problem, and every retained or watched path that
+            is still there.
         """
         self.retain(*self.watched)
+        self.retained = [path for path in self.retained if entry_present(path)]
         return FileSystemRecoveryError(
             message,
             operation=operation,
@@ -158,6 +166,7 @@ def claim_entry(
     Returns:
         Private path now holding the entry, or ``None`` when ``path`` could not
         be vacated. An unexpected entry is left at, or returned to, ``path``.
+        The private path is watched for as long as it exists.
     """
     if report.ledger.holds(path):
         report.add(f"kept {path} because it holds retained data", path)
@@ -171,6 +180,7 @@ def claim_entry(
         report.add(f"could not move {path} aside", path, error=error)
         return None
     if matches(held):
+        report.watch(held)
         return held
     restore_entry(held, path, report=report)
     report.add(f"kept an entry that appeared at {path} during recovery", path)
@@ -221,8 +231,8 @@ def discard_duplicate(path: Path, *, of: Path, report: RecoveryReport) -> bool:
         report.add(f"kept {path} because it holds retained data", path)
         return False
     before = [take_snapshot(entry, strict=True) for entry in (path, of)]
-    if not same_content(path, of):
-        report.add(f"kept {path}, which differs from {of}", path, of)
+    if None in before or not same_content(path, of):
+        report.add(f"kept {path}, which is not proven to equal {of}", path, of)
         return False
     if before != [take_snapshot(entry, strict=True) for entry in (path, of)]:
         report.add(f"kept {path}, which changed while it was compared", path, of)

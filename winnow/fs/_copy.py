@@ -16,6 +16,7 @@ from pathlib import Path
 # patchable helper bindings. Attributes are only resolved at call time, after
 # both modules have fully initialized.
 from winnow.fs import transaction as _txn
+from winnow.fs._cleanup import drop_empty_directories
 from winnow.fs._compare import entry_present
 from winnow.fs._operation import (
     AppliedOperation,
@@ -60,6 +61,7 @@ def apply_copy(
     destination_tombstone: Path | None = None
     destination_renamed = False
     backups: list[Path] = []
+    backup_directories: list[Path] = []
 
     try:
         _validate_copy(source=source, destination=destination)
@@ -69,10 +71,11 @@ def apply_copy(
                 destination=destination,
                 backup_options=backup_options,
                 backups=backups,
+                backup_directories=backup_directories,
             )
         _execute_replace(temp_path=temp_path, destination=destination)
     except (OSError, shutil.Error) as error:
-        raise _copy_failure(
+        failure = _copy_failure(
             source=source,
             destination=destination,
             temp_path=temp_path,
@@ -80,7 +83,9 @@ def apply_copy(
             destination_renamed=destination_renamed,
             backups=backups,
             error=error,
-        ) from error
+        )
+        drop_empty_directories(backup_directories)
+        raise failure from error
 
     log = OperationLog(
         operation=FileOperation.COPY,
@@ -269,6 +274,7 @@ def _stage_existing_destination(
     destination: Path,
     backup_options: BackupOptions,
     backups: list[Path],
+    backup_directories: list[Path],
 ) -> tuple[Path, bool]:
     """Back up and stage an existing destination before replacing it.
 
@@ -276,12 +282,17 @@ def _stage_existing_destination(
         destination: Existing destination path about to be replaced.
         backup_options: Backup configuration for the replaced destination.
         backups: Backup accumulator the created backup is appended to.
+        backup_directories: Accumulator for a backup directory that is new.
 
     Returns:
         Tombstone path and whether the destination was renamed rather than
         copied.
     """
-    backup_path = create_backup(destination, options=backup_options)
+    backup_path = create_backup(
+        destination,
+        options=backup_options,
+        created_directories=backup_directories,
+    )
     if backup_path is not None:
         backups.append(backup_path)
     return stage_destination_for_replace(destination)

@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Iterable, Mapping
 from dataclasses import replace
 from pathlib import Path
 
 from winnow.exceptions import WinnowError
+from winnow.fs._compare import entry_present
 
 
 class FileSystemOperationError(WinnowError):
@@ -46,9 +46,9 @@ class FileSystemRecoveryError(FileSystemOperationError):
         )
 
     def drop_vanished_paths(self) -> None:
-        """Stop naming paths that a later step has moved or removed since."""
+        """Stop naming paths known to be moved or removed by a later step."""
         self.retained_paths = tuple(
-            path for path in self.retained_paths if os.path.lexists(path)
+            path for path in self.retained_paths if entry_present(path)
         )
         self.context = replace(
             self.context,

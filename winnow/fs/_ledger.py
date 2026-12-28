@@ -8,25 +8,42 @@ path that was once named is still there when the rollback ends, whatever it hold
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import os
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath
 
-from winnow.fs._compare import entry_lineage, entry_present, locate_entry
+from winnow.fs._compare import (
+    Identity,
+    entry_identity,
+    entry_lineage,
+    entry_present,
+    locate_entry,
+)
 from winnow.fs.operation_log import OperationLog
+
+_Marks = set[Path | Identity]
 
 
 @dataclass(slots=True)
 class RecoveryLedger:
     """Paths holding data that a rollback has to keep, across all its steps.
 
+    Every question is answered from an index, so undoing a step costs the same
+    however many other steps the transaction has.
+
     Attributes:
-        logs: Logs of the transaction, whose backups are never removed.
-        retained: Paths named by a step that could not restore prior state.
+        logs: Logs of the transaction, whose backups are never removed. They are
+            complete before the first question about them.
+        retained: Paths named by a step that could not restore prior state, as
+            keys in the order they were named.
     """
 
     logs: list[OperationLog] = field(default_factory=list)
-    retained: list[Path] = field(default_factory=list)
+    retained: dict[Path, None] = field(default_factory=dict)
+    _retained_marks: _Marks = field(default_factory=set)
+    _enclosing_marks: _Marks = field(default_factory=set)
+    _logs_by_backup_name: dict[str, OperationLog] | None = None
 
     def retain(self, *paths: Path) -> tuple[Path, ...]:
         """Protect paths for the rest of the rollback, skipping absent ones.
@@ -35,11 +52,19 @@ class RecoveryLedger:
             *paths: Paths that still hold data.
 
         Returns:
-            The paths that are present, without duplicates.
+            Where the present ones are, without duplicates. Parent symlinks are
+            resolved, because a later step may remove such a link.
         """
-        present = tuple(path for path in dict.fromkeys(paths) if entry_present(path))
-        self.retained.extend(path for path in present if path not in self.retained)
-        return present
+        present = dict.fromkeys(
+            locate_entry(path) for path in paths if entry_present(path)
+        )
+        for path in present:
+            if path not in self.retained:
+                self.retained[path] = None
+                lineage = entry_lineage(path)
+                self._retained_marks |= _marks(lineage[:1])
+                self._enclosing_marks |= _marks(lineage)
+        return tuple(present)
 
     def holds(self, target: Path) -> bool:
         """Return whether removing a target would remove retained data.
@@ -53,16 +78,18 @@ class RecoveryLedger:
         if not self.retained or not entry_present(target):
             return False
         lineage = entry_lineage(target)
-        if lineage[0] is None:
+        if lineage[0][1] is None:
             return True
-        for path in self.retained:
-            other = entry_lineage(path)
-            if lineage[0] in other or (other[0] is not None and other[0] in lineage):
-                return True
-        return False
+        return not (
+            self._enclosing_marks.isdisjoint(_marks(lineage[:1]))
+            and self._retained_marks.isdisjoint(_marks(lineage))
+        )
 
     def backups_in(self, root: Path) -> dict[Path, PurePath]:
         """Return this transaction's backups stored beneath a directory.
+
+        Backup names are unique, so the directory is searched for known names
+        instead of resolving every backup of the transaction.
 
         Args:
             root: Directory a later step may have written backups into.
@@ -70,15 +97,19 @@ class RecoveryLedger:
         Returns:
             Path of each backup relative to ``root``, by its logged path.
         """
-        identity = entry_lineage(root)[0]
         found: dict[Path, PurePath] = {}
-        for backup in (path for log in self.logs for path in log.backups):
-            lineage = entry_lineage(backup)
-            if identity is None or lineage[0] is None or identity not in lineage[1:]:
-                continue
-            located = locate_entry(backup)
-            depth = lineage.index(identity, 1)
-            found[backup] = located.relative_to(located.parents[depth - 1])
+        logs = self._backup_index()
+        if not logs or root.is_symlink() or not root.is_dir():
+            return found
+        for folder, folders, files in os.walk(root):
+            for name in (*folders, *files):
+                if name not in logs:
+                    continue
+                path = Path(folder, name)
+                identity = entry_identity(path)
+                for backup in logs[name].backups:
+                    if identity is not None and identity == entry_identity(backup):
+                        found[backup] = path.relative_to(root)
         return found
 
     def relocate_backups(self, backups: Mapping[Path, PurePath], root: Path) -> None:
@@ -88,8 +119,21 @@ class RecoveryLedger:
             backups: Result of :meth:`backups_in` from before the move.
             root: Directory that holds the backups now.
         """
-        for log in self.logs:
+        for backup, relative in backups.items():
+            log = self._backup_index()[backup.name]
             log.backups = tuple(
-                root / backups[path] if path in backups else path
-                for path in log.backups
+                root / relative if path == backup else path for path in log.backups
             )
+
+    def _backup_index(self) -> dict[str, OperationLog]:
+        """Return the log of each backup by the name of the backup."""
+        if self._logs_by_backup_name is None:
+            self._logs_by_backup_name = {
+                backup.name: log for log in self.logs for backup in log.backups
+            }
+        return self._logs_by_backup_name
+
+
+def _marks(lineage: Iterable[tuple[Path, Identity | None]]) -> _Marks:
+    """Return the known locations and identities of some levels of a lineage."""
+    return {mark for level in lineage for mark in level if mark is not None}

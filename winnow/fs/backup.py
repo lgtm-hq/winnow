@@ -7,10 +7,9 @@ from pathlib import Path
 from uuid import uuid4
 
 from winnow.fs._cleanup import (
-    BACKUP_DIRECTORY_NAME,
     CleanupStep,
     cleanup_path,
-    drop_empty_backup_directory,
+    drop_empty_directories,
     missing_directories,
     restore_tombstone,
     run_cleanups,
@@ -30,12 +29,15 @@ def create_backup(
     path: Path,
     *,
     options: BackupOptions | None = None,
+    created_directories: list[Path] | None = None,
 ) -> Path | None:
     """Create a persistent backup of an existing filesystem path.
 
     Args:
         path: File, directory, or symlink to back up.
         options: Backup behavior configuration.
+        created_directories: Receives the default backup directory if this call
+            creates it, so a caller that fails later can remove it again.
 
     Returns:
         Path to the backup, or ``None`` when backups are disabled or the source
@@ -45,8 +47,9 @@ def create_backup(
     if not backup_options.enabled or not path_exists(path):
         return None
 
-    backup_directory = backup_options.directory or path.parent / BACKUP_DIRECTORY_NAME
+    backup_directory = backup_options.directory or path.parent / ".winnow-backups"
     _reject_nested_backup_directory(path=path, backup_directory=backup_directory)
+    is_new = backup_options.directory is None and not path_exists(backup_directory)
     backup_directory.mkdir(parents=True, exist_ok=True)
     backup_path = _unique_backup_path(
         path=path,
@@ -63,8 +66,11 @@ def create_backup(
             error,
             [lambda: cleanup_path(staging_path, remove=remove_path)],
         )
-        drop_empty_backup_directory(backup_directory)
+        if is_new:
+            drop_empty_directories([backup_directory])
         raise
+    if is_new and created_directories is not None:
+        created_directories.append(backup_directory)
     return backup_path
 
 

@@ -97,7 +97,7 @@ class FileSystemTransaction:
             )
         self._logs.clear()
         self._steps.clear()
-        self._ledger.retained.clear()
+        self._ledger = RecoveryLedger(logs=self._logs)
         self.rollback_errors = ()
         self._active = True
         self._closed = False

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import shutil
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 
 from winnow.fs._path_ops import path_exists, remove_path
@@ -18,8 +18,6 @@ from winnow.fs.errors import FileSystemOperationError
 
 CleanupStep = Callable[[], object]
 RemoveStep = Callable[[Path], None]
-
-BACKUP_DIRECTORY_NAME = ".winnow-backups"
 
 
 def cleanup_path(
@@ -61,8 +59,6 @@ def cleanup_backups(
             cleanup(backup)
         except (OSError, shutil.Error) as cleanup_error:
             errors.append(cleanup_error)
-        else:
-            drop_empty_backup_directory(backup.parent)
     if not errors:
         return
     aggregate_error = FileSystemOperationError(
@@ -75,16 +71,16 @@ def cleanup_backups(
     raise aggregate_error from errors[0]
 
 
-def drop_empty_backup_directory(directory: Path) -> None:
-    """Remove a default backup directory that a failed operation left empty.
+def drop_empty_directories(directories: Iterable[Path]) -> None:
+    """Remove directories that a failed operation created and left empty.
 
-    An extra entry would make a folder look changed to the rollback of the step
-    that moved it. A directory the caller configured is left alone.
+    A missing or an extra entry would make a folder look changed to the rollback
+    of the step that moved it.
 
     Args:
-        directory: Directory that held, or was about to hold, a backup.
+        directories: Directories the failed operation created.
     """
-    if directory.name == BACKUP_DIRECTORY_NAME:
+    for directory in directories:
         with contextlib.suppress(OSError):
             directory.rmdir()
 

@@ -3,6 +3,10 @@
 Everything here compares entries as they are stored: symlinks are never followed
 and their targets are compared as raw text, because ``photo/`` and ``photo`` are
 two different links.
+
+On a volume without extended attributes macOS keeps them in a companion file named
+``._name`` beside each entry. It adds and rewrites those files by itself, so one that
+only a single side has says nothing about what a program changed.
 """
 
 from __future__ import annotations
@@ -13,9 +17,12 @@ from collections.abc import Iterable
 from pathlib import Path, PurePath
 
 _COMPARE_CHUNK_BYTES = 1024 * 1024
+_COMPANION_PREFIX = "._"
+_COMPANION_MAGIC = b"\x00\x05\x16\x07"
 _ROOT = PurePath()
 
 Snapshot = dict[PurePath, str]
+Identity = tuple[int, int]
 
 
 def entry_present(path: Path) -> bool:
@@ -49,20 +56,36 @@ def locate_entry(path: Path) -> Path:
     return Path(os.path.realpath(path.parent)) / path.name
 
 
-def entry_lineage(path: Path) -> list[tuple[int, int] | None]:
-    """Return the identity of an entry followed by those of its parents.
+def entry_identity(path: Path) -> Identity | None:
+    """Return the device and inode number of an entry.
 
-    Identities are device and inode numbers, so symlinked parents, relative
-    paths, and case-insensitive names cannot hide that two paths overlap.
+    Args:
+        path: Path of the entry. The entry itself is not followed.
+
+    Returns:
+        Identity of the entry, or ``None`` when it cannot be inspected.
+    """
+    try:
+        info = path.lstat()
+    except OSError:
+        return None
+    return info.st_dev, info.st_ino
+
+
+def entry_lineage(path: Path) -> list[tuple[Path, Identity | None]]:
+    """Return where an entry is and what it is, followed by its parents.
+
+    Identities see through case-insensitive names, and resolved locations through
+    symlinked parents and relative paths, so neither can hide that paths overlap.
 
     Args:
         path: Path of the entry.
 
     Returns:
-        One identity per level, ``None`` where a level cannot be inspected.
+        Location and identity of each level, from the entry up to the root.
     """
     located = locate_entry(path)
-    return [_identity(level) for level in (located, *located.parents)]
+    return [(level, entry_identity(level)) for level in (located, *located.parents)]
 
 
 def same_entry(left: Path, right: Path) -> bool:
@@ -101,7 +124,8 @@ def take_snapshot(path: Path, *, strict: bool = False) -> Snapshot | None:
 
     The default covers kinds, names, raw symlink targets, and file sizes and
     modification times. Renames do not change it, and neither does restoring an
-    entry from a staged copy.
+    entry from a staged copy, which is why the modification time of a companion
+    file beneath the entry is left out.
 
     Args:
         path: File, directory, or symlink to describe.
@@ -117,7 +141,11 @@ def take_snapshot(path: Path, *, strict: bool = False) -> Snapshot | None:
     while pending:
         relative = pending.pop()
         try:
-            detail, names = _describe_entry(path / relative, strict=strict)
+            detail, names = _describe_entry(
+                path / relative,
+                strict=strict,
+                companion=relative != _ROOT and _is_companion(path / relative),
+            )
         except OSError:
             if relative == _ROOT:
                 return None
@@ -141,14 +169,14 @@ def matches_snapshot(
         additions: Relative paths that may have been added since.
 
     Returns:
-        Whether nothing but the additions differs.
+        Whether nothing but the additions and new companion files differs.
     """
     current = take_snapshot(path)
     if current is None or expected is None:
         return False
     if any(current.get(relative) != detail for relative, detail in expected.items()):
         return False
-    return _all_added(current.keys() - expected.keys(), additions)
+    return _all_added(path, current.keys() - expected.keys(), additions)
 
 
 def same_content(
@@ -166,7 +194,8 @@ def same_content(
 
     Returns:
         ``True`` only when kinds, names, raw symlink targets, and file bytes all
-        match. Anything unreadable counts as different.
+        match, apart from companion files that one side lacks. Anything
+        unreadable counts as different.
     """
     pending = [_ROOT]
     added: set[PurePath] = set()
@@ -179,9 +208,9 @@ def same_content(
                 return False
             if kind == stat.S_IFDIR:
                 names, expected = set(os.listdir(first)), set(os.listdir(second))
-                if not expected <= names:
+                if not all(_is_companion(second / name) for name in expected - names):
                     return False
-                pending.extend(relative / name for name in expected)
+                pending.extend(relative / name for name in expected & names)
                 for name in names - expected:
                     extra = take_snapshot(first / name) or {_ROOT: ""}
                     added.update(relative / name / child for child in extra)
@@ -189,22 +218,54 @@ def same_content(
                 return False
     except OSError:
         return False
-    return _all_added(added, additions)
+    return _all_added(left, added, additions)
 
 
-def _all_added(extra: Iterable[PurePath], additions: Iterable[PurePath]) -> bool:
-    """Return whether extra entries are additions, their parents, or contents."""
+def _all_added(
+    root: Path,
+    extra: Iterable[PurePath],
+    additions: Iterable[PurePath],
+) -> bool:
+    """Return whether extra entries beneath a root are all accounted for.
+
+    They may be additions, parents or contents of those, or companion files.
+    """
     allowed = set(additions)
     parents = {parent for addition in allowed for parent in addition.parents}
     return all(
         relative in allowed
         or relative in parents
         or not allowed.isdisjoint(relative.parents)
+        or _is_companion(root / relative)
         for relative in extra
     )
 
 
-def _describe_entry(path: Path, *, strict: bool) -> tuple[str, list[str]]:
+def _is_companion(path: Path) -> bool:
+    """Return whether an entry is a companion file that macOS keeps.
+
+    Its name alone is not enough: the entry it belongs to has to exist beside it,
+    and it has to be a regular file in the AppleDouble format.
+    """
+    name = path.name.removeprefix(_COMPANION_PREFIX)
+    if name in ("", ".", "..", path.name):
+        return False
+    try:
+        (path.parent / name).lstat()
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return False
+        with path.open("rb") as file:
+            return file.read(len(_COMPANION_MAGIC)) == _COMPANION_MAGIC
+    except OSError:
+        return False
+
+
+def _describe_entry(
+    path: Path,
+    *,
+    strict: bool,
+    companion: bool,
+) -> tuple[str, list[str]]:
     """Return snapshot details and child names for one entry."""
     info = path.lstat()
     detail = str(stat.S_IFMT(info.st_mode))
@@ -217,19 +278,12 @@ def _describe_entry(path: Path, *, strict: bool) -> tuple[str, list[str]]:
     elif stat.S_ISLNK(info.st_mode):
         detail += f" {os.readlink(path)}"
     else:
-        detail += f" {info.st_size} {info.st_mtime_ns}"
+        detail += f" {info.st_size}"
+        if not companion:
+            detail += f" {info.st_mtime_ns}"
     if strict:
         detail += f" {info.st_ino} {info.st_mtime_ns} {info.st_ctime_ns}"
     return detail, names
-
-
-def _identity(path: Path) -> tuple[int, int] | None:
-    """Return the device and inode of an entry, or ``None`` if unknown."""
-    try:
-        info = path.lstat()
-    except OSError:
-        return None
-    return info.st_dev, info.st_ino
 
 
 def _same_leaf(left: Path, right: Path, *, kind: int) -> bool:
