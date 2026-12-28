@@ -14,7 +14,12 @@ from typing import Any
 import pytest
 from assertpy import assert_that
 
-from tests.fs.rollback_helpers import describe_tree, file_versions, split_devices
+from tests.fs.rollback_helpers import (
+    describe_tree,
+    file_versions,
+    simulate_companions,
+    split_devices,
+)
 from winnow.fs import (
     FileSystemOperationError,
     FileSystemRecoveryError,
@@ -89,6 +94,7 @@ def test_system_companion_files_are_not_a_change(
     """Companions that appear in a moved folder do not stop its return."""
     source, destination = album
     before = describe_tree(tmp_path)
+    simulate_companions(monkeypatch)
     if cross_device:
         split_devices(monkeypatch)
 
@@ -143,6 +149,7 @@ def test_lookalike_companion_is_a_change(
 ) -> None:
     """Anything that is not exactly a companion file keeps the folder."""
     source, destination = album
+    simulate_companions(monkeypatch)
     if cross_device:
         split_devices(monkeypatch)
     extra = destination / name
@@ -171,6 +178,7 @@ def test_companion_the_original_also_has_is_compared(
     """A companion that was moved along counts like any other file."""
     source, destination = album
     (source / "._p.jpg").write_bytes(APPLE_DOUBLE)
+    simulate_companions(monkeypatch)
     if cross_device:
         split_devices(monkeypatch)
 
@@ -189,11 +197,13 @@ def test_companion_the_original_also_has_is_compared(
 def test_rewritten_companion_of_a_restored_file_is_not_a_change(
     tmp_path: Path,
     album: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Restoring a file makes the system write its companion again."""
     source, destination = album
     (source / "._p.jpg").write_bytes(APPLE_DOUBLE)
     before = describe_tree(tmp_path)
+    simulate_companions(monkeypatch)
 
     def steps(txn: FileSystemTransaction) -> None:
         """Move the folder and give the companion a new modification time."""
@@ -237,6 +247,7 @@ def test_companions_made_while_returning_a_backup_are_not_a_change(
     """A backup returned to such a volume brings companions of its own."""
     source, destination = album
     before = describe_tree(tmp_path)
+    simulate_companions(monkeypatch)
     split_devices(monkeypatch)
     publish = recovery_module._publish_exclusive
 

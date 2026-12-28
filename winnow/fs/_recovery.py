@@ -49,17 +49,12 @@ Some gaps remain, because no portable call checks an entry and acts on it at onc
   not by its bytes. An edit in place that sets the old time again and keeps the size
   goes unnoticed, and the backup is deleted along with the folder. For an empty file
   the number is not compared.
-
-These gaps could be closed by checking more before the first change (#569):
-
-- A file named like a companion file of macOS, and in its format, is taken for one. If
-  another program added it to a copied folder or to a backup, it is deleted with that.
-- A set-aside file is found by its private name. Another file put at that name is
-  restored in its place.
-- Only the folder an entry was in is checked. If that folder is gone and a folder above
-  it was replaced, the missing folder is made again inside the replacement.
-- Undoing a move between two devices can write a backup into a folder that replaced the
-  one of the source, before the replacement is noticed.
+- On a volume where macOS makes companion files itself, a foreign AppleDouble file
+  added beside an unchanged entry still passes for one.
+- Without a copy to compare with, a foreign entry reusing a set-aside entry's number
+  (and, for files, its size and time) still passes for it.
+- Only the nearest existing folder is checked; moving an original folder into a
+  replaced ancestor is not detected.
 
 The original returns to its public path only after that delete. A program that writes
 to it there has made a normal write to a restored file, even while the rollback is
@@ -71,7 +66,7 @@ from __future__ import annotations
 import contextlib
 import os
 import shutil
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -79,8 +74,8 @@ from typing import BinaryIO
 from uuid import uuid4
 
 from winnow.fs._compare import (
+    Folder,
     Identity,
-    Level,
     entry_folder,
     entry_identity,
     entry_present,
@@ -243,18 +238,51 @@ def claim_entry(
     return None
 
 
+def check_undo(
+    report: RecoveryReport,
+    *,
+    folders: Iterable[tuple[Path, Folder, bool]] = (),
+    staged: Iterable[tuple[Path | None, Iterable[Path]]] = (),
+) -> bool:
+    """Check every target folder and set-aside entry before any change.
+
+    Args:
+        report: Report that receives any conflict.
+        folders: ``(target, folder, allow_missing)`` checks for target folders.
+        staged: ``(staged_path, copies)`` checks for set-aside entries and any
+            unchanged copies whose bytes they must match.
+
+    Returns:
+        Whether every folder and set-aside entry passed without adding problems.
+    """
+    ledger, before = report.ledger, len(report.problems)
+    for target, folder, missing in folders:
+        if not ledger.is_folder(target, folder, missing=missing):
+            report.add(f"the folder of {target} was moved or replaced", target)
+    for path, copies in staged:
+        if path is None:
+            continue
+        if not entry_present(path):
+            report.add(f"staged content is missing: {path}")
+        elif not ledger.set_aside.holds(path):
+            report.add(f"kept {path}, which is not what was set aside", path)
+        elif any(not ledger.same_content(copy, path) for copy in copies):
+            report.add(f"kept {path}, which does not match its copy", path)
+    return len(report.problems) == before
+
+
 def restore_entry(
     staged: Path,
     target: Path,
     *,
-    folder: Level,
+    folder: Folder,
     report: RecoveryReport,
     stand_in: StandIn | None = None,
 ) -> bool:
     """Move a privately named entry to its target if the target is vacant.
 
-    Nothing is moved when a link or another folder has taken the place of the
-    target's folder. If nothing has taken its place, the folder is made again.
+    Nothing is moved when a link or another folder took the place of the target's
+    folder or nearest existing ancestor. Missing folders are remade below that.
 
     Args:
         staged: Private path holding the entry.
@@ -269,9 +297,8 @@ def restore_entry(
         Whether the entry is now at ``target`` alone. Otherwise the staged
         entry and any occupant of ``target`` both stay where they are.
     """
-    ledger, location = report.ledger, entry_folder(target)[0]
-    gone = location == folder[0] and not entry_present(location)
-    if not gone and not ledger.is_folder(target, folder):
+    ledger, location = report.ledger, folder[0][0]
+    if not ledger.is_folder(target, folder, missing=True):
         report.add(f"the folder of {target} was moved or replaced", target, staged)
         return False
     if not entry_present(staged):
@@ -281,7 +308,8 @@ def restore_entry(
     try:
         for missing in missing_directories(location):
             missing.mkdir()
-            ledger.remade.add(entry_identity(missing))
+            if (made := entry_identity(missing)) is not None:
+                ledger.remade.add(made)
         _publish_exclusive(
             staged=staged,
             target=target,

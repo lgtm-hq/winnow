@@ -16,10 +16,10 @@ from pathlib import Path, PurePath
 
 from winnow.fs._compare import (
     EntryRecord,
+    Folder,
     Identity,
     Level,
     Snapshot,
-    entry_folder,
     entry_identity,
     entry_lineage,
     entry_present,
@@ -27,6 +27,7 @@ from winnow.fs._compare import (
     locate_entry,
     lookup_name,
     matches_snapshot,
+    same_content,
     take_snapshot,
 )
 from winnow.fs._set_aside import SetAsideEntries
@@ -74,7 +75,7 @@ class RecoveryLedger:
     logs: list[OperationLog] = field(default_factory=list)
     retained: dict[Path, None] = field(default_factory=dict)
     stand_ins: dict[Identity, Identity] = field(default_factory=dict)
-    remade: set[Identity | None] = field(default_factory=set)
+    remade: set[Identity] = field(default_factory=set)
     set_aside: SetAsideEntries = field(default_factory=SetAsideEntries)
     _backup_records: dict[str, _BackupRecord] = field(default_factory=dict)
     _retained_marks: _Marks = field(default_factory=set)
@@ -121,19 +122,41 @@ class RecoveryLedger:
             and self._retained_marks.isdisjoint(_marks(lineage))
         )
 
-    def is_folder(self, path: Path, folder: Level) -> bool:
+    def is_folder(self, path: Path, folder: Folder, *, missing: bool = False) -> bool:
         """Return whether a path still lies in the folder a step worked in.
 
         Args:
             path: Path of an entry, present or not.
             folder: Result of :func:`entry_folder` when the step was applied.
+            missing: Accept missing folders below a recorded or remade ancestor.
 
         Returns:
-            Whether it is that folder, or the one the rollback made in its place.
+            Whether the nearest existing folder is the recorded one or one the
+            rollback remade.
         """
-        location, identity = entry_folder(path)
-        return location == folder[0] and (
-            identity == folder[1] or identity in self.remade
+        if locate_entry(path).parent != folder[0][0]:
+            return False
+        for location, expected in folder if missing else folder[:1]:
+            identity = entry_identity(location)
+            if identity is not None:
+                return identity == expected or identity in self.remade
+            if entry_present(location):
+                return False
+        return False
+
+    def unchanged(self, path: Path, record: EntryRecord | None) -> bool:
+        """Return whether a path still holds the entry a step recorded."""
+        if record is None or not self.recognizes(path, record):
+            return False
+        return matches_snapshot(path, record.snapshot, additions=self.unchanged_backups)
+
+    def same_content(self, copy: Path, original: Path) -> bool:
+        """Return whether a copy holds the same bytes as an original."""
+        return same_content(
+            copy,
+            original,
+            additions=self.unchanged_backups,
+            omitted=self.set_aside.leave_out,
         )
 
     def recognizes(self, path: Path, record: EntryRecord) -> bool:
@@ -196,6 +219,15 @@ class RecoveryLedger:
             },
         )
 
+    def is_unchanged_backup(self, path: Path) -> bool:
+        """Return whether a path still holds an unchanged backup of this batch."""
+        record = self._backup_record(path)
+        return (
+            record is not None
+            and matches_snapshot(path, record.snapshot)
+            and all(self.is_same(path / i, id_) for i, id_ in record.identities.items())
+        )
+
     def unchanged_backups(
         self,
         root: Path,
@@ -207,21 +239,10 @@ class RecoveryLedger:
             root: Directory that holds the entries.
             entries: Paths relative to ``root``.
 
-        Yields:
-            Each entry that is an unchanged backup, with all that is in it.
+        Returns:
+            Iterator over each entry that is an unchanged backup.
         """
-        for relative in entries:
-            path = root / relative
-            record = self._backup_record(path)
-            if (
-                record is not None
-                and matches_snapshot(path, record.snapshot)
-                and all(
-                    self.is_same(path / inner, identity)
-                    for inner, identity in record.identities.items()
-                )
-            ):
-                yield relative
+        return (r for r in entries if self.is_unchanged_backup(root / r))
 
     def drop_vanished_backups(self) -> None:
         """Stop logging backups that went away with a folder a step had made."""

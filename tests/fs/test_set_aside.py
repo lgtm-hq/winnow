@@ -15,6 +15,7 @@ from tests.fs.rollback_helpers import (
     describe_tree,
     file_versions,
     set_aside_files,
+    simulate_companions,
     split_devices,
 )
 from winnow.fs import (
@@ -304,10 +305,14 @@ def test_commit_says_when_another_program_moved_the_folder(root: Path) -> None:
     assert_that((root / "elsewhere" / hidden.name).exists()).is_true()
 
 
-def test_copy_leaves_out_the_companion_of_a_hidden_file(root: Path) -> None:
+def test_copy_leaves_out_the_companion_of_a_hidden_file(
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """What macOS keeps beside a hidden file on exFAT is not copied either."""
     copy = root / "library" / "copy"
     magic = b"\x00\x05\x16\x07"
+    simulate_companions(monkeypatch)
     with FileSystemTransaction(backup=False) as transaction:
         hidden = _set_one_aside(transaction, root)
         hidden.with_name(f"._{hidden.name}").write_bytes(magic)

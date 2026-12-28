@@ -16,7 +16,7 @@ Some gaps remain:
 - An entry that a program other than this batch has moved, alone or with its folder, is
   not looked for. A commit names it if its folder is no longer where it should be.
 - A file that another program makes under a private name it has emptied, and that
-  gets the number of the removed entry, passes for that entry.
+  gets its number, size and time, passes for it where no copy exists.
 - A volume that gives an entry another number while the batch runs makes the commit keep
   and name that entry.
 """
@@ -48,6 +48,7 @@ class _Record:
 
     identity: Identity | None
     folder: _Place
+    stamp: tuple[int, int] | None
 
 
 @dataclass(slots=True)
@@ -66,8 +67,8 @@ class SetAsideEntries:
         """
         for path in paths:
             if path is not None:
-                identity, folder = self._note_place(path)
-                self._records[lookup_name(path.name)] = _Record(identity, folder)
+                key = lookup_name(path.name)
+                self._records[key] = _Record(*self._note_place(path), _stamp(path))
 
     def follow(self, path: Path) -> None:
         """Note where an entry is that a step has moved, or could not put back.
@@ -96,8 +97,8 @@ class SetAsideEntries:
         for name in names:
             path = Path(folder, name)
             owner = owner_of_companion(path)
-            if self._holds(path) or (
-                owner is not None and self._holds(owner) and is_companion(path)
+            if self.holds(path) or (
+                owner is not None and self.holds(owner) and is_companion(path)
             ):
                 chosen.add(name)
         return chosen
@@ -129,17 +130,18 @@ class SetAsideEntries:
             )
         if not entry_present(current):
             return None
-        if not self._holds(current):
+        if not self.holds(current):
             raise OSError(f"kept {current}, which is not the entry that was set aside")
         return current
 
-    def _holds(self, path: Path) -> bool:
-        """Return whether a path leads to an entry that was set aside."""
+    def holds(self, path: Path) -> bool:
+        """Return whether a path still leads to the entry that was set aside."""
         record = self._records.get(lookup_name(path.name))
         return (
             record is not None
             and record.identity is not None
             and entry_identity(path) == record.identity
+            and _stamp(path) == record.stamp
             and _place(path.parent) == record.folder
         )
 
@@ -157,6 +159,15 @@ class SetAsideEntries:
         for (location, _), place, parent in zip(lineage, places, above, strict=True):
             self._places[place] = parent, location.name or str(location)
         return lineage[0][1], places[1]
+
+
+def _stamp(path: Path) -> tuple[int, int] | None:
+    """Return size and modification time of a non-directory entry."""
+    try:
+        info = path.lstat()
+    except OSError:
+        return None
+    return None if stat.S_ISDIR(info.st_mode) else (info.st_size, info.st_mtime_ns)
 
 
 def _place(folder: Path) -> _Place:

@@ -475,3 +475,255 @@ def test_undo_work_grows_in_line_with_the_entries_of_one_folder(
     many = _calls_for_one_folder(tmp_path / "many", operation, 40)
 
     assert_that(many / few).is_less_than(4.5)
+
+
+@pytest.mark.parametrize("place", ["copy", "backup"])
+def test_foreign_companion_file_is_kept(
+    tmp_path: Path,
+    album: Path,
+    place: str,
+) -> None:
+    """An AppleDouble-prefixed file added after a step is not deleted with it."""
+    target = tmp_path / "target"
+    foreign = b"\x00\x05\x16\x07" + C
+    added: list[Path] = []
+
+    def steps(txn: FileSystemTransaction) -> None:
+        """Copy the folder and add a foreign companion to the copy or its backup."""
+        txn.copy(album, target)
+        if place == "copy":
+            path = target / "._x"
+        else:
+            (backup,) = txn.delete(target / "sub").backups
+            path = backup / "._y"
+        path.write_bytes(foreign)
+        added.append(path)
+
+    transaction = abort_after(steps, backup=place == "backup")
+
+    assert_that(added[0].read_bytes()).is_equal_to(foreign)
+    assert_that(file_versions(tmp_path)).contains(A, B, foreign)
+    assert_that(transaction.rollback_errors).is_length(1)
+    assert_that(named_paths(transaction)).contains(target)
+
+
+@pytest.mark.parametrize("operation", ["delete", "copy"])
+@pytest.mark.parametrize("backup", [False, True], ids=["unbacked", "backed"])
+def test_foreign_file_at_set_aside_name_is_not_restored(
+    tmp_path: Path,
+    operation: str,
+    backup: bool,
+) -> None:
+    """A foreign file put at a set-aside private name stays there and is named."""
+    target, new, aside = (tmp_path / name for name in ("x", "new", "aside"))
+    target.write_bytes(A)
+    new.write_bytes(B)
+    staged_paths: list[Path] = []
+
+    def steps(txn: FileSystemTransaction) -> None:
+        """Set the file aside, move it away, and place another file at its name."""
+        if operation == "delete":
+            txn.delete(target)
+        else:
+            txn.copy(new, target)
+        (staged,) = set_aside_files(tmp_path)
+        staged.rename(aside)
+        staged.write_bytes(C)
+        staged_paths.append(staged)
+
+    transaction = abort_after(steps, backup=backup)
+
+    assert_that(staged_paths[0].read_bytes()).is_equal_to(C)
+    if operation == "delete":
+        assert_that(target.exists()).is_false()
+    else:
+        assert_that(target.read_bytes()).is_equal_to(B)
+    assert_that(transaction.rollback_errors).is_length(1)
+    assert_that(named_paths(transaction)).contains(staged_paths[0])
+    if backup:
+        assert_that(named_paths(transaction)).contains(*transaction.logs[0].backups)
+
+
+@devices
+def test_missing_folder_is_not_made_in_a_replaced_ancestor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cross_device: bool,
+) -> None:
+    """A missing child folder is not recreated inside a replacement parent."""
+    parent = tmp_path / "in"
+    child = parent / "child"
+    out = tmp_path / "out"
+    child.mkdir(parents=True)
+    out.mkdir()
+    (child / "x").write_bytes(A)
+    if cross_device:
+        split_devices(monkeypatch)
+
+    def steps(txn: FileSystemTransaction) -> None:
+        """Move the file out and replace its grandparent without the child."""
+        txn.move(child / "x", out / "x")
+        parent.rename(tmp_path / "aside")
+        parent.mkdir()
+
+    transaction = abort_after(steps)
+
+    assert_that(list(parent.iterdir())).is_empty()
+    assert_that((out / "x").read_bytes()).is_equal_to(A)
+    assert_that(transaction.rollback_errors).is_length(1)
+    assert_that(named_paths(transaction)).contains(out / "x")
+
+
+def test_backup_is_not_written_into_a_replaced_source_parent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Undoing a cross-device move writes no backup into a replacement parent."""
+    parent, out, other = (tmp_path / name for name in ("in", "out", "other"))
+    album = parent / "album"
+    (album / "sub").mkdir(parents=True)
+    out.mkdir()
+    (album / "x").write_bytes(A)
+    (album / "sub" / "y").write_bytes(B)
+    split_devices(monkeypatch)
+    replacement: list[list[Path]] = []
+
+    def steps(txn: FileSystemTransaction) -> None:
+        """Move between devices, back up a child, and replace the source parent."""
+        txn.move(album, out / "album")
+        txn.delete(out / "album" / "x")
+        shutil.copytree(parent, other)
+        shutil.rmtree(parent)
+        other.rename(parent)
+        replacement.append(sorted(p.relative_to(parent) for p in parent.rglob("*")))
+
+    transaction = abort_after(steps, backup=True)
+
+    assert_that(list(parent.rglob(".winnow-backups"))).is_empty()
+    assert_that(sorted(p.relative_to(parent) for p in parent.rglob("*"))).is_equal_to(
+        replacement[0],
+    )
+    assert_that((out / "album" / "x").read_bytes()).is_equal_to(A)
+    assert_that(transaction.rollback_errors).is_length(1)
+    assert_that(named_paths(transaction)).contains(out / "album")
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["size-and-time", "backup-copy", "move-copy"],
+)
+def test_set_aside_file_changed_under_the_same_inode_is_not_restored(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    """Even when a reused inode matches, size, time or copy bytes catch a swap."""
+    source, out = tmp_path / "x", tmp_path / "out"
+    source.write_bytes(A)
+    out.mkdir()
+    if case == "move-copy":
+        split_devices(monkeypatch)
+    staged_paths: list[Path] = []
+
+    def steps(txn: FileSystemTransaction) -> None:
+        """Set the file aside and overwrite its inode in place."""
+        if case == "move-copy":
+            txn.move(source, out / "x")
+        else:
+            txn.delete(source)
+        (staged,) = set_aside_files(tmp_path)
+        info = staged.lstat()
+        staged.write_bytes(b"DIFFERENT-LENGTH" if case == "size-and-time" else C)
+        if case != "size-and-time":
+            os.utime(staged, ns=(info.st_atime_ns, info.st_mtime_ns))
+        staged_paths.append(staged)
+
+    transaction = abort_after(steps, backup=case == "backup-copy")
+
+    assert_that(source.exists()).is_false()
+    assert_that(staged_paths[0].exists()).is_true()
+    assert_that(transaction.rollback_errors).is_length(1)
+    assert_that(named_paths(transaction)).contains(staged_paths[0])
+    if case == "backup-copy":
+        assert_that(named_paths(transaction)).contains(*transaction.logs[0].backups)
+    elif case == "move-copy":
+        assert_that((out / "x").read_bytes()).is_equal_to(A)
+        assert_that(named_paths(transaction)).contains(out / "x")
+
+
+@pytest.mark.parametrize(
+    "probe",
+    [lambda *_: -1, lambda *_: (_ for _ in ()).throw(OSError("boom"))],
+    ids=["error-code", "raises"],
+)
+def test_unknown_volume_capability_keeps_companion_file(
+    tmp_path: Path,
+    album: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    probe: Callable[..., int],
+) -> None:
+    """When volume capabilities fail or raise, a companion counts as ordinary."""
+    monkeypatch.setattr("winnow.fs._compare._GETATTRLIST", probe)
+    target = tmp_path / "target"
+    foreign = b"\x00\x05\x16\x07" + C
+
+    def steps(txn: FileSystemTransaction) -> None:
+        """Copy the folder and add an AppleDouble-prefixed file."""
+        txn.copy(album, target)
+        (target / "._x").write_bytes(foreign)
+
+    transaction = abort_after(steps)
+
+    assert_that((target / "._x").read_bytes()).is_equal_to(foreign)
+    assert_that(transaction.rollback_errors).is_length(1)
+    assert_that(named_paths(transaction)).contains(target)
+
+
+@devices
+def test_parent_moved_by_a_later_step_is_recognized_on_undo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cross_device: bool,
+) -> None:
+    """A recorded parent moved by a later step returns cleanly before its child."""
+    parent, out, elsewhere = (tmp_path / name for name in ("in", "out", "elsewhere"))
+    child = parent / "child"
+    child.mkdir(parents=True)
+    out.mkdir()
+    elsewhere.mkdir()
+    (child / "x").write_bytes(A)
+    before = describe_tree(tmp_path)
+    if cross_device:
+        split_devices(monkeypatch)
+
+    def steps(txn: FileSystemTransaction) -> None:
+        """Move a child out, then move its grandparent in the same batch."""
+        txn.move(child / "x", out / "x")
+        txn.move(parent, elsewhere / "in")
+
+    transaction = abort_after(steps)
+
+    assert_that(transaction.rollback_errors).is_empty()
+    assert_that(describe_tree(tmp_path)).is_equal_to(before)
+
+
+def test_remade_ancestor_is_recognized_for_sibling_subfolders(tmp_path: Path) -> None:
+    """Missing sibling folders return below an ancestor remade by an earlier undo."""
+    parent, out = tmp_path / "in", tmp_path / "out"
+    (parent / "a").mkdir(parents=True)
+    (parent / "b").mkdir(parents=True)
+    out.mkdir()
+    (parent / "a" / "x").write_bytes(A)
+    (parent / "b" / "y").write_bytes(B)
+    before = describe_tree(tmp_path)
+
+    def steps(txn: FileSystemTransaction) -> None:
+        """Move files out of two sibling folders and remove their shared parent."""
+        txn.move(parent / "a" / "x", out / "x")
+        txn.move(parent / "b" / "y", out / "y")
+        shutil.rmtree(parent)
+
+    transaction = abort_after(steps)
+
+    assert_that(transaction.rollback_errors).is_empty()
+    assert_that(describe_tree(tmp_path)).is_equal_to(before)
