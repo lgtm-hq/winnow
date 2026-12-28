@@ -218,6 +218,34 @@ def test_another_file_under_the_composed_name_is_kept(
     assert_that(os.listdir(album)).is_length(1)
 
 
+def test_file_that_replaces_an_accented_one_after_its_refusal_is_kept(
+    album: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The composed name only deletes the entry that was there at first."""
+    file = album / f"{DECOMPOSED}.jpg"
+    file.write_bytes(b"C")
+    _delete_by_composed_name_only(monkeypatch)
+    refusing = os.unlink
+
+    def unlink(path: str, *, dir_fd: int | None = None) -> None:
+        """Replace the file right after its listed name was refused."""
+        try:
+            refusing(path, dir_fd=dir_fd)
+        except FileNotFoundError:
+            file.rename(album.with_name("moved"))
+            file.write_bytes(LATE)
+            raise
+
+    monkeypatch.setattr(os, "unlink", unlink)
+    with pytest.raises(OSError) as raised:
+        remove_path(album)
+    monkeypatch.undo()
+
+    assert_that(raised.value.errno).is_equal_to(errno.ENOTEMPTY)
+    assert_that(file.read_bytes()).is_equal_to(LATE)
+
+
 @pytest.mark.parametrize("name", ["late.jpg", f"{DECOMPOSED}.jpg", f"{COMPOSED}.jpg"])
 @pytest.mark.parametrize("folder", ["album", "sub"])
 def test_file_added_during_the_removal_is_kept_and_reported(

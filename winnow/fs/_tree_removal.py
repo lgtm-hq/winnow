@@ -151,17 +151,18 @@ def _open_folder(
 def _delete_file(name: str, *, parent: int) -> None:
     """Delete an entry that is no folder, if it is still there.
 
-    The entry is only inspected when its listed name is refused. The composed name is
-    then used if it leads to the same entry.
+    Only a name with another, composed form needs an inspection. It comes before the
+    first attempt, so that a file which appears after that is not taken for the entry.
     """
-    try:
-        os.unlink(name, dir_fd=parent)
-    except FileNotFoundError:
-        composed = unicodedata.normalize("NFC", name)
+    composed = unicodedata.normalize("NFC", name)
+    with contextlib.suppress(FileNotFoundError):
         if composed == name:
+            os.unlink(name, dir_fd=parent)
             return
-        with contextlib.suppress(FileNotFoundError):
-            info = os.lstat(name, dir_fd=parent)
+        info = os.lstat(name, dir_fd=parent)
+        try:
+            os.unlink(name, dir_fd=parent)
+        except FileNotFoundError:
             if os.path.samestat(os.lstat(composed, dir_fd=parent), info):
                 os.unlink(composed, dir_fd=parent)
 
