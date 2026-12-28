@@ -20,6 +20,7 @@ checked on its own terms:
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from enum import StrEnum, auto
@@ -35,9 +36,10 @@ _REUSABLE = re.compile(
     r"^lgtm-hq/lgtm-ci/\.github/workflows/(?P<name>[^@]+)@(?P<pin>\S+)",
     re.IGNORECASE,
 )
-# The lgtm-ci commit the table below was read from: v0.116.3. Every caller
-# must pin it, so moving the pin means reading the table again.
-_LGTM_CI_COMMIT = "0c373f1252e0fe23a1e119df639b51d63b02b7d8"
+_REFERENCE = json.loads(
+    (Path(__file__).parent / "data" / "egress.json").read_text(encoding="utf-8")
+)
+_LGTM_CI_COMMIT = _REFERENCE["commit"]
 
 
 @dataclass(frozen=True)
@@ -53,48 +55,9 @@ class _Presets:
     accepted: frozenset[str]
 
 
-def _presets(default: str, *also: str) -> _Presets:
-    """Build a table row whose accepted set is the default plus ``also``."""
-    return _Presets(default=default, accepted=frozenset({default, *also}))
-
-
-# Every reusable workflow winnow calls, read from each file at
-# ``_LGTM_CI_COMMIT``: the default from its ``inputs.egress-preset || '<name>'``
-# selector and the accepted set from its ``# lgtm-ci-egress-accepts:`` line.
-# The two failure notifiers declare no egress-preset input and always use
-# github-minimal. When winnow calls another reusable, or the pin moves, the
-# table has to be read again from the new commit.
 _TABLE = {
-    "reusable-ai-review.yml": _presets("ai-review"),
-    "reusable-all-checks-gate.yml": _presets("github-results"),
-    "reusable-auto-rerun-on-infra-failure.yml": _presets("github-results"),
-    "reusable-build-python-dist.yml": _presets("python-dist"),
-    "reusable-codeql.yml": _presets("github-tooling"),
-    "reusable-dependency-review.yml": _presets("github-tooling"),
-    "reusable-docker.yml": _presets("docker"),
-    "reusable-ghcr-cleanup.yml": _presets("github-tooling"),
-    "reusable-github-release.yml": _presets("github-tooling"),
-    "reusable-main-failure-notifier.yml": _presets("github-minimal"),
-    "reusable-pr-auto-assign.yml": _presets("github-tooling"),
-    "reusable-pr-labeler.yml": _presets("github-tooling"),
-    "reusable-publish-file-breakdown.yml": _presets("github-minimal"),
-    "reusable-publish-quality-summary.yml": _presets("github-minimal"),
-    "reusable-publish-security-audit-comment.yml": _presets("github-minimal"),
-    "reusable-quality-lint.yml": _presets("quality"),
-    "reusable-release-auto-tag.yml": _presets("github-tooling", "github-minimal"),
-    "reusable-release-failure-notifier.yml": _presets("github-minimal"),
-    "reusable-release-version-pr.yml": _presets(
-        "release-version-pr",
-        "github-minimal",
-    ),
-    "reusable-sbom.yml": _presets("sbom"),
-    "reusable-scorecards.yml": _presets("scorecard"),
-    "reusable-security-audit.yml": _presets("quality"),
-    "reusable-semantic-pr-title.yml": _presets("github-minimal"),
-    "reusable-test-python-publish.yml": _presets("github-pages"),
-    "reusable-test-python.yml": _presets("pypi"),
-    "reusable-validate-action-pinning.yml": _presets("github-tooling"),
-    "reusable-validate-lintro-version.yml": _presets("quality"),
+    name: _Presets(default=row["default"], accepted=frozenset(row["accepted"]))
+    for name, row in _REFERENCE["workflows"].items()
 }
 # The two Python test calls, which used to pass the quality preset.
 _PYTHON_CALLERS = (("test-ci.yml", "test"), ("test-ci.yml", "test-coverage"))
@@ -208,7 +171,7 @@ def test_every_caller_passes_presets_its_reusable_accepts() -> None:
 
 
 def test_the_table_was_read_at_the_pinned_lgtm_ci_commit() -> None:
-    """Fail a pin move until the table is read again from the new commit."""
+    """Fail a pin move until the reference is regenerated."""
     pins = {caller.pin for caller in _callers(_workflows()).values()}
     assert_that(pins).is_equal_to({_LGTM_CI_COMMIT})
 

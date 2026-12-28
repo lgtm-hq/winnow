@@ -13,6 +13,7 @@ preset hosts read from lgtm-ci at the pinned commit.
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -48,98 +49,12 @@ _KNOWN_DEAD_NAMES = {"upload.test.pypi.org", "actions.githubusercontent.com"}
 #                      and no tag build from v0.37.15 to v0.37.19 called it.
 _RETIRED_NAMES = {"test.pypi.org", "sigstore-tuf-root.storage.googleapis.com"}
 
-# The lgtm-ci commit the preset hosts below were read from: v0.116.3. Every
-# call must pin it, so moving the pin means reading the hosts again.
-_LGTM_CI_COMMIT = "0c373f1252e0fe23a1e119df639b51d63b02b7d8"
-# Hosts of the presets winnow's reusable calls name, printed by
-# ``egress_preset_endpoints <preset>`` from lgtm-ci's
-# scripts/ci/lib/egress/presets.sh at ``_LGTM_CI_COMMIT``. None of these
-# presets adds GitHub's results storage hosts.
+_REFERENCE = json.loads(
+    (Path(__file__).parent / "data" / "egress.json").read_text(encoding="utf-8")
+)
+_LGTM_CI_COMMIT = _REFERENCE["commit"]
 _PRESET_HOSTS: dict[str, frozenset[str]] = {
-    "docker": frozenset(
-        {
-            "github.com:443",
-            "api.github.com:443",
-            "codeload.github.com:443",
-            "objects.githubusercontent.com:443",
-            "raw.githubusercontent.com:443",
-            "release-assets.githubusercontent.com:443",
-            "github-releases.githubusercontent.com:443",
-            "pipelines.actions.githubusercontent.com:443",
-            "token.actions.githubusercontent.com:443",
-            "ghcr.io:443",
-            "pkg-containers.githubusercontent.com:443",
-            "docker.io:443",
-            "registry-1.docker.io:443",
-            "auth.docker.io:443",
-            "production.cloudflare.docker.com:443",
-            "production.cloudfront.docker.com:443",
-            "docker-images-prod.s3.dualstack.us-east-1.amazonaws.com:443",
-            "mirror.gcr.io:443",
-            "fulcio.sigstore.dev:443",
-            "rekor.sigstore.dev:443",
-            "timestamp.sigstore.dev:443",
-            "tuf-repo-cdn.sigstore.dev:443",
-            "fulcio.githubapp.com:443",
-            "timestamp.githubapp.com:443",
-        },
-    ),
-    "github-minimal": frozenset(
-        {
-            "github.com:443",
-            "api.github.com:443",
-            "codeload.github.com:443",
-            "objects.githubusercontent.com:443",
-            "pipelines.actions.githubusercontent.com:443",
-        },
-    ),
-    "github-tooling": frozenset(
-        {
-            "github.com:443",
-            "api.github.com:443",
-            "codeload.github.com:443",
-            "objects.githubusercontent.com:443",
-            "raw.githubusercontent.com:443",
-            "release-assets.githubusercontent.com:443",
-            "uploads.github.com:443",
-            "pipelines.actions.githubusercontent.com:443",
-        },
-    ),
-    "python-dist": frozenset(
-        {
-            "github.com:443",
-            "api.github.com:443",
-            "codeload.github.com:443",
-            "release-assets.githubusercontent.com:443",
-            "objects.githubusercontent.com:443",
-            "raw.githubusercontent.com:443",
-            "pipelines.actions.githubusercontent.com:443",
-            "pypi.org:443",
-            "files.pythonhosted.org:443",
-            "releases.astral.sh:443",
-            "test.pypi.org:443",
-            "upload.pypi.org:443",
-            "fulcio.sigstore.dev:443",
-            "rekor.sigstore.dev:443",
-            "timestamp.sigstore.dev:443",
-            "tuf-repo-cdn.sigstore.dev:443",
-            "oauth2.sigstore.dev:443",
-        },
-    ),
-    "scorecard": frozenset(
-        {
-            "github.com:443",
-            "api.github.com:443",
-            "codeload.github.com:443",
-            "objects.githubusercontent.com:443",
-            "raw.githubusercontent.com:443",
-            "pipelines.actions.githubusercontent.com:443",
-            "gcr.io:443",
-            "api.osv.dev:443",
-            "api.scorecard.dev:443",
-            "api.securityscorecards.dev:443",
-        },
-    ),
+    name: frozenset(hosts) for name, hosts in _REFERENCE["hosts"].items()
 }
 
 # Reusable calls that still replace their preset with a full list, and why.
@@ -150,9 +65,6 @@ _REPLACEMENT_LISTS = {
         "github-tooling plus ghcr.io and pkg-containers.githubusercontent.com"
         " would add release-assets.githubusercontent.com"
     ),
-    "dependency-review.yml/dependency-review": (
-        "github-tooling, its only accepted preset, would add uploads.github.com"
-    ),
 }
 
 # Hosts each call that uses its preset must still be able to reach, wherever
@@ -160,6 +72,10 @@ _REPLACEMENT_LISTS = {
 # allow-listed hosts the job called in the runs named, read from
 # harden-runner's "endpoint called" lines, plus any host named with its reason.
 _REQUIRED_HOSTS = {
+    # Dependency review looks up Scorecard results and package repositories.
+    "dependency-review.yml/dependency-review": frozenset(
+        {"api.github.com:443", "api.securityscorecards.dev:443", "api.deps.dev:443"},
+    ),
     # Main run 45247360714 and v0.37.19 tag run 45228316468. Also, as before
     # #465: Docker Hub serves some image layers from the S3 host, and without
     # it the BuildKit pull times out on a blocked connection (#419); the two
@@ -439,7 +355,7 @@ def test_callers_still_reach_the_hosts_they_use() -> None:
 
 
 def test_preset_hosts_were_read_at_the_pinned_lgtm_ci_commit() -> None:
-    """Fail a pin move until the preset hosts are read again."""
+    """Fail a pin move until the reference is regenerated."""
     pins = {call.pin for call in _reusable_calls(_workflows()).values()}
     assert_that(pins).is_equal_to({_LGTM_CI_COMMIT})
 
@@ -492,7 +408,7 @@ def test_effective_hosts_mirror_the_reusables(
     "inputs",
     [
         {"allowed-endpoints-mode": "append", "allowed-endpoints": "pypi.org:443"},
-        {"egress-preset": "release-version-pr"},
+        {"egress-preset": "unknown-preset"},
     ],
     ids=["no-preset-named", "hosts-not-read"],
 )
