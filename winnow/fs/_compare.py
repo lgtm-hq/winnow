@@ -1,0 +1,304 @@
+"""Evidence about what filesystem entries hold, gathered without changing them.
+
+Everything here compares entries as they are stored: symlinks are never followed
+and their targets are compared as raw text, because ``photo/`` and ``photo`` are
+two different links.
+
+On a volume without extended attributes macOS keeps them in a companion file named
+``._name`` beside each entry. It adds and rewrites those files by itself, so one that
+only a single side has says nothing about what a program changed.
+"""
+
+from __future__ import annotations
+
+import os
+import stat
+from collections.abc import Iterable
+from pathlib import Path, PurePath
+
+_COMPARE_CHUNK_BYTES = 1024 * 1024
+_COMPANION_PREFIX = "._"
+_COMPANION_MAGIC = b"\x00\x05\x16\x07"
+_ROOT = PurePath()
+
+Snapshot = dict[PurePath, str]
+Identity = tuple[int, int]
+
+
+def entry_present(path: Path) -> bool:
+    """Return whether a path may hold an entry, broken symlinks included.
+
+    Args:
+        path: Path to inspect.
+
+    Returns:
+        ``False`` only when the path is known to be vacant. A path that cannot
+        be inspected counts as present.
+    """
+    try:
+        path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def locate_entry(path: Path) -> Path:
+    """Return an entry's absolute path with every parent symlink resolved.
+
+    Args:
+        path: Path of the entry. The entry itself is not followed.
+
+    Returns:
+        Path whose parents are all real directories.
+    """
+    return Path(os.path.realpath(path.parent)) / path.name
+
+
+def entry_identity(path: Path) -> Identity | None:
+    """Return the device and inode number of an entry.
+
+    Args:
+        path: Path of the entry. The entry itself is not followed.
+
+    Returns:
+        Identity of the entry, or ``None`` when it cannot be inspected.
+    """
+    try:
+        info = path.lstat()
+    except OSError:
+        return None
+    return info.st_dev, info.st_ino
+
+
+def entry_lineage(path: Path) -> list[tuple[Path, Identity | None]]:
+    """Return where an entry is and what it is, followed by its parents.
+
+    Identities see through case-insensitive names, and resolved locations through
+    symlinked parents and relative paths, so neither can hide that paths overlap.
+
+    Args:
+        path: Path of the entry.
+
+    Returns:
+        Location and identity of each level, from the entry up to the root.
+    """
+    located = locate_entry(path)
+    return [(level, entry_identity(level)) for level in (located, *located.parents)]
+
+
+def same_entry(left: Path, right: Path) -> bool:
+    """Return whether two paths may name one and the same directory entry.
+
+    Hard links are two entries of one file, so they are not the same entry.
+
+    Args:
+        left: First path.
+        right: Second path.
+
+    Returns:
+        ``False`` only when removing one path is known to leave the other.
+    """
+    try:
+        first, second = left.lstat(), right.lstat()
+        if not os.path.samestat(first, second):
+            return False
+        if stat.S_ISDIR(first.st_mode) or first.st_nlink < 2:
+            return True
+        parents = locate_entry(left).parent, locate_entry(right).parent
+        if not os.path.samestat(parents[0].stat(), parents[1].stat()):
+            return False
+        # Two names in one directory: only distinct listed names are two links.
+        return left.name == right.name or not (
+            {left.name, right.name} <= set(os.listdir(parents[0]))
+        )
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+
+
+def take_snapshot(path: Path, *, strict: bool = False) -> Snapshot | None:
+    """Describe an entry and everything beneath it without reading file bytes.
+
+    The default covers kinds, names, raw symlink targets, and file sizes and
+    modification times. Renames do not change it, and neither does restoring an
+    entry from a staged copy, which is why the modification time of a companion
+    file beneath the entry is left out.
+
+    Args:
+        path: File, directory, or symlink to describe.
+        strict: Also cover inode numbers, change times, and directory times, to
+            notice any write between two snapshots of an entry left in place.
+
+    Returns:
+        Description of each entry by relative path, or ``None`` when the path
+        itself cannot be inspected.
+    """
+    snapshot: Snapshot = {}
+    pending = [_ROOT]
+    while pending:
+        relative = pending.pop()
+        try:
+            detail, names = _describe_entry(
+                path / relative,
+                strict=strict,
+                companion=relative != _ROOT and _is_companion(path / relative),
+            )
+        except OSError:
+            if relative == _ROOT:
+                return None
+            detail, names = "uninspectable", []
+        snapshot[relative] = detail
+        pending.extend(relative / name for name in names)
+    return snapshot
+
+
+def matches_snapshot(
+    path: Path,
+    expected: Snapshot | None,
+    *,
+    additions: Iterable[PurePath] = (),
+) -> bool:
+    """Return whether an entry still is what a snapshot described.
+
+    Args:
+        path: Entry to check.
+        expected: Earlier default snapshot of the entry.
+        additions: Relative paths that may have been added since.
+
+    Returns:
+        Whether nothing but the additions and new companion files differs.
+    """
+    current = take_snapshot(path)
+    if current is None or expected is None:
+        return False
+    if any(current.get(relative) != detail for relative, detail in expected.items()):
+        return False
+    return _all_added(path, current.keys() - expected.keys(), additions)
+
+
+def same_content(
+    left: Path,
+    right: Path,
+    *,
+    additions: Iterable[PurePath] = (),
+) -> bool:
+    """Return whether two entries are proven to hold the same bytes.
+
+    Args:
+        left: First file, directory, or symlink.
+        right: Second file, directory, or symlink.
+        additions: Relative paths that only ``left`` may hold.
+
+    Returns:
+        ``True`` only when kinds, names, raw symlink targets, and file bytes all
+        match, apart from companion files that one side lacks. Anything
+        unreadable counts as different.
+    """
+    pending = [_ROOT]
+    added: set[PurePath] = set()
+    try:
+        while pending:
+            relative = pending.pop()
+            first, second = left / relative, right / relative
+            kind = stat.S_IFMT(first.lstat().st_mode)
+            if kind != stat.S_IFMT(second.lstat().st_mode):
+                return False
+            if kind == stat.S_IFDIR:
+                names, expected = set(os.listdir(first)), set(os.listdir(second))
+                if not all(_is_companion(second / name) for name in expected - names):
+                    return False
+                pending.extend(relative / name for name in expected & names)
+                for name in names - expected:
+                    extra = take_snapshot(first / name) or {_ROOT: ""}
+                    added.update(relative / name / child for child in extra)
+            elif not _same_leaf(first, second, kind=kind):
+                return False
+    except OSError:
+        return False
+    return _all_added(left, added, additions)
+
+
+def _all_added(
+    root: Path,
+    extra: Iterable[PurePath],
+    additions: Iterable[PurePath],
+) -> bool:
+    """Return whether extra entries beneath a root are all accounted for.
+
+    They may be additions, parents or contents of those, or companion files.
+    """
+    allowed = set(additions)
+    parents = {parent for addition in allowed for parent in addition.parents}
+    return all(
+        relative in allowed
+        or relative in parents
+        or not allowed.isdisjoint(relative.parents)
+        or _is_companion(root / relative)
+        for relative in extra
+    )
+
+
+def _is_companion(path: Path) -> bool:
+    """Return whether an entry is a companion file that macOS keeps.
+
+    Its name alone is not enough: the entry it belongs to has to exist beside it,
+    and it has to be a regular file in the AppleDouble format.
+    """
+    name = path.name.removeprefix(_COMPANION_PREFIX)
+    if name in ("", ".", "..", path.name):
+        return False
+    try:
+        (path.parent / name).lstat()
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return False
+        with path.open("rb") as file:
+            return file.read(len(_COMPANION_MAGIC)) == _COMPANION_MAGIC
+    except OSError:
+        return False
+
+
+def _describe_entry(
+    path: Path,
+    *,
+    strict: bool,
+    companion: bool,
+) -> tuple[str, list[str]]:
+    """Return snapshot details and child names for one entry."""
+    info = path.lstat()
+    detail = str(stat.S_IFMT(info.st_mode))
+    names: list[str] = []
+    if stat.S_ISDIR(info.st_mode):
+        try:
+            names = os.listdir(path)
+        except PermissionError:
+            detail += " unreadable"
+    elif stat.S_ISLNK(info.st_mode):
+        detail += f" {os.readlink(path)}"
+    else:
+        detail += f" {info.st_size}"
+        if not companion:
+            detail += f" {info.st_mtime_ns}"
+    if strict:
+        detail += f" {info.st_ino} {info.st_mtime_ns} {info.st_ctime_ns}"
+    return detail, names
+
+
+def _same_leaf(left: Path, right: Path, *, kind: int) -> bool:
+    """Return whether two entries of one kind, not directories, are equal."""
+    if kind == stat.S_IFLNK:
+        return os.readlink(left) == os.readlink(right)
+    return kind == stat.S_IFREG and _same_bytes(left, right)
+
+
+def _same_bytes(left: Path, right: Path) -> bool:
+    """Return whether two regular files hold the same bytes."""
+    if left.stat().st_size != right.stat().st_size:
+        return False
+    with left.open("rb") as first, right.open("rb") as second:
+        while chunk := first.read(_COMPARE_CHUNK_BYTES):
+            if chunk != second.read(_COMPARE_CHUNK_BYTES):
+                return False
+        return not second.read(1)

@@ -14,12 +14,14 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from winnow.fs._ledger import RecoveryLedger
 from winnow.fs._path_ops import path_exists
 from winnow.fs.errors import FileSystemOperationError
 from winnow.fs.operation_log import OperationLog
 from winnow.fs.operations import FileOperation
 
 RollbackStep = Callable[[], None]
+UndoStep = Callable[[RecoveryLedger], None]
 CommitStep = Callable[[], None]
 
 
@@ -29,13 +31,19 @@ class AppliedOperation:
 
     Attributes:
         log: Structured log entry for the applied operation.
-        rollback: Callable that restores the pre-operation state.
+        rollback: Callable that restores the pre-operation state. It receives
+            the ledger of paths the whole rollback has to keep.
         commit: Callable that discards staging artifacts after commit.
+        clears: Paths the rollback removes without asking the ledger itself. The
+            transaction asks for it, and skips the rollback if one is retained.
+        staged: Staging paths that hold prior content until the rollback runs.
     """
 
     log: OperationLog
-    rollback: RollbackStep
+    rollback: UndoStep
     commit: CommitStep
+    clears: tuple[Path, ...] = ()
+    staged: tuple[Path, ...] = ()
 
 
 def operation_error(

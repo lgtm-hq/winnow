@@ -279,6 +279,30 @@ def _maker_note_tags_from_pillow(image: Image.Image) -> dict[str, str] | None:
         return {}
 
 
+def decode_apple_maker_note(note: bytes) -> dict[str, str] | None:
+    """Decode a MakerNote blob if it is Apple's, reporting damage.
+
+    Unlike :func:`read_maker_note_tags`, a recognised but damaged Apple note
+    raises instead of reading as empty, so an evidence reader can tell the
+    two apart (#395).
+
+    Args:
+        note: The raw MakerNote bytes.
+
+    Returns:
+        ``"Tag 0xNNNN"`` to decoded ASCII value, as
+        :func:`read_maker_note_tags` gives them; ``None`` when the note is not
+        Apple's.
+
+    Raises:
+        ValueError: If the Apple note's byte order or an entry is damaged.
+        struct.error: If it is too short for the directory it declares.
+    """
+    if not note.startswith(_APPLE_MAKER_NOTE_SIGNATURE):
+        return None
+    return _parse_apple_maker_note(note)
+
+
 def _parse_apple_maker_note(note: bytes) -> dict[str, str]:
     """Parse the TIFF IFD embedded in an Apple MakerNote blob.
 
@@ -290,7 +314,10 @@ def _parse_apple_maker_note(note: bytes) -> dict[str, str]:
         or UNDEFINED entry.
 
     Raises:
-        ValueError: If the byte order mark is neither ``MM`` nor ``II``.
+        ValueError: If the byte order mark is neither ``MM`` nor ``II``, a
+            value runs past the blob, or the entries together reference more
+            than twice the blob's size, so a small blob cannot be expanded
+            by naming one value many times.
         struct.error: If the blob is too short for the IFD it declares.
     """
     order = note[_APPLE_MAKER_NOTE_IFD_OFFSET - 2 : _APPLE_MAKER_NOTE_IFD_OFFSET]
@@ -303,6 +330,7 @@ def _parse_apple_maker_note(note: bytes) -> dict[str, str]:
 
     (count,) = struct.unpack_from(f"{endian}H", note, _APPLE_MAKER_NOTE_IFD_OFFSET)
     tags: dict[str, str] = {}
+    referenced = 0
     for index in range(count):
         entry_offset = _APPLE_MAKER_NOTE_IFD_OFFSET + 2 + index * _TIFF_ENTRY_SIZE
         tag, kind, length = struct.unpack_from(f"{endian}HHI", note, entry_offset)
@@ -315,6 +343,9 @@ def _parse_apple_maker_note(note: bytes) -> dict[str, str]:
         value = note[start : start + length]
         if len(value) != length:
             raise ValueError("MakerNote value runs past the end of the blob")
+        referenced += length
+        if referenced > 2 * len(note):
+            raise ValueError("MakerNote entries reference the same bytes repeatedly")
         try:
             tags[f"Tag 0x{tag:04X}"] = value.decode("ascii").strip("\x00")
         except UnicodeDecodeError:

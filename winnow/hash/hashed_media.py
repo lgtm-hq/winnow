@@ -17,8 +17,14 @@ class HashedMedia:
         perceptual_hash: Perceptual hash of ``media``.
         from_cache: ``True`` when the hash was served from the hash cache
             rather than computed in this batch.
+        hash_profile_id: Name of the preprocessing ``perceptual_hash`` was made
+            with. Hashes are only comparable when id and version both match;
+            ``None`` for both means a hash made without a declared profile.
+        hash_profile_version: Version of that preprocessing.
     """
 
     media: MediaFile
     perceptual_hash: PerceptualHash
     from_cache: bool
+    hash_profile_id: str | None = None
+    hash_profile_version: int | None = None

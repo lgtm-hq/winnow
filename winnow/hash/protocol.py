@@ -30,10 +30,29 @@ class PerceptualHasher(Protocol):
 
         Two hashers whose outputs are not comparable bit-for-bit must return
         different strings; the value encodes the algorithm and every
-        parameter that changes the digest (for example ``"phash:8"``).
+        parameter that changes the digest, preprocessing included (for
+        example ``"phash:8:orientation-v1"``).
 
         Returns:
             Stable, human-readable hasher identity.
+        """
+        ...
+
+    @property
+    def hash_profile_id(self) -> str | None:
+        """Name of the preprocessing applied before hashing.
+
+        Returns:
+            Hash profile id, or ``None`` when the hasher declares no profile.
+        """
+        ...
+
+    @property
+    def hash_profile_version(self) -> int | None:
+        """Version of the preprocessing applied before hashing.
+
+        Returns:
+            Hash profile version, or ``None`` when the hasher declares no profile.
         """
         ...
 

@@ -12,6 +12,7 @@ import pytest
 from assertpy import assert_that
 from PIL import Image
 
+from winnow.media.registry import detect_media_type
 from winnow.models.config import OrganizeSettings, PathSettings, WinnowConfig
 from winnow.models.enums import SymlinkPolicy
 from winnow.models.media import MediaType
@@ -26,6 +27,7 @@ from winnow.pipeline import (
     StepProgress,
     StepStarted,
 )
+from winnow.pipeline.steps import discovery
 
 _WINDOWS = sys.platform.startswith("win")
 
@@ -554,3 +556,62 @@ def test_discovery_issue_events_reach_sink(tmp_path: Path) -> None:
     assert_that(issues).is_length(1)
     assert_that(issues[0].step).is_equal_to(PipelineStep.DISCOVERY)
     assert_that(issues[0].path).is_equal_to(tmp_path / "missing")
+
+
+@pytest.mark.parametrize("policy", list(SymlinkPolicy))
+def test_discovery_reports_a_file_that_becomes_a_self_link(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    policy: SymlinkPolicy,
+) -> None:
+    """A file replaced by a link to itself is one issue, not a crash."""
+    root = tmp_path / "root"
+    doomed = root / "b.jpg"
+    for name in ("a.jpg", "b.jpg", "c.jpg"):
+        _write_jpeg(root / name)
+
+    def looping_detect(path: Path) -> MediaType | None:
+        media_type = detect_media_type(path)
+        if path == doomed:
+            doomed.unlink()
+            doomed.symlink_to(doomed)
+        return media_type
+
+    monkeypatch.setattr(discovery, "detect_media_type", looping_detect)
+    config = WinnowConfig(
+        follow_symlinks=policy is SymlinkPolicy.FOLLOW,
+        symlink_policy=policy,
+    )
+
+    state = _run(root, config=config)
+
+    assert_that(_relative_paths(state)).is_equal_to(["a.jpg", "c.jpg"])
+    assert_that(state.result.errors).is_length(1)
+    assert_that(state.result.errors[0]).starts_with(f"discovery: {doomed}: ")
+
+
+def test_discovery_reports_a_file_replaced_by_a_link_out_of_the_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A file that starts to lead out of the root is an issue, never collected."""
+    root = tmp_path / "root"
+    outside = tmp_path / "outside.jpg"
+    swapped = root / "b.jpg"
+    for path in (root / "a.jpg", swapped, outside):
+        _write_jpeg(path)
+
+    def swapping_detect(path: Path) -> MediaType | None:
+        if path == swapped:
+            swapped.unlink()
+            swapped.symlink_to(outside)
+        return detect_media_type(path)
+
+    monkeypatch.setattr(discovery, "detect_media_type", swapping_detect)
+
+    state = _run(root)
+
+    assert_that(_relative_paths(state)).is_equal_to(["a.jpg"])
+    assert_that(state.result.errors).is_length(1)
+    assert_that(state.result.errors[0]).starts_with(f"discovery: {swapped}: ")
