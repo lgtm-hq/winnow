@@ -5,7 +5,6 @@ from __future__ import annotations
 import random
 from itertools import combinations, permutations
 from pathlib import Path
-from typing import Any
 
 import pytest
 from assertpy import assert_that
@@ -385,7 +384,7 @@ def test_find_duplicates_forwards_assume_algorithm() -> None:
 
 def test_assume_algorithm_accepts_the_name_of_a_decoded_digest() -> None:
     """The plain name in ``DecodedDigest.algorithm`` works like the enum member."""
-    name: Any = decode_digest(f"phash:8:{_ONES}").algorithm
+    name = decode_digest(f"phash:8:{_ONES}").algorithm
 
     groups = find_duplicates(
         [_image("a", f"phash:8:{_ONES}"), _image("b", _ONES)],
@@ -395,9 +394,14 @@ def test_assume_algorithm_accepts_the_name_of_a_decoded_digest() -> None:
     assert_that(_grouped_names(groups)).is_equal_to([["a", "b"]])
 
 
-@pytest.mark.parametrize("algorithm", [HashAlgorithm.MD5, HashAlgorithm.SHA256])
-def test_assume_algorithm_rejects_content_algorithms(algorithm: HashAlgorithm) -> None:
-    """A content hash algorithm cannot describe a perceptual digest."""
+@pytest.mark.parametrize(
+    "algorithm",
+    [HashAlgorithm.MD5, HashAlgorithm.SHA256, "unknown"],
+)
+def test_assume_algorithm_rejects_other_algorithms(
+    algorithm: HashAlgorithm | str,
+) -> None:
+    """Only a perceptual hash algorithm can describe a perceptual digest."""
     with pytest.raises(DuplicateError, match="not a perceptual hash algorithm"):
         find_duplicates([_image("a", _ONES)], assume_algorithm=algorithm)
 

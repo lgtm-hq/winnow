@@ -135,16 +135,17 @@ class DuplicateFinder:
         self,
         files: Iterable[HashedFile],
         *,
-        assume_algorithm: HashAlgorithm | None = None,
+        assume_algorithm: HashAlgorithm | str | None = None,
     ) -> list[DuplicateGroup]:
         """Group similar files into duplicate groups sorted by size.
 
         Args:
             files: Media files paired with their perceptual hashes.
-            assume_algorithm: Algorithm the caller knows every bare digest was
-                made with. It applies to bare digests only and says nothing
-                about their hash profile. When ``None``, bare digests compare
-                only with each other.
+            assume_algorithm: Algorithm, or its name as in
+                :class:`~winnow.hash.digest.DecodedDigest`, the caller knows
+                every bare digest was made with. It applies to bare digests
+                only and says nothing about their hash profile. When ``None``,
+                bare digests compare only with each other.
 
         Returns:
             Duplicate groups (each with two or more members) ordered by member
@@ -181,7 +182,7 @@ class DuplicateFinder:
         self,
         items: list[HashedFile],
         *,
-        assume_algorithm: HashAlgorithm | None,
+        assume_algorithm: HashAlgorithm | str | None,
     ) -> list[DecodedDigest]:
         """Decode every perceptual hash, keeping its algorithm.
 
@@ -311,7 +312,7 @@ def find_duplicates(
     files: Iterable[HashedFile],
     *,
     threshold: int = DEFAULT_HASH_DISTANCE_THRESHOLD,
-    assume_algorithm: HashAlgorithm | None = None,
+    assume_algorithm: HashAlgorithm | str | None = None,
 ) -> list[DuplicateGroup]:
     """Group similar files using a one-off :class:`DuplicateFinder`.
 
@@ -328,7 +329,7 @@ def find_duplicates(
     return finder.find(files, assume_algorithm=assume_algorithm)
 
 
-def _validate_assumed_algorithm(algorithm: HashAlgorithm | None) -> None:
+def _validate_assumed_algorithm(algorithm: HashAlgorithm | str | None) -> None:
     """Reject a declaration that cannot describe a perceptual digest.
 
     Args:
