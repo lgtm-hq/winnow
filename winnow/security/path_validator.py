@@ -10,10 +10,28 @@ handle path safety failures uniformly.
 from __future__ import annotations
 
 from collections.abc import Iterable
-from pathlib import Path
+from pathlib import Path, PurePath
 
 from winnow.exceptions import SecurityError
 from winnow.models.enums import SymlinkPolicy
+
+# As many as Linux follows. A longer chain is treated as a loop.
+_MAX_LINKS = 40
+
+
+def _is_spelled_under(path: PurePath, route: PurePath) -> bool:
+    """Return whether a path starts with exactly the names of a route.
+
+    ``is_relative_to`` ignores case for Windows paths; this does not.
+
+    Args:
+        path: The path to look at.
+        route: The names it should start with.
+
+    Returns:
+        True if every name of the route is there, letter for letter.
+    """
+    return path.parts[: len(route.parts)] == route.parts
 
 
 class PathValidator:
@@ -27,6 +45,13 @@ class PathValidator:
     Args:
         allowed_roots: Directories that operations are confined to. Each root
             is resolved during construction. At least one root is required.
+            Symlinks on the way to a root are trusted for paths spelled
+            exactly as the root was configured, while that route still leads
+            to the same directory. A symlink outside every root that leads to
+            a root is accepted even when it was not configured. Neither holds
+            when a symlink inside a root is followed on the way, be it only
+            as the target of another symlink, or when a configured route
+            contains ``..``.
         symlink_policy: How to treat symlinks encountered along a path.
             ``FOLLOW`` resolves them and validates the target; ``SKIP`` and
             ``ERROR`` both refuse to traverse any untrusted symlink by
@@ -37,7 +62,8 @@ class PathValidator:
             to the current working directory when omitted.
 
     Raises:
-        SecurityError: If no allowed roots are provided.
+        SecurityError: If no allowed roots are provided, or one of them runs
+            into a symlink loop.
     """
 
     def __init__(
@@ -47,13 +73,18 @@ class PathValidator:
         symlink_policy: SymlinkPolicy = SymlinkPolicy.SKIP,
         base_dir: Path | str | None = None,
     ) -> None:
-        roots = tuple(Path(root).resolve() for root in allowed_roots)
-        if not roots:
+        configured = tuple(Path(root).absolute() for root in allowed_roots)
+        if not configured:
             raise SecurityError(
                 "at least one allowed root is required",
                 operation="configure_path_validator",
             )
+        roots = tuple(
+            self._resolve(route, original=route, operation="configure_path_validator")
+            for route in configured
+        )
         self._allowed_roots: tuple[Path, ...] = roots
+        self._configured_routes = tuple(zip(configured, roots, strict=True))
         self._symlink_policy = symlink_policy
         self._base_dir = (
             Path(base_dir).resolve() if base_dir is not None else Path.cwd()
@@ -87,9 +118,17 @@ class PathValidator:
             path: Candidate path to test.
 
         Returns:
-            True if the resolved path is inside an allowed root.
+            True if the resolved path is inside an allowed root. False for a
+            path that runs into a symlink loop.
         """
-        resolved = self._to_absolute(path).resolve()
+        try:
+            resolved = self._resolve(
+                self._to_absolute(path),
+                original=path,
+                operation="is_within_roots",
+            )
+        except SecurityError:
+            return False
         return self._containing_root(resolved) is not None
 
     def validate_path(
@@ -119,17 +158,11 @@ class PathValidator:
             The fully resolved, normalized path.
 
         Raises:
-            SecurityError: If the path escapes the allowed roots or violates
-                the configured symlink policy.
+            SecurityError: If the path escapes the allowed roots, violates
+                the configured symlink policy, or runs into a symlink loop.
         """
         absolute = self._to_absolute(path)
-        self._enforce_symlink_policy(
-            absolute=absolute,
-            original=path,
-            operation=operation,
-        )
-
-        resolved = absolute.resolve()
+        resolved = self._resolve(absolute, original=path, operation=operation)
         if self._containing_root(resolved) is None:
             raise SecurityError(
                 "path escapes the allowed roots",
@@ -140,7 +173,53 @@ class PathValidator:
                     "allowed_roots": [str(root) for root in self._allowed_roots],
                 },
             )
+        self._enforce_symlink_policy(
+            absolute=absolute,
+            original=path,
+            operation=operation,
+        )
         return resolved
+
+    def _resolve(
+        self,
+        absolute: Path,
+        *,
+        original: Path | str,
+        operation: str,
+    ) -> Path:
+        """Resolve a path and refuse a symlink loop on every Python version.
+
+        Args:
+            absolute: Absolute path to resolve; it need not exist.
+            original: Original path supplied by the caller, for diagnostics.
+            operation: Operation name recorded on any raised error.
+
+        Returns:
+            The resolved path, which contains no symlink.
+
+        Raises:
+            SecurityError: If the path runs into a symlink loop.
+        """
+        details: dict[str, str] = {}
+        cause: RuntimeError | None = None
+        try:
+            resolved = absolute.resolve()
+        except RuntimeError as error:  # A loop, before Python 3.13.
+            cause = error
+        else:
+            # Newer versions return a loop as it is, link included. The link
+            # could lead anywhere by the time the caller uses the path.
+            if not any(
+                prefix.is_symlink() for prefix in self._ancestor_prefixes(resolved)
+            ):
+                return resolved
+            details["resolved"] = str(resolved)
+        raise SecurityError(
+            "path runs into a symlink loop",
+            operation=operation,
+            file_path=original,
+            details=details,
+        ) from cause
 
     def _to_absolute(self, path: Path | str) -> Path:
         """Return an absolute path without resolving symlinks.
@@ -191,13 +270,20 @@ class PathValidator:
             operation: Operation name recorded on any raised error.
 
         Raises:
-            SecurityError: If an untrusted symlink is found and the policy
-                is not ``FOLLOW``.
+            SecurityError: If an untrusted symlink or a symlink loop is found
+                and the policy is not ``FOLLOW``.
         """
         if self._symlink_policy is SymlinkPolicy.FOLLOW:
             return
 
-        symlinks = self._untrusted_symlinks(absolute)
+        try:
+            symlinks = self._untrusted_symlinks(absolute)
+        except RuntimeError as error:  # A loop, before Python 3.13.
+            raise SecurityError(
+                "path runs into a symlink loop",
+                operation=operation,
+                file_path=original,
+            ) from error
         if not symlinks:
             return
 
@@ -214,41 +300,120 @@ class PathValidator:
         The candidate is scanned component by component from the filesystem
         anchor downward *without* collapsing ``..`` segments, so a symlink is
         detected even when a later ``..`` would resolve the path back inside a
-        root (for example ``<root>/link/../file``). Only the trusted root
-        prefix itself -- the first prefix whose resolved form is exactly a
-        configured root, including a symlinked root alias -- is exempt, so a
-        legitimate alias for the root itself is never reported. Every other
-        symlink component is reported, including symlinks that appear *before*
-        that boundary in the absolute path (for example an external symlink
-        ``/tmp/link`` in ``/tmp/link/../<root>/file`` whose trailing ``..``
-        navigates back into the root); those are still untrusted traversals.
-        Aliases that resolve *beneath* a root (for example an external link
-        targeting a root subdirectory) do not establish a boundary and are
-        therefore reported.
+        root (for example ``<root>/link/../file``). So ``/tmp/link`` in
+        ``/tmp/link/../<root>/file`` is reported.
 
-        When the fully resolved candidate lies outside every allowed root, no
-        symlink is reported; the containment check in :meth:`validate_path`
-        then surfaces the real "escapes the allowed roots" violation instead
-        of a misleading symlink error.
+        Two kinds of symlink are trusted, and only when no symlink inside a
+        root is followed on the way (see :meth:`_follows_link_in_root`):
+
+        * those of a configured route the candidate starts with (see
+          :meth:`_configured_route_length`);
+        * the boundary: the first prefix whose resolved form is exactly a
+          root, so an outside alias for the root itself is accepted. Aliases
+          that resolve *beneath* a root do not establish a boundary.
+
+        Args:
+            absolute: Absolute, unresolved candidate path that resolves
+                inside a root.
+
+        Returns:
+            The untrusted symlink components in order from the anchor
+            downward, or an empty list when there are none.
+        """
+        prefixes = self._ancestor_prefixes(absolute)
+        route_length = self._configured_route_length(absolute)
+        boundary_index = self._trusted_root_index(prefixes)
+        return [
+            prefix
+            for index, prefix in enumerate(prefixes)
+            if index >= route_length and index != boundary_index
+            # Resolving the parent first finds a link behind ``missing/..``.
+            and (prefix.parent.resolve() / prefix.name).is_symlink()
+        ]
+
+    def _configured_route_length(self, absolute: Path) -> int:
+        """Return how many leading components are a trusted configured route.
+
+        A route is a root as it was configured, made absolute but with its
+        symlinks unresolved. It is live while it still resolves to the
+        directory it led to at construction, so a retargeted parent loses its
+        trust even when it now leads to another allowed root. Names are
+        compared exactly, also on Windows, and a path containing ``..`` never
+        qualifies: both fail closed.
 
         Args:
             absolute: Absolute, unresolved candidate path.
 
         Returns:
-            The untrusted symlink components in order from the anchor
-            downward, or an empty list when there are none or the candidate
-            resolves outside all roots.
+            The length of the longest trusted route, or 0 without one.
         """
-        if self._containing_root(absolute.resolve()) is None:
-            return []
+        if ".." in absolute.parts:
+            return 0
+        return max(
+            (
+                len(route.parts)
+                for route, root in self._configured_routes
+                if _is_spelled_under(absolute, route)
+                and route.resolve() == root
+                and not self._follows_link_in_root(route)
+            ),
+            default=0,
+        )
 
-        prefixes = self._ancestor_prefixes(absolute)
-        boundary_index = self._trusted_root_index(prefixes)
-        return [
-            prefix
-            for index, prefix in enumerate(prefixes)
-            if index != boundary_index and prefix.is_symlink()
-        ]
+    def _follows_link_in_root(self, path: Path) -> bool:
+        """Return whether resolving ``path`` follows a symlink inside a root.
+
+        The path is resolved one name at a time, so a symlink that is only
+        passed inside the target of another one counts too.
+
+        Args:
+            path: Absolute path to follow.
+
+        Returns:
+            True if a symlink that lies inside a root is followed, or if there
+            are too many symlinks to tell.
+        """
+        current = Path(path.anchor)
+        todo = list(reversed(path.parts))
+        links = 0
+        while todo:
+            name = todo.pop()
+            if name == "..":
+                current = current.parent
+                continue
+            entry = current / name  # An anchor replaces ``current``.
+            if not entry.is_symlink():
+                current = entry
+                continue
+            links += 1
+            if links > _MAX_LINKS or self._is_folder_in_root(current):
+                return True
+            todo.extend(reversed(entry.readlink().parts))
+        return False
+
+    def _is_folder_in_root(self, folder: Path) -> bool:
+        """Return whether a folder is a root or lies beneath one.
+
+        Folders are compared by identity as well as by name, because a volume
+        may accept the same name in another case or Unicode form.
+
+        Args:
+            folder: Existing folder whose path contains no symlink.
+
+        Returns:
+            True if the folder is inside a root, or if that cannot be told.
+        """
+        if self._containing_root(folder) is not None:
+            return True
+        try:
+            roots = [root for root in self._allowed_roots if root.exists()]
+            return any(
+                ancestor.samefile(root)
+                for ancestor in (folder, *folder.parents)
+                for root in roots
+            )
+        except OSError:
+            return True
 
     @staticmethod
     def _ancestor_prefixes(absolute: Path) -> list[Path]:
@@ -272,21 +437,21 @@ class PathValidator:
     def _trusted_root_index(self, prefixes: list[Path]) -> int | None:
         """Return the index of the trusted root prefix, if one exists.
 
-        The trusted prefix is the sole component exempt from symlink
-        reporting: it marks a legitimate alias for the root itself. It does
-        *not* extend trust to earlier components, so a symlink that precedes
-        this boundary (reached via ``..``) is still reported by
-        :meth:`_untrusted_symlinks`.
+        The trusted prefix marks a legitimate alias for the root itself. It
+        does *not* on its own extend trust to earlier components:
+        :meth:`_untrusted_symlinks` still reports a symlink that precedes
+        this boundary unless the candidate follows a configured route.
 
         Args:
             prefixes: Cumulative prefixes ordered from the anchor downward.
 
         Returns:
             The index of the first prefix whose resolved form is exactly a
-            configured allowed root, or None when no prefix maps to a root.
+            configured allowed root, or None when no prefix maps to a root or
+            a symlink inside a root is followed to get there.
         """
         roots = set(self._allowed_roots)
         for index, prefix in enumerate(prefixes):
             if prefix.resolve() in roots:
-                return index
+                return None if self._follows_link_in_root(prefix) else index
         return None
