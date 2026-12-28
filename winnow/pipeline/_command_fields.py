@@ -11,7 +11,7 @@ from __future__ import annotations
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import MISSING, Field, fields
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any
 
 from winnow.fs import BackupOptions
@@ -93,7 +93,7 @@ def decode_path(value: object) -> Path:
     if not text:
         raise ValueError("expected a non-empty path")
     path = Path(text)
-    if str(path) != text:
+    if not _is_recorded_spelling(path, text):
         raise ValueError(f"expected a path spelled '{path}'")
     return path
 
@@ -158,6 +158,15 @@ def decode_fields(
         elif spec.default is MISSING and spec.default_factory is MISSING:
             raise ValueError(f"missing required field '{spec.name}'")
     return values
+
+
+def _is_recorded_spelling(path: PurePath, text: str) -> bool:
+    """Return whether a record holding ``text`` was written for ``path``.
+
+    Python 3.11 writes some Windows network roots without the final separator
+    that later versions add. No other path ends in one.
+    """
+    return str(path) in (text, f"{text}\\")
 
 
 def _decode_directory(value: object) -> Path | None:
