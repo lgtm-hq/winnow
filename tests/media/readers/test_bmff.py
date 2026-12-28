@@ -464,8 +464,6 @@ _BOTH = ((b"cdsc", 2, (1,)), (b"cdsc", 4, (3,)))
         (3, ((b"cdsc", 2, (1,)), (b"cdsc", 4, (1,))), ()),
         (3, ((b"cdsc", 2, (3,)), (b"cdsc", 4, (3,))), (2, 4)),
         (3, ((b"cdsc", 2, (1,)), (b"cdsc", 2, (3,)), (b"cdsc", 4, (1,))), (2,)),
-        (3, ((b"thmb", 1, (3,)),), (2, 4)),
-        (3, (), (2, 4)),
     ],
     ids=[
         "first_is_primary",
@@ -474,8 +472,6 @@ _BOTH = ((b"cdsc", 2, (1,)), (b"cdsc", 4, (3,)))
         "only_the_other_image",
         "both_describe_the_primary",
         "two_references",
-        "no_exif_reference",
-        "no_reference",
     ],
 )
 def test_scan_bmff_keeps_only_the_exif_of_the_primary_image(
@@ -538,14 +534,14 @@ def test_scan_bmff_is_silent_about_unread_exif_of_another_image() -> None:
             (2,),
             "EXIF item 4 describes no image of this file",
         ),
-        ((_iref(*_BOTH),), (2, 4), "no pitm box"),
-        ((box(b"pitm", b"\0\0\0\0\0"), _iref(*_BOTH)), (2, 4), "pitm box is cut"),
-        ((box(b"pitm", b"\2" + bytes(9)), _iref(*_BOTH)), (2, 4), "pitm version 2"),
-        ((_pitm(1), box(b"iref", b"\2\0\0\0")), (2, 4), "iref version 2"),
-        ((_pitm(1), box(b"iref", b"\0")), (2, 4), "iref box is cut short"),
+        ((_iref(*_BOTH),), (), "no pitm box"),
+        ((box(b"pitm", b"\0\0\0\0\0"), _iref(*_BOTH)), (), "pitm box is cut"),
+        ((box(b"pitm", b"\2" + bytes(9)), _iref(*_BOTH)), (), "pitm version 2"),
+        ((_pitm(1), box(b"iref", b"\2\0\0\0")), (), "iref version 2"),
+        ((_pitm(1), box(b"iref", b"\0")), (), "iref box is cut short"),
         (
             (_pitm(1), box(b"iref", bytes(4) + box(b"cdsc", b"\0\2\0"))),
-            (2, 4),
+            (),
             "cut short",
         ),
         (
@@ -691,3 +687,24 @@ def test_ten_thousand_damaged_heic_files_all_finish(
     )
 
     assert_that((result.returncode, result.stdout.strip())).is_equal_to((0, "2500"))
+
+
+@pytest.mark.parametrize(
+    "boxes",
+    [(), (_pitm(3),), (_iref((b"cdsc", 2, (1,)), (b"cdsc", 4, (3,))),)],
+    ids=["nothing", "no_reference", "no_primary"],
+)
+def test_scan_bmff_never_guesses_between_two_images(boxes: tuple[bytes, ...]) -> None:
+    """EXIF of unknown ownership is read only when there is nothing to confuse.
+
+    Args:
+        boxes: What the file says about its images.
+    """
+    blocks, problems = _scan(_described(*boxes))
+    single, _ = _scan(_described(*boxes, exif=(2,)))
+    alone, _ = _scan(_described(*boxes, others=((1, b"hvc1"),)))
+
+    assert_that(blocks).is_empty()
+    assert_that("; ".join(problems)).contains("nothing says which describes")
+    assert_that(single).is_equal_to((_exif_of(2),))
+    assert_that(alone).is_equal_to((_exif_of(2), _exif_of(4)))

@@ -6,7 +6,8 @@ leads from an EXIF item to the images it describes (ISO/IEC 14496-12, 8.11).
 Only EXIF that describes the primary image is the file's own.
 
 Some writers leave the references out. When no EXIF item has one, or the
-primary image is not known, every EXIF item is kept.
+primary image is not known, a single EXIF item is kept. Several items may
+belong to different images then, so none is read rather than a wrong one.
 """
 
 from __future__ import annotations
@@ -83,14 +84,15 @@ def _describing_primary(
         images: The ids of its images.
 
     Returns:
-        The chosen ids; all when nothing says which image they describe.
+        The chosen ids. When nothing says which image they describe, all if
+        that leaves no doubt, otherwise none.
     """
     described = _described(walk, found.get(b"iref"), exif)
     if not described:
-        return exif
+        return _only_if_certain(walk, exif, images)
     primary = _primary(walk, found.get(b"pitm"))
     if primary is None:
-        return exif
+        return _only_if_certain(walk, exif, images)
     if primary not in images:
         walk.note(f"the pitm box names item {primary}, which is no image of this file")
     own: list[int] = []
@@ -101,6 +103,26 @@ def _describing_primary(
         elif images.isdisjoint(targets):
             walk.note(f"EXIF item {item} describes no image of this file; not read")
     return own
+
+
+def _only_if_certain(walk: BoxWalk, exif: list[int], images: set[int]) -> list[int]:
+    """Keep EXIF items of unknown ownership unless they may be another image's.
+
+    Args:
+        walk: The file; receives the problem.
+        exif: The ids of its EXIF items.
+        images: The ids of its images.
+
+    Returns:
+        All ids when there is one item or at most one image, otherwise none.
+    """
+    if len(exif) == 1 or len(images) <= 1:
+        return exif
+    walk.note(
+        f"{len(exif)} EXIF items, and nothing says which describes the primary"
+        " image; none was read"
+    )
+    return []
 
 
 def _items(walk: BoxWalk, iinf: Box) -> list[_Item]:

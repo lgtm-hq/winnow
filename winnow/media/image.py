@@ -311,7 +311,7 @@ def read_maker_note_tags(path: Path) -> dict[str, str]:
     """
     try:
         with Image.open(path) as image:
-            tags = _maker_note_tags_from_pillow(image)
+            tags = _maker_note_tags_from_pillow(path, image)
     except Exception as exc:  # noqa: BLE001 - codec plugins may raise anything
         logger.debug("Pillow MakerNote read failed for {}: {}", path, exc)
         tags = None
@@ -362,7 +362,10 @@ def _apple_tags(path: Path, blocks: Sequence[TiffBlock]) -> dict[str, str]:
         return {}
 
 
-def _maker_note_tags_from_pillow(image: Image.Image) -> dict[str, str] | None:
+def _maker_note_tags_from_pillow(
+    path: Path,
+    image: Image.Image,
+) -> dict[str, str] | None:
     """Decode the Apple MakerNote from an opened Pillow image's EXIF.
 
     The Apple MakerNote is a 12-byte header (``Apple iOS\\0`` plus a 2-byte
@@ -370,9 +373,10 @@ def _maker_note_tags_from_pillow(image: Image.Image) -> dict[str, str] | None:
     value offsets are relative to the start of the MakerNote blob. Only ASCII
     (type 2) and UNDEFINED (type 7) entries are decoded, as NUL-stripped ASCII
     strings; other types, and UNDEFINED entries holding binary data (such as
-    Apple's bplist payloads), are skipped.
+    Apple's bplist payloads), are skipped. A damaged note is logged as a warning.
 
     Args:
+        path: The file, for the warning.
         image: Opened Pillow image.
 
     Returns:
@@ -389,7 +393,8 @@ def _maker_note_tags_from_pillow(image: Image.Image) -> dict[str, str] | None:
         return None
     try:
         return _parse_apple_maker_note(raw)
-    except Exception:  # noqa: BLE001 - a recognised Apple note never falls back
+    except Exception as exc:  # noqa: BLE001 - an Apple note never falls back
+        logger.warning("EXIF of {} may be incomplete: Apple MakerNote: {}", path, exc)
         return {}
 
 
