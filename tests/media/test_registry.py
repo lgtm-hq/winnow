@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -175,8 +176,11 @@ def test_unknown_extensions_return_none() -> None:
     assert_that(registry.lookup("pdf")).is_none()
 
 
-def test_mime_fallback_can_infer_unregistered_media_extension() -> None:
+def test_mime_fallback_can_infer_unregistered_media_extension(
+    host_mime_files: Callable[..., None],
+) -> None:
     """MIME fallback can classify unregistered image, video, or audio suffixes."""
+    host_mime_files()
     fallback_registry = FormatRegistry(include_defaults=False, use_mime_fallback=True)
     strict_registry = FormatRegistry(
         include_defaults=False,
@@ -187,8 +191,11 @@ def test_mime_fallback_can_infer_unregistered_media_extension() -> None:
     assert_that(strict_registry.lookup("svg")).is_none()
 
 
-def test_lookup_override_ignores_mime_fallback() -> None:
+def test_lookup_override_ignores_mime_fallback(
+    host_mime_files: Callable[..., None],
+) -> None:
     """Override lookup only answers from explicit registrations."""
+    host_mime_files()
     registry = FormatRegistry(include_defaults=False, use_mime_fallback=True)
 
     assert_that(registry.lookup_override("svg")).is_none()

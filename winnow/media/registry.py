@@ -30,6 +30,7 @@ from typing import Final, Self
 
 from winnow.media import _detect
 from winnow.media._extension_table import EXTENSION_MEDIA_TYPES, EXTENSION_TABLE_NAME
+from winnow.media._suffix import name_suffix
 from winnow.models.media import MediaType
 
 DEFAULT_USE_MIME_FALLBACK: Final[bool] = False
@@ -472,7 +473,7 @@ def normalize_extension(extension: str) -> str:
     candidate = candidate.replace("\\", "/")
     has_separator = "/" in candidate
     if has_separator or "." in candidate:
-        suffix = PurePath(candidate).suffix
+        suffix = name_suffix(PurePath(candidate).name)
         if not suffix and has_separator:
             return ""
         candidate = suffix or candidate

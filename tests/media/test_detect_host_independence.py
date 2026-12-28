@@ -620,9 +620,19 @@ def test_winnow_table_outranks_opted_in_host_table(
     )
 
 
-def test_mime_fallback_opt_in_reads_the_real_host_table() -> None:
-    """The opt-in path reaches the host's own table, not only a stub."""
+def test_mime_fallback_opt_in_reads_the_host_files(
+    tmp_path: Path,
+    host_mime_files: Callable[..., None],
+) -> None:
+    """The opt-in path reads the host's MIME files, not only a stub."""
+    mime_file = tmp_path / "mime.types"
+    mime_file.write_text("video/x-winnow-test zzq\n", encoding="utf-8")
+    host_mime_files(mime_file)
     registry = FormatRegistry(include_defaults=False, use_mime_fallback=True)
+
+    assert_that(registry.lookup_with_table("clip.zzq")).is_equal_to(
+        ExtensionLookup(media_type=VIDEO, table="host-mime"),
+    )
 
     assert_that(registry.lookup_with_table("photo.JPG")).is_equal_to(
         ExtensionLookup(media_type=IMAGE, table="host-mime"),
@@ -730,6 +740,27 @@ def test_subclass_lookup_still_types_detection(
             None,
             id="trailing-dot",
         ),
+        pytest.param(
+            "..mkv",
+            FormatRegistry,
+            "suffix=(none)",
+            None,
+            id="two-leading-dots",
+        ),
+        pytest.param(
+            "...mkv",
+            FormatRegistry,
+            "suffix=(none)",
+            None,
+            id="three-leading-dots",
+        ),
+        pytest.param(
+            "..opaque.mkv",
+            FormatRegistry,
+            f"suffix=.mkv table={EXTENSION_TABLE_NAME}",
+            VIDEO,
+            id="leading-dots-and-extension",
+        ),
     ],
 )
 def test_extension_signal_names_table(
@@ -763,6 +794,23 @@ def test_trailing_dot_name_matches_a_name_without_extension(tmp_path: Path) -> N
     assert_that(detect(with_dot).model_dump(exclude=different_files)).is_equal_to(
         detect(without).model_dump(exclude=different_files),
     )
+
+
+@pytest.mark.parametrize("file_name", ["..clip", "...clip", ".clip"])
+def test_leading_dots_do_not_reach_an_override(tmp_path: Path, file_name: str) -> None:
+    """A name that is only dots and a word has no extension to override."""
+    path = tmp_path / file_name
+    path.write_bytes(OPAQUE_BYTES)
+
+    result = detect(path, registry=FormatRegistry(formats={"clip": "video"}))
+
+    assert_that(result.media_type).is_none()
+
+
+@pytest.mark.parametrize("name", ["/library/..mkv", "/library/...mkv"])
+def test_registry_lookup_ignores_leading_dots_in_a_path(name: str) -> None:
+    """A registry lookup by path follows the same rule as detection."""
+    assert_that(FormatRegistry().lookup(name)).is_none()
 
 
 def test_import_does_not_mutate_global_mimetypes() -> None:

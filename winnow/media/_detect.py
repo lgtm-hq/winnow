@@ -116,6 +116,7 @@ from winnow.media._header_checks import is_text
 from winnow.media._matroska import inspect_matroska
 from winnow.media._signatures import HEAD_BYTES, TAIL_BYTES, match_signature
 from winnow.media._signatures import MAX_BYTES_READ as SIGNATURE_BYTES_READ
+from winnow.media._suffix import name_suffix
 from winnow.media._text_formats import text_media_marker
 from winnow.models.evidence import FileSnapshot
 from winnow.models.media import MediaType
@@ -153,7 +154,7 @@ def detect(
         The decision with its signals.
     """
     active = registry if registry is not None else _registry.DEFAULT_FORMAT_REGISTRY
-    suffix = _suffix(path)
+    suffix = name_suffix(path.name)
     named = active.lookup_with_table(suffix)
     extension_type = named.media_type
     extension_signal = TypeSignal(
@@ -208,22 +209,6 @@ def _opened_snapshot(path: Path, handle: BinaryIO) -> FileSnapshot | None:
         return FileSnapshot.from_stat(path, os.fstat(handle.fileno()))
     except OSError:
         return None
-
-
-def _suffix(path: Path) -> str:
-    """Return the file's extension, with a lone trailing dot as none.
-
-    ``Path("name.").suffix`` is ``""`` before Python 3.14 and ``"."`` from
-    3.14 on; both mean the name has no extension.
-
-    Args:
-        path: File being classified.
-
-    Returns:
-        The extension, dot included, or ``""``.
-    """
-    suffix = path.suffix
-    return "" if suffix == "." else suffix
 
 
 def _extension_detail(suffix: str, table: str) -> str:
@@ -288,12 +273,13 @@ def _override(active: _registry.FormatRegistry, path: Path) -> Outcome | None:
     Returns:
         The override's outcome, or ``None`` without one.
     """
-    override = active.lookup_override(path.suffix)
+    suffix = name_suffix(path.name)
+    override = active.lookup_override(suffix)
     if override is None:
         return None
     signal = TypeSignal(
         source="override",
-        detail=f"{DECISION_PREFIX}override suffix={path.suffix.casefold()}",
+        detail=f"{DECISION_PREFIX}override suffix={suffix.casefold()}",
         media_type=override,
     )
     return Outcome(media_type=override, signals=(signal,))
