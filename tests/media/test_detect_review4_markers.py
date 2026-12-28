@@ -577,6 +577,9 @@ def test_xml_playlist_named_svg_is_not_media(tmp_path: Path) -> None:
         _XML + b"just words\n",
         _XML,
         b"<!-- only a comment -->\n",
+        b"<!-- saved page",
+        b'<?xml version="1.0"',
+        b"<!DOCTYPE svg [",
         _filled_prolog(b"<plist version='1.0'>" + b"<a/>" * 50, visible=10),
     ],
     ids=[
@@ -588,6 +591,9 @@ def test_xml_playlist_named_svg_is_not_media(tmp_path: Path) -> None:
         "no-markup",
         "declaration-only",
         "comment-only",
+        "comment-not-closed",
+        "declaration-not-closed",
+        "doctype-not-closed",
         "root-name-at-the-end-of-the-window",
     ],
 )

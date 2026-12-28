@@ -380,7 +380,9 @@ def _svg_root_possible(content: Content) -> bool:
     if not head.startswith((b"<?xml", b"<!--", b"<!DOCTYPE svg"), position):
         return False
     root = skip_xml_prolog(head, instructions=True, doctype=True)
-    return root is None or _svg_prefixed_or_cut(content, root)
+    if root is None:
+        return content.size > len(head)
+    return _svg_prefixed_or_cut(content, root)
 
 
 def _svg_prefixed_or_cut(content: Content, root: int) -> bool:
