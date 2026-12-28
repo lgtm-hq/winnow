@@ -386,7 +386,7 @@ def test_representative_default_answers(
     extension: str,
     expected: MediaType | None,
 ) -> None:
-    """Representative names get the answer main gave on a stable host."""
+    """Representative names get the one answer the table documents."""
     assert_that(media_type_for_extension(extension)).is_equal_to(expected)
 
 

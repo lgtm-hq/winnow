@@ -14,7 +14,8 @@ extension is in the table only under one of these rules:
 
 1. **Stable before.** CPython's built-in table (``mimetypes.MimeTypes``
    with no host files) gives it the same media type in every supported
-   Python, 3.11 to 3.15, or it is one of the registry's own formats
+   Python, 3.11 to 3.15, and no measured host file gives it another
+   media type, or it is one of the registry's own formats
    (``registry.RAW_IMAGE_MIME_TYPES`` and
    ``registry.EXTENSION_ONLY_FORMATS``). It keeps exactly that type, even
    where the type is debatable; changing a stable answer is a separate
