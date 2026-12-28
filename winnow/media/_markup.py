@@ -110,16 +110,8 @@ def _past_doctype(data: bytes, position: int) -> int | None:
     depth = 0
     while index < len(data):
         byte = data[index]
-        if byte in _QUOTES:
-            end = data.find(bytes([byte]), index + 1)
-            if end < 0:
-                return None
-            index = end + 1
-            continue
-        if byte == _TAG_START:
-            after = _past(data, index, b"<!--", b"-->")
-            if after == -1:
-                after = _past(data, index, b"<?", b"?>")
+        if byte in _OPAQUE_START:
+            after = _past_opaque(data, index)
             if after is None:
                 return None
             index = index + 1 if after == -1 else after
@@ -134,10 +126,28 @@ def _past_doctype(data: bytes, position: int) -> int | None:
     return None
 
 
+def _past_opaque(data: bytes, index: int) -> int | None:
+    """Return the position after a literal, comment or instruction at ``index``.
+
+    Args:
+        data: Bytes to scan.
+        index: Position of a quote or ``<``.
+
+    Returns:
+        The position after it, ``-1`` when other markup starts here, or
+        ``None`` when it is not closed.
+    """
+    quote = data[index : index + 1]
+    if quote != b"<":
+        return _past(data, index, quote, quote)
+    after = _past(data, index, b"<!--", b"-->")
+    return _past(data, index, b"<?", b"?>") if after == -1 else after
+
+
 _QUOTES: Final[frozenset[int]] = frozenset(b"\"'")
 _OPEN_SUBSET: Final[int] = ord("[")
 _CLOSE_SUBSET: Final[int] = ord("]")
-_TAG_START: Final[int] = ord("<")
+_OPAQUE_START: Final[frozenset[int]] = _QUOTES | frozenset(b"<")
 _TAG_END: Final[int] = ord(">")
 
 
