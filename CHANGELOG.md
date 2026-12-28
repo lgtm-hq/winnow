@@ -21,6 +21,13 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+## [0.39.5] - 2026-12-28
+
+### Fixed
+
+- **classify**: give a result for an image with damaged EXIF (#593) (6a18ef3)
+- **fs**: remove folders on exFAT with accented names or older Python (#592) (86b11f7)
+
 ## [0.39.4] - 2026-12-28
 
 ### Fixed
