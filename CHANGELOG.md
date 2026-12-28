@@ -21,6 +21,13 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+## [0.39.4] - 2026-12-28
+
+### Fixed
+
+- **media**: bound EXIF reads so a crafted photo cannot hang (#590) (a2c6b60)
+- **media**: reject non-SVG XML and negative-width DIBs as images (#589) (ec1d296)
+
 ## [0.39.3] - 2026-12-28
 
 ### Fixed
