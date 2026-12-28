@@ -21,6 +21,17 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+## [0.39.0] - 2026-12-28
+
+### Added
+
+- **media**: resolve the capture date from evidence with named rules (#486) (1700177)
+
+### Fixed
+
+- **media**: read HEIC EXIF with a bounded reader so a damaged file cannot hang (#565)
+  (4085d90)
+
 ## [0.38.4] - 2026-12-28
 
 ### Fixed
