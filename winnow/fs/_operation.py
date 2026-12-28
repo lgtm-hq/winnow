@@ -21,7 +21,6 @@ from winnow.fs.errors import FileSystemOperationError
 from winnow.fs.operation_log import OperationLog
 from winnow.fs.operations import FileOperation
 
-RollbackStep = Callable[[], None]
 UndoStep = Callable[[RecoveryLedger], None]
 CommitStep = Callable[[], None]
 

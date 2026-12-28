@@ -59,7 +59,6 @@ MAX_GAPS: Final[int] = 8
 
 _BLOCK: Final[int] = 4096
 _SOI: Final[bytes] = b"\xff\xd8"
-_FILL: Final[int] = 0xFF
 _STUFFED: Final[int] = 0x00
 _APP1: Final[int] = 0xE1
 _APP13: Final[int] = 0xED

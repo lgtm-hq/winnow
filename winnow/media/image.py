@@ -32,6 +32,7 @@ from loguru import logger
 from PIL import Image, UnidentifiedImageError
 
 from winnow._image_open import (
+    EXIF_READ_ERRORS,
     ImageReadError,
     open_image_file,
     register_heif_decoder,
@@ -71,13 +72,6 @@ _TIFF_TYPE_ASCII: Final[int] = 2
 _TIFF_TYPE_UNDEFINED: Final[int] = 7
 _TIFF_ENTRY_SIZE: Final[int] = 12
 _TIFF_INLINE_VALUE_SIZE: Final[int] = 4
-_EXIF_READ_ERRORS: Final[tuple[type[Exception], ...]] = (
-    OSError,
-    ValueError,
-    SyntaxError,
-    KeyError,
-    TypeError,
-)
 
 _MODE_BIT_DEPTH: Final[dict[str, int]] = {
     "1": 1,
@@ -324,7 +318,7 @@ def _maker_note_tags_from_pillow(
     """
     try:
         raw = image.getexif().get_ifd(_EXIF_IFD_POINTER).get(_EXIF_TAG_MAKER_NOTE)
-    except _EXIF_READ_ERRORS:
+    except EXIF_READ_ERRORS:
         return None
     if not isinstance(raw, bytes) or not raw.startswith(_APPLE_MAKER_NOTE_SIGNATURE):
         return None
@@ -495,11 +489,11 @@ def _captured_at_from_pillow(image: Image.Image) -> datetime | None:
     """
     try:
         exif = image.getexif()
-    except _EXIF_READ_ERRORS:
+    except EXIF_READ_ERRORS:
         return None
     try:
         original = exif.get_ifd(_EXIF_IFD_POINTER).get(_EXIF_TAG_DATETIME_ORIGINAL)
-    except _EXIF_READ_ERRORS:
+    except EXIF_READ_ERRORS:
         # A malformed ExifIFD must not hide a still-valid IFD0 ``DateTime``.
         original = None
     candidates = (original, exif.get(_EXIF_TAG_DATETIME))
