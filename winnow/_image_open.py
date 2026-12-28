@@ -61,7 +61,8 @@ def _load_heif_decoder() -> str | None:
 
     Pillow asks its handlers in the order they were added. Its own are all added
     first, so that this one only gets what they decline: it would also claim an
-    AVIF that starts with the general ``mif1`` brand.
+    AVIF that starts with the general ``mif1`` brand. A program that registered
+    ``pillow-heif`` itself keeps its own order.
 
     Returns:
         Why the decoder cannot be used, or ``None`` when it is registered.
@@ -72,6 +73,8 @@ def _load_heif_decoder() -> str | None:
         pillow_heif.libheif_info()
         Image.init()
         pillow_heif.register_heif_opener()
+    except MemoryError:
+        raise  # Not cached, so the next image tries again.
     except Exception as exc:
         return repr(exc)
     return None

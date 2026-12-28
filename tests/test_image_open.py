@@ -434,6 +434,27 @@ def test_running_out_of_memory_is_not_a_failed_file(
         entry_point(path)
 
 
+def test_running_out_of_memory_once_does_not_disable_heic(tmp_path: Path) -> None:
+    """A failure that is not the decoder's own is not remembered."""
+    code = """
+import json, sys
+from pathlib import Path
+from PIL import Image
+from winnow.hash import ImageHasher
+path, init = Path(sys.argv[1]) / "sample.heic", Image.init
+def fail():
+    raise MemoryError
+Image.init = fail
+try:
+    ImageHasher().hash_file(path)
+except MemoryError:
+    Image.init = init
+print(json.dumps([len(ImageHasher().hash_file(path).digest)]))
+"""
+
+    assert_that(_run_python(code, cwd=tmp_path)).is_equal_to([16])
+
+
 def test_a_heif_decoder_that_fails_on_use_only_fails_heic(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
