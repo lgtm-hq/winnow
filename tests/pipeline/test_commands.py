@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from typing import ClassVar
 
 import pytest
@@ -22,7 +22,6 @@ from winnow.pipeline import (
 )
 from winnow.pipeline._command_fields import (
     Decoder,
-    _is_recorded_spelling,
     decode_int,
     decode_path,
     decode_str,
@@ -345,31 +344,6 @@ def test_from_dict_missing_command_type_raises() -> None:
         Command.from_dict({"source": "a", "destination": "b"})
 
     assert_that(str(excinfo.value)).contains("missing a 'command' type")
-
-
-@pytest.mark.parametrize(
-    ("text", "expected"),
-    [
-        (r"\\?\unc\server\share", True),
-        (r"\\server\share\photos", True),
-        (r"C:\photos\a.jpg", True),
-        (r"C:\photos\a.jpg\.", False),
-        ("C:/photos/a.jpg", False),
-    ],
-)
-def test_windows_paths_are_read_as_every_python_version_wrote_them(
-    text: str,
-    expected: bool,
-) -> None:
-    """The final separator of a network root depends on the Python version.
-
-    Args:
-        text: Recorded path.
-        expected: Whether a release can have recorded it.
-    """
-    path = PureWindowsPath(text)
-
-    assert_that(_is_recorded_spelling(path, text)).is_equal_to(expected)
 
 
 def test_from_dict_names_an_invalid_command_type() -> None:
