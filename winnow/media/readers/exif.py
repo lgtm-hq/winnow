@@ -15,8 +15,8 @@ How a file is read:
   other images and are not read.
 - ISO-BMFF images (HEIC, HEIF, AVIF) and JPEG XL. When Pillow cannot open
   one, or finds no EXIF in it, winnow's own bounded walk
-  (:func:`~winnow.media.readers._bmff.scan_bmff`) finds the EXIF items. What
-  is damaged or not supported there gives an issue.
+  (:func:`~winnow.media.readers._bmff.scan_bmff`) finds the EXIF items of
+  the primary image. What is damaged or not supported there gives an issue.
 - Blocks. A PNG or WebP is never opened as an image: winnow walks its
   chunks (:func:`~winnow.media.readers._segments.scan_chunks`), so damaged
   pixels cost nothing. A PNG chunk whose checksum is wrong is damage and

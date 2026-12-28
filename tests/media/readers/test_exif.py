@@ -17,7 +17,7 @@ import pytest
 from assertpy import assert_that
 from PIL import Image, ImageFile, TiffImagePlugin
 
-from tests.media.bmff_support import Heic, box, ftyp, looping_heic
+from tests.media.bmff_support import Heic, box, ftyp, looping_heic, two_image_heif
 from winnow.media import detect
 from winnow.media.evidence import collect_evidence
 from winnow.media.image import heif_encoding_supported
@@ -1733,6 +1733,35 @@ def test_exif_reader_reads_jpeg_xl(tmp_path: Path) -> None:
     found = [(o.locator, o.raw) for o in _own(evidence)]
     assert_that(found).is_equal_to([(row[1], row[3]) for row in _EXPECTED_EXIF])
     assert_that(evidence.issues).is_empty()
+
+
+@pytest.mark.skipif(
+    not heif_encoding_supported(),
+    reason="pillow-heif HEIF encoder unavailable",
+)
+@pytest.mark.parametrize("primary", [0, 1])
+def test_exif_reader_gives_the_primary_image_date_on_both_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    primary: int,
+) -> None:
+    """Two dated images in one HEIC are no conflict; the primary one counts."""
+    dates = ("2001:01:01 01:01:01", "2002:02:02 02:02:02")
+    first, second = (_exif(exif_ifd={0x9003: date}).tobytes() for date in dates)
+    path = tmp_path / "a.heic"
+    path.write_bytes(two_image_heif(first, second, primary=primary))
+    pillow = _collect(path)
+
+    def refuse(*_args: object, **_kwargs: object) -> Image.Image:
+        raise OSError("refused")
+
+    monkeypatch.setattr(Image, "open", refuse)
+    fallback = _collect(path)
+
+    for evidence in (pillow, fallback):
+        found = [(o.locator, o.raw) for o in _own(evidence)]
+        assert_that(found).is_equal_to([("ExifIFD:DateTimeOriginal#0", dates[primary])])
+        assert_that([i for i in evidence.issues if i.reader == "exif"]).is_empty()
 
 
 def test_exif_reader_says_when_pillow_missed_a_heic_exif_item(

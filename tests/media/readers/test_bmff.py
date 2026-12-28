@@ -11,15 +11,26 @@ from pathlib import Path
 
 import pytest
 from assertpy import assert_that
+from PIL import Image
 
-from tests.media.bmff_support import Heic, box, ftyp, hdlr, large_box, moov
+from tests.media.bmff_support import (
+    Heic,
+    box,
+    ftyp,
+    hdlr,
+    large_box,
+    moov,
+    two_image_heif,
+)
 from tests.media.detect_support import cpu_seconds
 from tests.script_runner import run_script
+from winnow.media.image import heif_encoding_supported
 from winnow.media.readers._bmff import (
     MAX_BOXES,
     MAX_EXTENTS,
     MAX_ITEMS,
     MAX_PROBLEMS,
+    MAX_REFERENCES,
     is_bmff,
     scan_bmff,
 )
@@ -358,6 +369,258 @@ def test_scan_bmff_bounds_crafted_files(data: bytes, problem: str) -> None:
     assert_that(seconds).is_less_than(2)
 
 
+def _pitm(item: int, version: int = 0) -> bytes:
+    """Build a ``pitm`` box.
+
+    Args:
+        item: The primary item's id.
+        version: 0 for a 16-bit id, 1 for a 32-bit one.
+
+    Returns:
+        The encoded box.
+    """
+    return box(
+        b"pitm", struct.pack(">IH" if not version else ">II", version << 24, item)
+    )
+
+
+def _iref(
+    *references: tuple[bytes, int, tuple[int, ...]],
+    version: int = 0,
+) -> bytes:
+    """Build an ``iref`` box.
+
+    Args:
+        references: The type, source and targets of each reference.
+        version: 0 for 16-bit ids, 1 for 32-bit ones.
+
+    Returns:
+        The encoded box.
+    """
+    code = "I" if version else "H"
+    return box(
+        b"iref",
+        struct.pack(">I", version << 24)
+        + b"".join(
+            box(kind, struct.pack(f">{code}H{len(to)}{code}", source, len(to), *to))
+            for kind, source, to in references
+        ),
+    )
+
+
+def _exif_of(item: int) -> bytes:
+    """Return the EXIF block that :func:`_described` stores in an item.
+
+    Args:
+        item: The item's id.
+
+    Returns:
+        The block.
+    """
+    return _TIFF + bytes([item])
+
+
+def _described(
+    *boxes: bytes,
+    exif: tuple[int, ...] = (2, 4),
+    others: tuple[tuple[int, bytes], ...] = ((1, b"hvc1"), (3, b"hvc1")),
+) -> bytes:
+    """Build a HEIC whose EXIF items each hold a block of their own.
+
+    Args:
+        boxes: Further children of ``meta``.
+        exif: Ids of the EXIF items.
+        others: Id and type of every other item.
+
+    Returns:
+        The file.
+    """
+    entries = [_infe(item, kind=kind) for item, kind in others]
+    entries += [_infe(item) for item in exif]
+    stored = [bytes(4) + _exif_of(item) for item in exif]
+    size = len(stored[0])
+    places = b"".join(
+        struct.pack(">HHHHII", item, 1, 0, 1, number * size, size)
+        for number, item in enumerate(exif)
+    )
+    return _file(
+        _iinf(*entries),
+        _iloc(len(exif), places, version=1),
+        box(b"idat", b"".join(stored)),
+        *boxes,
+    )
+
+
+_BOTH = ((b"cdsc", 2, (1,)), (b"cdsc", 4, (3,)))
+
+
+@pytest.mark.parametrize("version", [0, 1])
+@pytest.mark.parametrize(
+    ("primary", "references", "expected"),
+    [
+        (1, _BOTH, (2,)),
+        (3, _BOTH, (4,)),
+        (3, ((b"cdsc", 2, (1, 3)), (b"cdsc", 4, (1,))), (2,)),
+        (3, ((b"cdsc", 2, (1,)), (b"cdsc", 4, (1,))), ()),
+        (3, ((b"cdsc", 2, (3,)), (b"cdsc", 4, (3,))), (2, 4)),
+        (3, ((b"cdsc", 2, (1,)), (b"cdsc", 2, (3,)), (b"cdsc", 4, (1,))), (2,)),
+        (3, ((b"thmb", 1, (3,)),), (2, 4)),
+        (3, (), (2, 4)),
+    ],
+    ids=[
+        "first_is_primary",
+        "second_is_primary",
+        "one_describes_both",
+        "only_the_other_image",
+        "both_describe_the_primary",
+        "two_references",
+        "no_exif_reference",
+        "no_reference",
+    ],
+)
+def test_scan_bmff_keeps_only_the_exif_of_the_primary_image(
+    version: int,
+    primary: int,
+    references: tuple[tuple[bytes, int, tuple[int, ...]], ...],
+    expected: tuple[int, ...],
+) -> None:
+    """EXIF of another image is not the file's, and a sound file has no problem."""
+    data = _described(_pitm(primary, version), _iref(*references, version=version))
+
+    blocks = tuple(_exif_of(item) for item in expected)
+    assert_that(_scan(data)).is_equal_to((blocks, ()))
+
+
+def test_scan_bmff_keeps_the_exif_of_a_tiled_phone_picture() -> None:
+    """A grid of tiles with a thumbnail and a depth map keeps its one EXIF item."""
+    tiles = tuple(range(1, 49))
+    kinds = ((49, b"grid"), (50, b"hvc1"), (51, b"hvc1"), (53, b"mime"))
+    data = _described(
+        _pitm(49),
+        _iref(
+            (b"dimg", 49, tiles),
+            (b"thmb", 50, (49,)),
+            (b"auxl", 51, (49,)),
+            (b"cdsc", 52, (49,)),
+            (b"cdsc", 53, (51,)),
+        ),
+        exif=(52,),
+        others=(*((tile, b"hvc1") for tile in tiles), *kinds),
+    )
+
+    assert_that(_scan(data)).is_equal_to(((_exif_of(52),), ()))
+
+
+def test_scan_bmff_is_silent_about_unread_exif_of_another_image() -> None:
+    """How another image's EXIF is stored is no problem of this file."""
+    protected = box(b"infe", struct.pack(">IHH", 2 << 24, 2, 1) + b"Exif\0")
+    data = _file(
+        _iinf(_infe(1, kind=b"hvc1"), protected, _infe(3, kind=b"hvc1")),
+        _pitm(3),
+        _iref((b"cdsc", 2, (1,))),
+    )
+
+    assert_that(_scan(data)).is_equal_to(((), ()))
+
+
+@pytest.mark.parametrize(
+    ("boxes", "expected", "problem"),
+    [
+        ((_pitm(9), _iref(*_BOTH)), (), "names item 9, which is no image"),
+        ((_pitm(4), _iref(*_BOTH)), (), "names item 4, which is no image"),
+        (
+            (_pitm(3), _iref((b"cdsc", 2, (1,)), (b"cdsc", 4, (9,)))),
+            (),
+            "EXIF item 4 describes no image of this file",
+        ),
+        (
+            (_pitm(1), _iref((b"cdsc", 2, (1,)))),
+            (2,),
+            "EXIF item 4 describes no image of this file",
+        ),
+        ((_iref(*_BOTH),), (2, 4), "no pitm box"),
+        ((box(b"pitm", b"\0\0\0\0\0"), _iref(*_BOTH)), (2, 4), "pitm box is cut"),
+        ((box(b"pitm", b"\2" + bytes(9)), _iref(*_BOTH)), (2, 4), "pitm version 2"),
+        ((_pitm(1), box(b"iref", b"\2\0\0\0")), (2, 4), "iref version 2"),
+        ((_pitm(1), box(b"iref", b"\0")), (2, 4), "iref box is cut short"),
+        (
+            (_pitm(1), box(b"iref", bytes(4) + box(b"cdsc", b"\0\2\0"))),
+            (2, 4),
+            "cut short",
+        ),
+        (
+            (_pitm(1), box(b"iref", bytes(4) + box(b"cdsc", b"\0\2\0\2\0\1"))),
+            (2,),
+            "EXIF item 2 is cut short",
+        ),
+        ((_pitm(1), _iref(*_BOTH), _iref(*_BOTH)), (2,), "a second b'iref' box"),
+        ((_pitm(1), _pitm(3), _iref(*_BOTH)), (2,), "a second b'pitm' box"),
+    ],
+    ids=[
+        "primary_missing",
+        "primary_is_exif",
+        "image_missing",
+        "exif_without_reference",
+        "no_pitm",
+        "pitm_cut",
+        "pitm_version",
+        "iref_version",
+        "iref_cut",
+        "reference_cut",
+        "targets_cut",
+        "second_iref",
+        "second_pitm",
+    ],
+)
+def test_scan_bmff_names_damage_that_hides_whose_exif_it_is(
+    boxes: tuple[bytes, ...],
+    expected: tuple[int, ...],
+    problem: str,
+) -> None:
+    """EXIF whose image is not known is never chosen or dropped silently."""
+    blocks, problems = _scan(_described(*boxes))
+
+    assert_that(blocks).is_equal_to(tuple(_exif_of(item) for item in expected))
+    assert_that("; ".join(problems)).contains(problem)
+
+
+def test_scan_bmff_limits_the_references_it_reads() -> None:
+    """Repeated references to many images cost little and are reported."""
+    many = (b"cdsc", 2, (1,) * 65535)
+    data = _described(_pitm(1), _iref(many, many, many, version=1))
+
+    (blocks, problems), seconds = cpu_seconds(lambda: _scan(data))
+
+    assert_that(blocks).is_equal_to((_exif_of(2),))
+    assert_that("; ".join(problems)).contains(f"more than {MAX_REFERENCES} images")
+    assert_that(seconds).is_less_than(2)
+
+
+def test_scan_bmff_reports_a_second_meta_box() -> None:
+    """EXIF in a second ``meta`` box is not lost without a word."""
+    first = _file(_iinf(_infe(kind=b"hvc1")))
+    second = _HEIC.build()[len(ftyp("heic", ("mif1", "heic"))) :]
+
+    assert_that(_scan(first + box(b"mdat", b"\0" * 9) + second)).is_equal_to(
+        ((), ("a second b'meta' box was not read",)),
+    )
+
+
+@pytest.mark.parametrize(
+    ("first", "problems"),
+    [(_HEIC.build(), 0), (_file(_iinf(_infe(kind=b"hvc1"))), 1)],
+    ids=["exif_found", "no_exif_found"],
+)
+def test_scan_bmff_names_an_unreadable_rest_only_when_exif_may_be_in_it(
+    first: bytes,
+    problems: int,
+) -> None:
+    """Bytes a phone adds after the last box are no damage to EXIF found before."""
+    _, found = _scan(first + b"\0\0\0\x07tail")
+
+    assert_that(found).is_length(problems)
+
+
 @pytest.mark.parametrize("brand", ["heic", "avif", "mif1", "crx ", "qt  "])
 def test_is_bmff_does_not_depend_on_the_brand(brand: str) -> None:
     """Any file that opens with a box is recognised, whatever it holds."""
@@ -383,15 +646,41 @@ def test_is_bmff_rejects_other_files(head: bytes) -> None:
 
 
 @pytest.mark.parametrize("seed", [1, 2, 3, 4])
+@pytest.mark.parametrize(
+    "pictures",
+    [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(
+                not heif_encoding_supported(),
+                reason="pillow-heif HEIF encoder unavailable",
+            ),
+        ),
+    ],
+    ids=["exif_only", "two_pictures"],
+)
 def test_ten_thousand_damaged_heic_files_all_finish(
     tmp_path: Path,
+    pictures: bool,
     seed: int,
 ) -> None:
-    """2,500 damaged files per seed are read through every path in time."""
+    """2,500 damaged files per seed are read through every path in time.
+
+    They start from a file without a picture, which Pillow rejects, and from
+    one with two pictures, which it opens.
+    """
     from tests.media.readers.test_exif import _rich_exif
 
-    tiff = _rich_exif().tobytes().removeprefix(b"Exif\0\0")
-    (tmp_path / "item.bin").write_bytes(b"\0\0\0\x06Exif\0\0" + tiff)
+    exif = _rich_exif().tobytes()
+    healthy = tmp_path / "healthy.heic"
+    if pictures:
+        healthy.write_bytes(two_image_heif(exif, exif, primary=1))
+        with Image.open(healthy) as image:
+            assert_that(image.size).is_equal_to((80, 48))
+    else:
+        tiff = exif.removeprefix(b"Exif\0\0")
+        healthy.write_bytes(Heic(b"\0\0\0\x06Exif\0\0" + tiff).build())
     module = "tests.media.readers.read_damaged_heic"
 
     result = run_script(

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import io
 import random
 import struct
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+
+from PIL import Image
 
 from winnow.media._detect import CANON_UUID, TRACK_BOX
 
@@ -292,6 +295,29 @@ def looping_heic(item: bytes) -> bytes:
     return data[:at] + struct.pack(">I", 1) + data[at + 4 :]
 
 
+def two_image_heif(first: bytes, second: bytes, *, primary: int) -> bytes:
+    """Encode a real HEIF with two images, each with its own EXIF.
+
+    The first is 64x64 pixels, the second 80x48. Needs pillow-heif's encoder.
+
+    Args:
+        first: EXIF of the first image.
+        second: EXIF of the second image.
+        primary: Position of the primary image, 0 or 1.
+
+    Returns:
+        The file.
+    """
+    import pillow_heif
+
+    heif = pillow_heif.from_pillow(Image.new("RGB", (64, 64), "red"))
+    heif.add_from_pillow(Image.new("RGB", (80, 48), "blue"))
+    heif[0].info["exif"], heif[1].info["exif"] = first, second
+    data = io.BytesIO()
+    heif.save(data, primary_index=primary, quality=50)
+    return data.getvalue()
+
+
 def damaged(data: bytes, count: int, seed: int) -> Iterator[bytes]:
     """Damage a file in many ways: changed bytes, box sizes and cuts.
 
@@ -305,7 +331,8 @@ def damaged(data: bytes, count: int, seed: int) -> Iterator[bytes]:
     """
     rng = random.Random(seed)  # nosec B311 - repeatable test data, not a secret
     kinds = (b"ftyp", b"meta", b"hdlr", b"iinf", b"infe", b"iloc", b"mdat", b"Exif")
-    sizes = [data.index(kind) - 4 for kind in kinds]
+    linked = [kind for kind in (b"pitm", b"iref", b"cdsc") if kind in data]
+    sizes = [data.index(kind) - 4 for kind in (*kinds, *linked)]
     for _ in range(count):
         copy = bytearray(data)
         for _ in range(rng.randint(1, 4)):

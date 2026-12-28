@@ -11,7 +11,7 @@ from pathlib import Path
 
 from loguru import logger
 
-from tests.media.bmff_support import Heic, damaged
+from tests.media.bmff_support import damaged
 from winnow.media import detect
 from winnow.media.image import read_exif, read_maker_note_tags
 from winnow.media.readers import ExifReader
@@ -22,12 +22,12 @@ def main(directory: Path, count: int, seed: int) -> None:
     """Read each damaged file through every path and print how many were read.
 
     Args:
-        directory: Holds ``item.bin``, the healthy EXIF item; files go here.
+        directory: Holds ``healthy.heic``; files go here.
         count: How many damaged files to read.
         seed: Seed of the damage.
     """
     logger.remove()
-    healthy = Heic((directory / "item.bin").read_bytes()).build()
+    healthy = (directory / "healthy.heic").read_bytes()
     path = directory / f"damaged-{seed}.heic"
     path.write_bytes(healthy)
     detection = detect(path).model_copy(update={"media_type": MediaType.IMAGE})

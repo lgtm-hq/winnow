@@ -201,8 +201,8 @@ def read_exif(path: Path) -> dict[str, str]:
     callers can treat missing EXIF as a normal, expected outcome.
 
     HEIC, AVIF and JPEG XL: the tags exifread knows by name in IFD0, the ExifIFD
-    and the GPS directory of the first EXIF item, found by winnow's bounded
-    reader. EXIF that is damaged there is logged as a warning.
+    and the GPS directory of the primary image's first EXIF item, found by
+    winnow's bounded reader. EXIF that is damaged there is logged as a warning.
 
     Args:
         path: Filesystem path to the image.
@@ -324,7 +324,7 @@ def read_maker_note_tags(path: Path) -> dict[str, str]:
     try:
         blocks = _bmff_blocks(path, (("ExifIFD", _EXIF_TAG_MAKER_NOTE),))
         if blocks is not None:
-            return _apple_tags(blocks)
+            return _apple_tags(path, blocks)
         with path.open("rb") as handle:
             raw = exifread.process_file(handle, details=True)
     except Exception as exc:  # noqa: BLE001 - exifread may raise struct.error etc.
@@ -338,21 +338,28 @@ def read_maker_note_tags(path: Path) -> dict[str, str]:
     }
 
 
-def _apple_tags(blocks: Sequence[TiffBlock]) -> dict[str, str]:
+def _apple_tags(path: Path, blocks: Sequence[TiffBlock]) -> dict[str, str]:
     """Decode the first Apple MakerNote of a file's EXIF blocks.
 
+    Logs a warning when it is damaged.
+
     Args:
+        path: The file, for the warning.
         blocks: The blocks.
 
     Returns:
-        Its tags; empty when no block holds one.
+        Its tags; empty when no block holds one or it is damaged.
     """
     decoded = (
         decode_apple_maker_note(value.data)
         for block in blocks
         for _, value in block.copies("ExifIFD", _EXIF_TAG_MAKER_NOTE)
     )
-    return next((tags for tags in decoded if tags is not None), {})
+    try:
+        return next((tags for tags in decoded if tags is not None), {})
+    except (ValueError, struct.error) as exc:
+        logger.warning("EXIF of {} may be incomplete: Apple MakerNote: {}", path, exc)
+        return {}
 
 
 def _maker_note_tags_from_pillow(image: Image.Image) -> dict[str, str] | None:
