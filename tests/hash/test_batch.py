@@ -34,6 +34,24 @@ class _CountingHasher:
         self.calls = 0
 
     @property
+    def algorithm(self) -> HashAlgorithm:
+        """Declare the algorithm of the returned hashes.
+
+        Returns:
+            The algorithm ``hash_file`` uses.
+        """
+        return HashAlgorithm.PHASH
+
+    @property
+    def hash_size(self) -> int:
+        """Declare the size of the returned hashes.
+
+        Returns:
+            The hash size ``hash_file`` uses.
+        """
+        return 8
+
+    @property
     def cache_algorithm(self) -> str:
         """Return a stable fake identity.
 
@@ -71,7 +89,11 @@ class _CountingHasher:
         """
         self.calls += 1
         digest = f"{abs(hash(path.name)) & 0xFFFFFFFFFFFFFFFF:016x}"
-        return PerceptualHash(algorithm=HashAlgorithm.PHASH, hash_size=8, digest=digest)
+        return PerceptualHash(
+            algorithm=self.algorithm,
+            hash_size=self.hash_size,
+            digest=digest,
+        )
 
 
 def _write_image(path: Path, colour: str) -> Path:

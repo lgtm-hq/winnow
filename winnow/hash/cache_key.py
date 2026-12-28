@@ -1,4 +1,8 @@
-"""Content-addressable cache key for perceptual hashes."""
+"""Cache key naming the file state a perceptual hash was made from.
+
+The key is built from ``stat`` fields. It is a freshness check, not proof of
+content: see :mod:`winnow.hash.cache` for the changes it cannot notice.
+"""
 
 from __future__ import annotations
 
@@ -7,28 +11,43 @@ from pathlib import Path
 from typing import Self
 
 from winnow.exceptions import CacheError
+from winnow.models.evidence import FileSnapshot, snapshot_fingerprint
 
 
 @dataclass(frozen=True, slots=True)
 class CacheKey:
-    """Identity of a cached perceptual hash.
+    """File state and hasher that a cached perceptual hash belongs to.
 
-    A cache entry is valid only while the file at ``path`` retains the recorded
-    ``mtime`` and ``size``; any change to either invalidates the entry.
-    :meth:`from_file` stores an absolute, resolved path so cache identity is
-    stable regardless of the working directory in effect at lookup time.
+    A cache entry is served only while everything recorded here is unchanged.
+    :meth:`from_file` stores an absolute, resolved path so a key does not depend
+    on the working directory in effect at lookup time.
+
+    Equal keys mean that the file looks unchanged, never that its content is
+    proven to be the same.
 
     Args:
         path: Filesystem path of the hashed media file.
         mtime: Modification time of the file, in seconds since the epoch.
         size: Size of the file in bytes.
         algorithm: Hasher identity string, e.g. ``ImageHasher.cache_algorithm``.
+        snapshot: Everything ``stat`` says about the file's state. A key without
+            it never hits, and an entry stored under one is never served.
     """
 
     path: Path
     mtime: float
     size: int
     algorithm: str
+    snapshot: FileSnapshot | None = None
+
+    @property
+    def fingerprint(self) -> str | None:
+        """Digest of the whole snapshot, as stored beside the hash.
+
+        Returns:
+            Fingerprint of :attr:`snapshot`, or ``None`` without a snapshot.
+        """
+        return snapshot_fingerprint(self.snapshot)
 
     @classmethod
     def from_file(
@@ -49,7 +68,7 @@ class CacheKey:
                 ``ImageHasher.cache_algorithm``.
 
         Returns:
-            A cache key populated with the file's current mtime and size.
+            A cache key populated with the file's current state.
 
         Raises:
             CacheError: If the file metadata cannot be read.
@@ -68,4 +87,5 @@ class CacheKey:
             mtime=stat.st_mtime,
             size=stat.st_size,
             algorithm=algorithm,
+            snapshot=FileSnapshot.from_stat(resolved, stat),
         )

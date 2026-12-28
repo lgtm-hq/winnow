@@ -1,8 +1,36 @@
-"""SQLite-backed content-addressable perceptual-hash cache.
+"""SQLite cache of perceptual hashes, checked for freshness by file metadata.
 
-The cache maps ``(path, mtime, size, algorithm)`` keys to perceptual hash
-digests. Entries are invalidated automatically when a file's modification time
-or size changes, and stale rows for deleted files can be pruned on demand.
+A row belongs to one path and one hasher. It is served only while the path, size,
+modification time, change time, device, inode and (where Python reports it in
+nanoseconds) creation time of the file are all what they were when it was hashed.
+A row written before these were recorded is a miss and is replaced when the file is
+hashed again. Stale rows for deleted files can be pruned on demand.
+
+**A hit never authorizes a destructive action.** It says that the file looks
+unchanged, not that its content is proven, and a perceptual hash does not identify
+content in the first place. Before a file is moved, replaced or deleted because it
+equals another one, the bytes of both have to be read and compared at that moment,
+whether or not their hashes came from here.
+
+What a lookup cannot notice, provided size and modification time are also as before:
+
+- **Change time that did not move.** Linux and macOS set it on every write and give
+  programs no call to choose it, but it moves in steps: a few milliseconds on some
+  Linux kernels, one or two seconds on some older file systems. A second write in
+  the same step, or one made after the clock was set back to the same moment, looks
+  like no write.
+- **No change time.** FAT and exFAT do not store one, and some network shares do not
+  pass on the real one. On Windows Python reports the creation time in its place. An
+  edit in place that restores the modification time goes unnoticed there. Replacing
+  the file is noticed where that gives it another inode or creation time.
+- **Late or bypassed metadata.** A write through a memory map or by another computer
+  on a network share may show up in the metadata later, and a write to the disk
+  beneath the file system never does.
+
+A missing creation time is recorded as missing, so it never causes a miss. The other
+way round, some harmless events do: changing permissions, tags or hard links moves
+the change time, and mounting a volume again may give it another device number or, on
+some network shares, its files other inodes. These files are hashed once more.
 
 On-disk databases are opened in write-ahead-logging (WAL) mode so the shared
 default database (``cache.db`` under the :class:`CacheSettings` default
@@ -60,11 +88,13 @@ class HashCache:
     def get(self, key: CacheKey) -> str | None:
         """Look up the digest stored for a key, if the entry is still valid.
 
-        A lookup misses when no row exists or when the stored ``mtime`` or
-        ``size`` differ from the key, which reflects an invalidated entry.
+        A lookup misses when no row exists, when anything recorded about the
+        file differs from the key, and when either has no snapshot. A digest is
+        returned as it was stored; whether it suits the hasher is for the caller
+        to check, as :func:`~winnow.hash.batch.hash_media_files` does.
 
         Args:
-            key: Cache key identifying the file, metadata, and algorithm.
+            key: Cache key naming the file state and the algorithm.
 
         Returns:
             The stored digest, or ``None`` on a miss.
@@ -84,8 +114,8 @@ class HashCache:
 
         Rows are fetched with batched ``SELECT ... WHERE path IN (...)`` queries
         (one per chunk of paths) rather than one query per key, then matched in
-        memory on the full ``(path, algorithm, mtime, size)`` identity so
-        invalidation semantics stay identical to :meth:`get`.
+        memory on everything :meth:`get` compares, so both miss in the same
+        cases.
 
         Args:
             keys: Cache keys to resolve.
@@ -107,13 +137,17 @@ class HashCache:
         )
         results: dict[CacheKey, str] = {}
         for key in key_list:
-            row: _db.StoredRow = (
-                str(key.path),
-                str(key.algorithm),
-                key.mtime,
-                key.size,
-            )
-            digest = stored.get(row)
+            fingerprint = key.fingerprint
+            digest: str | None = None
+            if fingerprint is not None:
+                row: _db.StoredRow = (
+                    str(key.path),
+                    str(key.algorithm),
+                    key.mtime,
+                    key.size,
+                    fingerprint,
+                )
+                digest = stored.get(row)
             if digest is None:
                 self._misses += 1
             else:
@@ -129,7 +163,7 @@ class HashCache:
         metadata.
 
         Args:
-            key: Cache key identifying the file, metadata, and algorithm.
+            key: Cache key naming the file state and the algorithm.
             digest: Perceptual hash digest to persist.
 
         Raises:
@@ -153,6 +187,7 @@ class HashCache:
                 entry.key.mtime,
                 entry.key.size,
                 entry.digest,
+                entry.key.fingerprint,
             )
             for entry in entries
         ]
@@ -162,8 +197,8 @@ class HashCache:
             with self._connection:
                 self._connection.executemany(
                     "INSERT OR REPLACE INTO hash_cache "
-                    "(path, algorithm, mtime, size, hash) "
-                    "VALUES (?, ?, ?, ?, ?)",
+                    "(path, algorithm, mtime, size, hash, snapshot_fingerprint) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
                     rows,
                 )
         except sqlite3.Error as exc:
