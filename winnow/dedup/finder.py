@@ -3,7 +3,8 @@
 Groups media files whose perceptual hashes fall within a configurable Hamming
 distance threshold. Grouping uses union-find so that transitively similar files
 (``a ~ b`` and ``b ~ c``) collapse into a single :class:`DuplicateGroup` even when
-``a`` and ``c`` are not directly within threshold.
+``a`` and ``c`` are not directly within threshold, without inventing an ``a ~ c``
+edge.
 
 Hashes are only compared when they agree on media type, bit length, algorithm and
 hash profile. Files that differ in any of these are kept apart, never rejected, so
@@ -14,21 +15,18 @@ Files without a hash profile likewise compare only with each other.
 A match says that two perceptual hashes are close, even at distance zero. It does
 not say that the files hold the same bytes or the same picture.
 
-Near-match candidates are generated with a pigeonhole band index rather than
-all-pairs comparison: each hash is split into ``threshold + 1`` bit bands, and
-two hashes within the threshold must agree exactly on at least one band, so only
-hashes sharing a band bucket are ever compared. For realistic libraries — where
-most hashes are unique — this keeps grouping near-linear instead of quadratic in
-the number of distinct hashes.
+Candidate pairs are streamed in bounded batches with a generalized pigeonhole band
+index (no global ``seen`` set), keeping equal-hash and near-hash buckets lazy.
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, replace
+from itertools import combinations, product
 from pathlib import Path
-from typing import NamedTuple, Self
+from typing import Final, NamedTuple, Self
 
 from winnow.dedup._band_index import candidate_pairs
 from winnow.dedup._union_find import UnionFind
@@ -39,6 +37,9 @@ from winnow.models.config import DEFAULT_HASH_DISTANCE_THRESHOLD, WinnowConfig
 from winnow.models.duplicates import DuplicateGroup, DuplicatePair
 from winnow.models.enums import HashAlgorithm
 from winnow.models.media import MediaType
+
+DEFAULT_CANDIDATE_BATCH_SIZE: Final[int] = 1024
+"""Default maximum number of pairs emitted per candidate batch."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +62,25 @@ class HashedFile:
     media_type: MediaType
     hash_profile_id: str | None = None
     hash_profile_version: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CandidatePair:
+    """One proposed file pair within the hash threshold; carries no tier."""
+
+    path_a: Path
+    path_b: Path
+    media_type: MediaType
+    distance: int
+    bit_length: int
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateBatch:
+    """One bounded batch of candidate and cap-overflow (untested) pairs."""
+
+    candidates: tuple[CandidatePair, ...]
+    untested: tuple[CandidatePair, ...] = ()
 
 
 class _PartitionKey(NamedTuple):
@@ -131,6 +151,56 @@ class DuplicateFinder:
         )
         return cls(threshold=threshold)
 
+    def iter_candidate_batches(
+        self,
+        files: Iterable[HashedFile],
+        *,
+        assume_algorithm: HashAlgorithm | str | None = None,
+        batch_size: int = DEFAULT_CANDIDATE_BATCH_SIZE,
+        max_candidates_per_file: int | None = None,
+    ) -> Iterator[CandidateBatch]:
+        """Stream equal-hash and near-hash file pairs in bounded batches.
+
+        Args:
+            files: Media files paired with their perceptual hashes.
+            assume_algorithm: Algorithm declared for bare digests, if any.
+            batch_size: Maximum total pairs per yielded batch.
+            max_candidates_per_file: Optional inclusive per-file candidate cap;
+                overflow pairs are emitted in ``batch.untested``.
+
+        Yields:
+            Bounded :class:`CandidateBatch` chunks.
+
+        Raises:
+            DuplicateError: On invalid options, duplicate paths, or bad hashes.
+        """
+        if batch_size < 1:
+            raise DuplicateError(
+                "candidate batch_size must be at least 1",
+                operation="DuplicateFinder.iter_candidate_batches",
+                details={"batch_size": batch_size},
+            )
+        if max_candidates_per_file is not None and max_candidates_per_file < 1:
+            raise DuplicateError(
+                "max_candidates_per_file must be at least 1",
+                operation="DuplicateFinder.iter_candidate_batches",
+                details={"max_candidates_per_file": max_candidates_per_file},
+            )
+        items, decoded, partitions = self._prepare(
+            files,
+            assume_algorithm=assume_algorithm,
+        )
+        paths = [item.path for item in items]
+        for key in sorted(partitions, key=_partition_sort_key):
+            yield from self._stream_partition(
+                paths=paths,
+                decoded=decoded,
+                key=key,
+                indices=partitions[key],
+                batch_size=batch_size,
+                cap=max_candidates_per_file,
+            )
+
     def find(
         self,
         files: Iterable[HashedFile],
@@ -138,6 +208,9 @@ class DuplicateFinder:
         assume_algorithm: HashAlgorithm | str | None = None,
     ) -> list[DuplicateGroup]:
         """Group similar files into duplicate groups sorted by size.
+
+        A group's pairs are the links that joined it, not every close pair in it;
+        :meth:`iter_candidate_batches` gives those.
 
         Args:
             files: Media files paired with their perceptual hashes.
@@ -155,21 +228,20 @@ class DuplicateFinder:
             DuplicateError: If a hash cannot be parsed, a path appears twice or
                 ``assume_algorithm`` is not a perceptual hash algorithm.
         """
-        _validate_assumed_algorithm(assume_algorithm)
-        items = list(files)
-        self._reject_duplicate_paths(items)
-        decoded = self._decode(items, assume_algorithm=assume_algorithm)
-        partitions = _partition(items=items, decoded=decoded)
+        items, decoded, partitions = self._prepare(
+            files,
+            assume_algorithm=assume_algorithm,
+        )
 
         groups: list[DuplicateGroup] = []
-        for key, indices in partitions.items():
+        for key in sorted(partitions, key=_partition_sort_key):
             groups.extend(
                 self._group_partition(
                     items=items,
                     decoded=decoded,
                     media_type=key.media_type,
                     bit_length=key.bit_length,
-                    indices=indices,
+                    indices=partitions[key],
                 ),
             )
 
@@ -177,6 +249,23 @@ class DuplicateFinder:
         for number, group in enumerate(groups, start=1):
             group.group_number = number
         return groups
+
+    def _prepare(
+        self,
+        files: Iterable[HashedFile],
+        *,
+        assume_algorithm: HashAlgorithm | str | None,
+    ) -> tuple[
+        list[HashedFile],
+        list[DecodedDigest],
+        dict[_PartitionKey, list[int]],
+    ]:
+        """Validate, sort by path, decode and partition input files."""
+        _validate_assumed_algorithm(assume_algorithm)
+        items = sorted(files, key=lambda item: item.path)
+        self._reject_duplicate_paths(items)
+        decoded = self._decode(items, assume_algorithm=assume_algorithm)
+        return items, decoded, _partition(items=items, decoded=decoded)
 
     def _decode(
         self,
@@ -210,6 +299,92 @@ class DuplicateFinder:
                 digest = replace(digest, algorithm=str(assume_algorithm))
             decoded.append(digest)
         return decoded
+
+    def _iter_partition_edges(
+        self,
+        *,
+        decoded: list[DecodedDigest],
+        bit_length: int,
+        indices: list[int],
+        closest_first: bool = False,
+    ) -> Iterator[tuple[int, int, int]]:
+        """Yield canonical ``(left, right, distance)`` pairs lazily.
+
+        Args:
+            decoded: Decoded hashes by file index.
+            bit_length: Bit length shared by the partition.
+            indices: File indices of the partition.
+            closest_first: Search once per distance, so that a cap keeps the closest
+                pairs. Sorting them instead would hold every pair in memory.
+
+        Yields:
+            Each pair once, equal hashes first, in an order that depends only on the
+            files.
+        """
+        buckets = _build_buckets(decoded=decoded, indices=indices)
+        ordered = sorted(buckets)
+        for value in ordered:
+            for left, right in combinations(buckets[value], 2):
+                yield (left, right, 0)
+        largest = min(self.threshold, bit_length)
+        for limit in range(1, largest + 1) if closest_first else (largest,):
+            for val_a, val_b in candidate_pairs(
+                values=ordered,
+                bit_length=bit_length,
+                threshold=limit,
+            ):
+                distance = (val_a ^ val_b).bit_count()
+                if closest_first and distance < limit:
+                    continue  # Given in an earlier round.
+                for left, right in product(buckets[val_a], buckets[val_b]):
+                    yield (min(left, right), max(left, right), distance)
+
+    def _stream_partition(
+        self,
+        *,
+        paths: list[Path],
+        decoded: list[DecodedDigest],
+        key: _PartitionKey,
+        indices: list[int],
+        batch_size: int,
+        cap: int | None,
+    ) -> Iterator[CandidateBatch]:
+        """Yield bounded batches for one partition while tracking per-file caps."""
+        counts = [0] * len(paths) if cap is not None else None
+        kept: list[CandidatePair] = []
+        untested: list[CandidatePair] = []
+        media_type = key.media_type
+        bit_length = key.bit_length
+        for left, right, distance in self._iter_partition_edges(
+            decoded=decoded,
+            bit_length=bit_length,
+            indices=indices,
+            closest_first=cap is not None,
+        ):
+            pair = CandidatePair(
+                path_a=paths[left],
+                path_b=paths[right],
+                media_type=media_type,
+                distance=distance,
+                bit_length=bit_length,
+            )
+            if (
+                cap is not None
+                and counts is not None
+                and (counts[left] >= cap or counts[right] >= cap)
+            ):
+                untested.append(pair)
+            else:
+                if counts is not None:
+                    counts[left] += 1
+                    counts[right] += 1
+                kept.append(pair)
+            if len(kept) + len(untested) >= batch_size:
+                yield CandidateBatch(candidates=tuple(kept), untested=tuple(untested))
+                kept.clear()
+                untested.clear()
+        if kept or untested:
+            yield CandidateBatch(candidates=tuple(kept), untested=tuple(untested))
 
     def _group_partition(
         self,
@@ -274,8 +449,6 @@ class DuplicateFinder:
         )
         for value_a, value_b in candidates:
             distance = (value_a ^ value_b).bit_count()
-            if distance > self.threshold:
-                continue
             index_a = representatives[value_a]
             index_b = representatives[value_b]
             union_find.union(index_a, index_b)
@@ -374,6 +547,17 @@ def _partition(
         )
         partitions[key].append(index)
     return partitions
+
+
+def _partition_sort_key(key: _PartitionKey) -> tuple[str, int, str, str, int]:
+    """Return a total deterministic sort key for ``_PartitionKey``."""
+    return (
+        key.media_type.value,
+        key.bit_length,
+        "" if key.algorithm is None else key.algorithm,
+        "" if key.hash_profile_id is None else key.hash_profile_id,
+        -1 if key.hash_profile_version is None else key.hash_profile_version,
+    )
 
 
 def _build_buckets(
@@ -490,7 +674,10 @@ def _sort_key(group: DuplicateGroup) -> str:
 
 
 __all__ = [
+    "DEFAULT_CANDIDATE_BATCH_SIZE",
     "DEFAULT_HASH_DISTANCE_THRESHOLD",
+    "CandidateBatch",
+    "CandidatePair",
     "DuplicateFinder",
     "HashedFile",
     "find_duplicates",
