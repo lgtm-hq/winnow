@@ -21,6 +21,15 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+## [0.39.3] - 2026-12-28
+
+### Fixed
+
+- **cli**: show no library debug output unless asked (#581) (1a9fd85)
+- **fs**: visit real folders before links when links are followed (#586) (256d05c)
+- **dedup**: keep algorithms and comparison profiles in finder partitions (#580)
+  (bc6eb7a)
+
 ## [0.39.2] - 2026-12-28
 
 ### Fixed
