@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Generator
 from typing import Final, Protocol
 
 import pytest
@@ -30,14 +31,21 @@ def pytest_testnodedown(node: _Controller, error: object | None) -> None:
         node.config.stash.setdefault(_CRASHES, []).append(str(error))
 
 
-def pytest_sessionfinish(session: pytest.Session) -> None:
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_sessionfinish(session: pytest.Session) -> Generator[None]:
     """Fail a run in which a test process died, even if every test passed.
+
+    It runs first, so that report plugins write the exit code it sets.
 
     Args:
         session: The session that ends.
+
+    Yields:
+        To the other plugins, once the exit code is right.
     """
     if session.config.stash.get(_CRASHES, []) and session.exitstatus == 0:
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
+    yield
 
 
 def pytest_terminal_summary(
