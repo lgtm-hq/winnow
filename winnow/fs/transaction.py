@@ -16,14 +16,16 @@ from pathlib import Path
 from types import TracebackType
 from typing import Literal, Self
 
+from winnow.exceptions import WinnowError
 from winnow.fs import _cleanup, _path_ops
-from winnow.fs._operation import (
-    AppliedOperation,
-    CommitStep,
-    RollbackStep,
-)
+from winnow.fs._operation import AppliedOperation
+from winnow.fs._recovery import RecoveryReport, holds_retained_path
 from winnow.fs.backup_options import BackupOptions, coerce_backup_options
-from winnow.fs.errors import FileSystemOperationError, FileSystemRollbackError
+from winnow.fs.errors import (
+    FileSystemOperationError,
+    FileSystemRecoveryError,
+    FileSystemRollbackError,
+)
 from winnow.fs.operation_log import OperationLog
 from winnow.fs.operations import OperationStatus
 
@@ -62,9 +64,9 @@ class FileSystemTransaction:
         backup: bool | BackupOptions = True,
     ) -> None:
         self._backup_options = coerce_backup_options(backup)
-        self._rollback_steps: list[RollbackStep] = []
-        self._commit_steps: list[CommitStep] = []
+        self._applied: list[AppliedOperation] = []
         self._logs: list[OperationLog] = []
+        self._recovery_errors: list[FileSystemRecoveryError] = []
         self._active = False
         self._closed = False
         self.rollback_errors: tuple[Exception, ...] = ()
@@ -90,8 +92,8 @@ class FileSystemTransaction:
                 operation="fs.transaction.enter",
             )
         self._logs.clear()
-        self._rollback_steps.clear()
-        self._commit_steps.clear()
+        self._applied.clear()
+        self._recovery_errors.clear()
         self.rollback_errors = ()
         self._active = True
         self._closed = False
@@ -125,6 +127,8 @@ class FileSystemTransaction:
             )
             if exc_value is not None:
                 for rollback_error in self.rollback_errors:
+                    if rollback_error is exc_value:
+                        continue
                     exc_value.add_note(f"rollback failed: {rollback_error}")
         return False
 
@@ -228,13 +232,18 @@ class FileSystemTransaction:
             FileSystemOperationError: When the move cannot be applied.
         """
         self._require_active()
-        return self._record(
-            _move.apply_move(
+        try:
+            applied = _move.apply_move(
                 source=Path(source),
                 destination=Path(destination),
                 backup_options=self._backup_options,
-            ),
-        )
+            )
+        except FileSystemRecoveryError as error:
+            # The failed move has no rollback step, but a later rollback still has
+            # to report it and to keep earlier steps away from the data it left.
+            self._recovery_errors.append(error)
+            raise
+        return self._record(applied)
 
     def commit(self) -> None:
         """Commit applied operations and clean up staging paths.
@@ -251,13 +260,12 @@ class FileSystemTransaction:
         self._closed = True
         self._active = False
         errors: list[Exception] = []
-        for step in self._commit_steps:
+        for applied in self._applied:
             try:
-                step()
+                applied.commit()
             except (OSError, shutil.Error) as error:
                 errors.append(error)
-        self._rollback_steps.clear()
-        self._commit_steps.clear()
+        self._applied.clear()
         if errors:
             raise FileSystemOperationError(
                 "failed to commit filesystem transaction",
@@ -268,25 +276,29 @@ class FileSystemTransaction:
     def rollback(self) -> tuple[Exception, ...]:
         """Roll back applied operations in reverse order.
 
+        A step that cannot restore prior state without losing data leaves that
+        data on disk and reports where. Its log keeps its status and lists the
+        paths, and earlier steps that would remove them are skipped.
+
         Returns:
             Rollback errors encountered while attempting to restore prior state.
         """
         if self._closed:
             return self.rollback_errors
-        errors: list[Exception] = []
-        for log, step in zip(
-            reversed(self._logs),
-            reversed(self._rollback_steps),
-            strict=True,
-        ):
+        errors: list[Exception] = [*self._recovery_errors]
+        for applied in reversed(self._applied):
             try:
-                step()
-            except (OSError, shutil.Error) as error:
+                self._require_clearable(applied)
+                applied.rollback()
+            except FileSystemRecoveryError as error:
+                applied.log.retained_paths = error.retained_paths
+                self._recovery_errors.append(error)
+                errors.append(error)
+            except (OSError, shutil.Error, WinnowError) as error:
                 errors.append(error)
             else:
-                log.status = OperationStatus.ROLLED_BACK
-        self._rollback_steps.clear()
-        self._commit_steps.clear()
+                applied.log.status = OperationStatus.ROLLED_BACK
+        self._applied.clear()
         self._closed = True
         self._active = False
         self.rollback_errors = tuple(errors)
@@ -303,7 +315,10 @@ class FileSystemTransaction:
             raise FileSystemRollbackError(
                 "failed to fully roll back filesystem transaction",
                 operation="fs.transaction.rollback",
-                details={"errors": [str(error) for error in errors]},
+                details={
+                    "errors": [str(error) for error in errors],
+                    "retained_paths": [str(path) for path in self._retained_paths()],
+                },
             ) from errors[0]
 
     def _record(self, applied: AppliedOperation) -> OperationLog:
@@ -316,9 +331,40 @@ class FileSystemTransaction:
             Structured log entry for the applied operation.
         """
         self._logs.append(applied.log)
-        self._rollback_steps.append(applied.rollback)
-        self._commit_steps.append(applied.commit)
+        self._applied.append(applied)
         return applied.log
+
+    def _require_clearable(self, applied: AppliedOperation) -> None:
+        """Refuse a rollback step that would remove already retained data.
+
+        Args:
+            applied: Applied operation about to be rolled back.
+
+        Raises:
+            FileSystemRecoveryError: When a path the step clears is, or
+                contains, a path retained by a failed recovery.
+        """
+        report = RecoveryReport()
+        retained = self._retained_paths()
+        for path in applied.clears:
+            if holds_retained_path(path, retained):
+                report.add(
+                    f"kept {path} because it holds retained data",
+                    path,
+                    *applied.staged,
+                )
+        if report.problems:
+            raise report.to_error(
+                "skipped a rollback step to keep retained data",
+                operation=f"fs.{applied.log.operation.value}.rollback",
+                file_path=applied.clears[0],
+            )
+
+    def _retained_paths(self) -> list[Path]:
+        """Return every path a failed recovery left data at."""
+        return [
+            path for error in self._recovery_errors for path in error.retained_paths
+        ]
 
     def _require_active(self) -> None:
         """Ensure the transaction is active before mutating the filesystem.

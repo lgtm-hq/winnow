@@ -79,4 +79,6 @@ def apply_delete(
             destination=path,
         ),
         commit=lambda: _txn._commit_tombstones(tombstone),
+        clears=(path,),
+        staged=(tombstone,),
     )

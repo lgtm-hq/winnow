@@ -31,11 +31,16 @@ class AppliedOperation:
         log: Structured log entry for the applied operation.
         rollback: Callable that restores the pre-operation state.
         commit: Callable that discards staging artifacts after commit.
+        clears: Paths the rollback removes without checking what they hold. The
+            rollback is skipped while one of them holds retained data.
+        staged: Staging paths that hold prior content until the rollback runs.
     """
 
     log: OperationLog
     rollback: RollbackStep
     commit: CommitStep
+    clears: tuple[Path, ...] = ()
+    staged: tuple[Path, ...] = ()
 
 
 def operation_error(

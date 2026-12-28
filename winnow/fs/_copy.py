@@ -94,6 +94,8 @@ def apply_copy(
             destination_tombstone=destination_tombstone,
         ),
         commit=lambda: _txn._commit_tombstones(destination_tombstone),
+        clears=(destination,),
+        staged=() if destination_tombstone is None else (destination_tombstone,),
     )
 
 
