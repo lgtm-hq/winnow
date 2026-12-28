@@ -178,7 +178,7 @@ def rollback_copy(
     if check_undo(
         report,
         folders=[(destination, copied.folder, destination_tombstone is not None)],
-        staged=[(destination_tombstone, filter(ledger.is_unchanged_backup, backups))],
+        staged=[destination_tombstone],
     ):
         _remove_copy(
             original=original,

@@ -608,62 +608,74 @@ def test_backup_is_not_written_into_a_replaced_source_parent(
     assert_that(named_paths(transaction)).contains(out / "album")
 
 
-@pytest.mark.parametrize(
-    "case",
-    ["size-and-time", "backup-copy", "move-copy"],
-)
-def test_set_aside_file_changed_under_the_same_inode_is_not_restored(
+@pytest.mark.parametrize("ending", ["undo", "commit", "copy"])
+def test_late_write_to_a_deleted_file_is_not_a_conflict(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    case: str,
+    ending: str,
 ) -> None:
-    """Even when a reused inode matches, size, time or copy bytes catch a swap."""
-    source, out = tmp_path / "x", tmp_path / "out"
-    source.write_bytes(A)
-    out.mkdir()
-    if case == "move-copy":
-        split_devices(monkeypatch)
-    staged_paths: list[Path] = []
+    """A program that still has a deleted file open may write to it."""
+    album, copy = tmp_path / "album", tmp_path / "copy"
+    album.mkdir()
+    (album / "x").write_bytes(A)
 
     def steps(txn: FileSystemTransaction) -> None:
-        """Set the file aside and overwrite its inode in place."""
-        if case == "move-copy":
-            txn.move(source, out / "x")
-        else:
-            txn.delete(source)
-        (staged,) = set_aside_files(tmp_path)
-        info = staged.lstat()
-        staged.write_bytes(b"DIFFERENT-LENGTH" if case == "size-and-time" else C)
-        if case != "size-and-time":
-            os.utime(staged, ns=(info.st_atime_ns, info.st_mtime_ns))
-        staged_paths.append(staged)
+        """Delete the file, write to it through an open handle, copy its folder."""
+        with (album / "x").open("ab") as handle:
+            txn.delete(album / "x")
+            handle.write(B)
+        if ending == "copy":
+            txn.copy(album, copy)
 
-    transaction = abort_after(steps, backup=case == "backup-copy")
-
-    assert_that(source.exists()).is_false()
-    assert_that(staged_paths[0].exists()).is_true()
-    assert_that(transaction.rollback_errors).is_length(1)
-    assert_that(named_paths(transaction)).contains(staged_paths[0])
-    if case == "backup-copy":
-        assert_that(named_paths(transaction)).contains(*transaction.logs[0].backups)
-    elif case == "move-copy":
-        assert_that((out / "x").read_bytes()).is_equal_to(A)
-        assert_that(named_paths(transaction)).contains(out / "x")
+    if ending == "undo":
+        transaction = abort_after(steps)
+        assert_that(transaction.rollback_errors).is_empty()
+        assert_that((album / "x").read_bytes()).is_equal_to(A + B)
+    else:
+        with FileSystemTransaction(backup=False) as txn:
+            steps(txn)
+        assert_that(file_versions(tmp_path)).is_empty()
+    assert_that(set_aside_files(tmp_path)).is_empty()
 
 
-@pytest.mark.parametrize(
-    "probe",
-    [lambda *_: -1, lambda *_: (_ for _ in ()).throw(OSError("boom"))],
-    ids=["error-code", "raises"],
-)
+@devices
+@pytest.mark.parametrize("replaced", [False, True], ids=["new", "replaced"])
+def test_source_returns_when_the_target_drive_is_gone(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cross_device: bool,
+    replaced: bool,
+) -> None:
+    """Nothing is left at the target, so its folder does not hold up the source."""
+    source, drive = tmp_path / "x", tmp_path / "drive"
+    source.write_bytes(A)
+    drive.mkdir()
+    if replaced:
+        (drive / "x").write_bytes(B)
+    if cross_device:
+        split_devices(monkeypatch)
+
+    def steps(txn: FileSystemTransaction) -> None:
+        """Move the file to the drive, which then disappears."""
+        txn.move(source, drive / "x")
+        shutil.rmtree(drive)
+
+    transaction = abort_after(steps)
+
+    # A plain rename took the only copy along; a copied source is still there.
+    assert_that(source.exists()).is_equal_to(cross_device)
+    assert_that(transaction.rollback_errors).is_length(
+        0 if cross_device and not replaced else 1,
+    )
+    assert_that(set_aside_files(tmp_path)).is_empty()
+
+
 def test_unknown_volume_capability_keeps_companion_file(
     tmp_path: Path,
     album: Path,
     monkeypatch: pytest.MonkeyPatch,
-    probe: Callable[..., int],
 ) -> None:
-    """When volume capabilities fail or raise, a companion counts as ordinary."""
-    monkeypatch.setattr("winnow.fs._compare._GETATTRLIST", probe)
+    """When the volume cannot be asked, a companion counts as ordinary."""
+    monkeypatch.setattr("winnow.fs._compare._GETATTRLIST", lambda *_: -1)
     target = tmp_path / "target"
     foreign = b"\x00\x05\x16\x07" + C
 

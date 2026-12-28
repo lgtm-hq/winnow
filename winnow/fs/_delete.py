@@ -136,7 +136,7 @@ def rollback_delete(
     if check_undo(
         report,
         folders=[(path, folder, True)],
-        staged=[(tombstone, filter(ledger.is_unchanged_backup, backups))],
+        staged=[tombstone],
     ):
         restore_entry(tombstone, path, folder=folder, report=report)
     if report.problems:

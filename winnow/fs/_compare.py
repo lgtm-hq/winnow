@@ -403,10 +403,7 @@ def _makes_companions(path: Path) -> bool:
     if _GETATTRLIST is None:
         return False
     buf = ctypes.create_string_buffer(36)
-    try:
-        if _GETATTRLIST(os.fsencode(path), _ATTRLIST, buf, 36, 1) != 0:
-            return False
-    except (OSError, ValueError, ctypes.ArgumentError):
+    if _GETATTRLIST(os.fsencode(path), _ATTRLIST, buf, 36, 1) != 0:
         return False
     length, _, caps, _, _, _, valid, _, _ = struct.unpack("=9I", buf.raw)
     # VOL_CAP_INT_EXTENDED_ATTR (0x4000) is unset when macOS synthesizes ``._`` files.

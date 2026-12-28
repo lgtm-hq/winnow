@@ -29,6 +29,7 @@ from winnow.fs._compare import (
     entry_present,
     locate_entry,
     record_entry,
+    same_content,
 )
 from winnow.fs._copy import (
     reject_recursive_directory_copy,
@@ -261,20 +262,16 @@ def _restore_prior_state(
         *staging.backups,
     )
     if check:
-        ledger = report.ledger
-        src, dst = staging.source_tombstone, staging.destination_tombstone
-        src_ok = src is not None and ledger.unchanged(destination, staging.moved)
-        if not check_undo(
-            report,
-            folders=[
-                (source, staging.source_folder, True),
-                (destination, staging.destination_folder, dst is not None),
-            ],
-            staged=[
-                (src, (destination,) if src_ok else ()),
-                (dst, filter(ledger.is_unchanged_backup, staging.backups)),
-            ],
-        ):
+        folders = [(source, staging.source_folder, True)]
+        staged = [staging.source_tombstone]
+        replaced = staging.destination_tombstone
+        # With nothing left there, as on a drive that is gone, only the source counts.
+        if entry_present(destination) or (replaced and entry_present(replaced)):
+            folders.append(
+                (destination, staging.destination_folder, replaced is not None),
+            )
+            staged.append(replaced)
+        if not check_undo(report, folders=folders, staged=staged):
             return
     if staging.source_moved_to_temp:
         vacated = _return_renamed_source(
@@ -400,7 +397,12 @@ def _retire_copied_source(
             matches=lambda path: (
                 moved is not None
                 and ledger.recognizes(path, moved)
-                and ledger.same_content(path, original)
+                and same_content(
+                    path,
+                    original,
+                    additions=ledger.unchanged_backups,
+                    omitted=ledger.set_aside.leave_out,
+                )
             ),
             report=report,
         )

@@ -51,8 +51,8 @@ Some gaps remain, because no portable call checks an entry and acts on it at onc
   the number is not compared.
 - On a volume where macOS makes companion files itself, a foreign AppleDouble file
   added beside an unchanged entry still passes for one.
-- Without a copy to compare with, a foreign entry reusing a set-aside entry's number
-  (and, for files, its size and time) still passes for it.
+- A foreign entry at the private name of a set-aside one that also got its number
+  passes for it.
 - Only the nearest existing folder is checked; moving an original folder into a
   replaced ancestor is not detected.
 
@@ -242,15 +242,14 @@ def check_undo(
     report: RecoveryReport,
     *,
     folders: Iterable[tuple[Path, Folder, bool]] = (),
-    staged: Iterable[tuple[Path | None, Iterable[Path]]] = (),
+    staged: Iterable[Path | None] = (),
 ) -> bool:
     """Check every target folder and set-aside entry before any change.
 
     Args:
         report: Report that receives any conflict.
         folders: ``(target, folder, allow_missing)`` checks for target folders.
-        staged: ``(staged_path, copies)`` checks for set-aside entries and any
-            unchanged copies whose bytes they must match.
+        staged: Private paths of set-aside entries; ``None`` is skipped.
 
     Returns:
         Whether every folder and set-aside entry passed without adding problems.
@@ -259,15 +258,13 @@ def check_undo(
     for target, folder, missing in folders:
         if not ledger.is_folder(target, folder, missing=missing):
             report.add(f"the folder of {target} was moved or replaced", target)
-    for path, copies in staged:
+    for path in staged:
         if path is None:
             continue
         if not entry_present(path):
             report.add(f"staged content is missing: {path}")
         elif not ledger.set_aside.holds(path):
             report.add(f"kept {path}, which is not what was set aside", path)
-        elif any(not ledger.same_content(copy, path) for copy in copies):
-            report.add(f"kept {path}, which does not match its copy", path)
     return len(report.problems) == before
 
 

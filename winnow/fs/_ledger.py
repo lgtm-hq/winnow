@@ -27,7 +27,6 @@ from winnow.fs._compare import (
     locate_entry,
     lookup_name,
     matches_snapshot,
-    same_content,
     take_snapshot,
 )
 from winnow.fs._set_aside import SetAsideEntries
@@ -150,15 +149,6 @@ class RecoveryLedger:
             return False
         return matches_snapshot(path, record.snapshot, additions=self.unchanged_backups)
 
-    def same_content(self, copy: Path, original: Path) -> bool:
-        """Return whether a copy holds the same bytes as an original."""
-        return same_content(
-            copy,
-            original,
-            additions=self.unchanged_backups,
-            omitted=self.set_aside.leave_out,
-        )
-
     def recognizes(self, path: Path, record: EntryRecord) -> bool:
         """Return whether a path still leads to the entry a step recorded.
 
@@ -219,15 +209,6 @@ class RecoveryLedger:
             },
         )
 
-    def is_unchanged_backup(self, path: Path) -> bool:
-        """Return whether a path still holds an unchanged backup of this batch."""
-        record = self._backup_record(path)
-        return (
-            record is not None
-            and matches_snapshot(path, record.snapshot)
-            and all(self.is_same(path / i, id_) for i, id_ in record.identities.items())
-        )
-
     def unchanged_backups(
         self,
         root: Path,
@@ -239,10 +220,21 @@ class RecoveryLedger:
             root: Directory that holds the entries.
             entries: Paths relative to ``root``.
 
-        Returns:
-            Iterator over each entry that is an unchanged backup.
+        Yields:
+            Each entry that is an unchanged backup, with all that is in it.
         """
-        return (r for r in entries if self.is_unchanged_backup(root / r))
+        for relative in entries:
+            path = root / relative
+            record = self._backup_record(path)
+            if (
+                record is not None
+                and matches_snapshot(path, record.snapshot)
+                and all(
+                    self.is_same(path / inner, identity)
+                    for inner, identity in record.identities.items()
+                )
+            ):
+                yield relative
 
     def drop_vanished_backups(self) -> None:
         """Stop logging backups that went away with a folder a step had made."""

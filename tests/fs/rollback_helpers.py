@@ -50,10 +50,7 @@ def file_versions(root: Path) -> list[bytes]:
 def set_aside_files(root: Path) -> list[Path]:
     """Return hidden files that steps, commits or undos made and left behind."""
     return [
-        path
-        for path in root.rglob(".*")
-        if path.suffix in {".tmp", ".rec", ".partial"}
-        and not path.name.startswith("._")
+        path for path in root.rglob(".*") if path.suffix in {".tmp", ".rec", ".partial"}
     ]
 
 
