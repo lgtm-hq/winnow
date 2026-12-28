@@ -43,14 +43,24 @@ from winnow.models.media import (
     MediaType,
 )
 from winnow.models.pipeline import PipelineResult, PipelineStep, RunMetadata
+from winnow.models.relations import (
+    RELATION_SCHEMA_VERSION,
+    ComparisonProfile,
+    ComparisonStatus,
+    PairEvidence,
+    RelationTier,
+)
 
 __all__ = [
     "EVIDENCE_SCHEMA_VERSION",
     "MEDIA_METADATA_SCHEMA_VERSION",
+    "RELATION_SCHEMA_VERSION",
     "AudioFlag",
     "CacheSettings",
     "Certainty",
     "Claim",
+    "ComparisonProfile",
+    "ComparisonStatus",
     "Decision",
     "DuplicateGroup",
     "DuplicatePair",
@@ -65,6 +75,7 @@ __all__ = [
     "MoveKind",
     "Observation",
     "OrganizeSettings",
+    "PairEvidence",
     "ParseStatus",
     "PathSettings",
     "PipelineResult",
@@ -73,6 +84,7 @@ __all__ = [
     "QualityScore",
     "ReadIssue",
     "Rejection",
+    "RelationTier",
     "RoutingSettings",
     "RunMetadata",
     "SortOrder",
