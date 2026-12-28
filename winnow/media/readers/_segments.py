@@ -9,10 +9,10 @@ never decode pixels.
 - :func:`tiff_block_bytes` writes such values back as one small, clean TIFF
   structure for a backend to decode.
 - :func:`scan_jpeg` walks a JPEG's marker segments up to the image data and
-  returns the EXIF ``APP1`` payload and the IPTC resources of every
-  Photoshop ``APP13`` segment, for a JPEG Pillow cannot open.
-- :func:`scan_chunks` finds the EXIF chunk of a PNG or WebP Pillow cannot
-  open.
+  returns every EXIF block and the IPTC resources of every Photoshop
+  ``APP13`` segment, for a JPEG Pillow cannot open.
+- :func:`join_exif` turns a JPEG's EXIF ``APP1`` segments into blocks.
+- :func:`scan_chunks` finds every EXIF block of a PNG or WebP.
 - :func:`iim_datasets` splits an IPTC IIM block into datasets.
 
 Every reader checks each declared length against the bytes that are there,
@@ -22,6 +22,7 @@ keeps what it read before damage, and names the damage.
 from __future__ import annotations
 
 import struct
+import zlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import BinaryIO, Final, NamedTuple, TypeVar
@@ -66,6 +67,8 @@ _SOS: Final[int] = 0xDA
 _EOI: Final[int] = 0xD9
 _STANDALONE: Final[frozenset[int]] = frozenset({0x01, *range(0xD0, 0xD8)})
 _EXIF_HEADER: Final[bytes] = b"Exif\x00\x00"
+_FULL_SEGMENT: Final[int] = 0xFFFF - 2
+_TIFF_HEADERS: Final[tuple[bytes, bytes]] = (b"II*\x00", b"MM\x00*")
 _PHOTOSHOP_HEADER: Final[bytes] = b"Photoshop 3.0\x00"
 _RESOURCE_SIGNATURE: Final[bytes] = b"8BIM"
 _IPTC_RESOURCE: Final[int] = 0x0404
@@ -91,9 +94,12 @@ MAKER_NOTE: Final[int] = 0x927C
 """ExifIFD tag of the MakerNote."""
 
 _SUB_DIRECTORIES: Final[dict[str, int]] = {"ExifIFD": 0x8769, "GPS": 0x8825}
-_POINTER_TYPES: Final[frozenset[int]] = frozenset({3, 4, 13, 16, 18})
+_POINTER_TYPES: Final[frozenset[int]] = frozenset({3, 4, 13})
+_BIG_POINTER_TYPES: Final[frozenset[int]] = _POINTER_TYPES | {16, 18}
 _VALUE_NAMES: Final[dict[int, str]] = {IPTC_NAA: "IPTC-NAA", MAKER_NOTE: "MakerNote"}
 _PNG_HEAD: Final[bytes] = b"\x89PNG\r\n\x1a\n"
+_PNG_TEXT: Final[frozenset[bytes]] = frozenset({b"tEXt", b"zTXt", b"iTXt"})
+_PROFILE_KEY: Final[bytes] = b"Raw profile type exif\x00"
 _TIFF_TYPE_SIZES: Final[dict[int, int]] = {
     1: 1,
     2: 1,
@@ -123,15 +129,15 @@ class JpegMetadata:
     """What a JPEG's marker segments hold.
 
     Args:
-        exif: The first EXIF ``APP1`` payload, ``Exif\\0\\0`` header included,
-            as far as the file holds it; ``None`` without one.
+        exif: Each EXIF block, ``Exif\\0\\0`` header included, in file order,
+            as far as the file holds it.
         iptc: Each IPTC-NAA (``0x0404``) resource, in file order, as far as
             the file holds it.
         problems: Each place the segments are damaged or the scan stopped
             early.
     """
 
-    exif: bytes | None = None
+    exif: tuple[bytes, ...] = ()
     iptc: tuple[bytes, ...] = ()
     problems: tuple[str, ...] = ()
 
@@ -249,10 +255,13 @@ class _Budgeted:
     def give_back(self, offset: int) -> None:
         """Move back to ``offset`` and refund the bytes read past it.
 
+        A budget that only this read went over is not exhausted.
+
         Args:
-            offset: An offset at or before the current one.
+            offset: An offset inside the last read.
         """
         self.left += self.tell() - offset
+        self.exhausted = False
         self._handle.seek(offset)
 
     def read(self, size: int) -> bytes:
@@ -345,7 +354,7 @@ def scan_jpeg(handle: BinaryIO) -> JpegMetadata:
     if reader.exhausted:
         scan.problems.append(f"JPEG: scan stopped after {SCAN_BUDGET} bytes")
     return JpegMetadata(
-        exif=scan.exif,
+        exif=join_exif(scan.exif),
         iptc=tuple(scan.iptc),
         problems=tuple(scan.problems),
     )
@@ -356,13 +365,13 @@ class _JpegScan:
     """What a JPEG scan has collected so far.
 
     Args:
-        exif: The first EXIF ``APP1`` payload.
+        exif: The EXIF ``APP1`` payloads.
         iptc: The IPTC resources.
         problems: The damage seen.
         gaps: Stray-byte gaps skipped.
     """
 
-    exif: bytes | None = None
+    exif: list[bytes] = field(default_factory=list)
     iptc: list[bytes] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
     gaps: int = 0
@@ -395,12 +404,36 @@ class _JpegScan:
             code: The marker code.
             payload: The payload, as far as the file holds it.
         """
-        if code == _APP1 and self.exif is None and payload.startswith(_EXIF_HEADER):
-            self.exif = payload
+        if code == _APP1 and payload.startswith(_EXIF_HEADER):
+            self.exif.append(payload)
         elif code == _APP13 and payload.startswith(_PHOTOSHOP_HEADER):
             resources, damage = _photoshop_iptc(payload[len(_PHOTOSHOP_HEADER) :])
             self.iptc.extend(resources)
             self.problems.extend(damage)
+
+
+def join_exif(segments: Sequence[bytes]) -> tuple[bytes, ...]:
+    """Turn a JPEG's EXIF ``APP1`` payloads into EXIF blocks.
+
+    A block too long for one segment fills it and goes on in the next, which
+    then has no TIFF header of its own. Any other segment is its own block.
+
+    Args:
+        segments: The payloads, ``Exif\\0\\0`` header included, in file order.
+
+    Returns:
+        The blocks, each with one header.
+    """
+    blocks: list[list[bytes]] = []
+    full = False
+    for segment in segments:
+        body = segment[len(_EXIF_HEADER) :]
+        if full and not body.startswith(_TIFF_HEADERS):
+            blocks[-1].append(body)
+        else:
+            blocks.append([segment])
+        full = len(segment) == _FULL_SEGMENT
+    return tuple(b"".join(block) for block in blocks)
 
 
 def _next_marker(
@@ -614,53 +647,232 @@ def _iim_span(data: bytes, position: int, name: str) -> tuple[int, int] | str:
     return start, start + length
 
 
-def scan_chunks(handle: BinaryIO) -> tuple[bytes | None, tuple[str, ...]]:
-    """Find the EXIF chunk of a PNG or a WebP.
+def scan_chunks(handle: BinaryIO) -> tuple[tuple[bytes, ...], tuple[str, ...]]:
+    """Find every EXIF block of a PNG or a WebP.
 
-    Only the chunk headers and the EXIF chunk are read. The first EXIF
-    chunk is returned; another one is reported.
+    Only the chunk headers and the chunks that hold EXIF are read: a PNG's
+    ``eXIf`` and the ``Raw profile type exif`` text ImageMagick writes, and a
+    WebP's ``EXIF`` inside the length its RIFF header declares.
 
     Args:
         handle: The file, which starts with a PNG or RIFF WebP header.
 
     Returns:
-        The chunk's payload as far as the file holds it, or ``None``, and
-        the damage seen. A file that ends inside another chunk is damage
-        only when no EXIF chunk came before it.
+        The blocks in file order, and the damage seen. A chunk cut short is
+        returned as far as it goes; one whose checksum is wrong is not
+        returned. A PNG that ends inside another chunk is damage only when no
+        EXIF came before it.
     """
     reader = _Budgeted(handle)
-    png = reader.read(8) == _PNG_HEAD
-    layout, wanted, trailer = (">I4s", b"eXIf", 4) if png else ("<4sI", b"EXIF", 0)
-    offset = 8 if png else 12
-    exif: bytes | None = None
-    problems: list[str] = []
-    for _ in range(MAX_CHUNKS):
-        header = reader.read_at(offset, 8)
-        if len(header) < 8:
-            if png and exif is None:
-                problems.append("the file ends before its last chunk, without EXIF")
-            break
-        first, second = struct.unpack(layout, header)
-        kind, size = (second, first) if png else (first, second)
-        if png and kind == b"IEND":
-            break
-        held = min(size, reader.size - offset - 8)
-        if kind == wanted and exif is not None:
-            problems.append(f"another EXIF chunk at {offset} was not read")
-        elif kind == wanted:
-            exif = reader.read_at(offset + 8, size)
-            if len(exif) < size:
-                problems.append(
-                    f"EXIF chunk declares {size} bytes, only {len(exif)} were read"
-                )
-        elif held < size:
-            if exif is None:
-                problems.append(f"the file ends inside chunk {kind!r}, without EXIF")
-            break
-        offset += 8 + size + (trailer if png else size & 1)
+    if reader.read(8) == _PNG_HEAD:
+        scan = _ChunkScan(reader, png=True, offset=8, end=reader.size)
+        scan.walk()
     else:
-        problems.append(f"scan stopped after {MAX_CHUNKS} chunks")
-    return exif, tuple(problems)
+        declared = 8 + int.from_bytes(reader.read_at(4, 4), "little")
+        end = min(declared, reader.size)
+        scan = _ChunkScan(reader, png=False, offset=12, end=end)
+        scan.walk()
+        scan.check_riff_length(declared)
+    if reader.exhausted:
+        scan.problems.append(f"scan stopped after {SCAN_BUDGET} bytes")
+    return tuple(scan.exif), tuple(scan.problems)
+
+
+@dataclass(slots=True)
+class _ChunkScan:
+    """A walk over the chunks of a PNG or a WebP.
+
+    Args:
+        reader: The file.
+        png: Whether it is a PNG.
+        offset: Offset of the current chunk.
+        end: Where the chunks end: the file's end, or a WebP's RIFF length.
+        exif: The EXIF blocks found.
+        problems: The damage seen.
+    """
+
+    reader: _Budgeted
+    png: bool
+    offset: int
+    end: int
+    exif: list[bytes] = field(default_factory=list)
+    problems: list[str] = field(default_factory=list)
+
+    def walk(self) -> None:
+        """Read every chunk up to the last one or the first damage."""
+        for _ in range(MAX_CHUNKS):
+            header = self.reader.read_at(self.offset, min(8, self._held(0)))
+            if len(header) < 8:
+                if self.png and not self.exif and not self.problems:
+                    problem = "the file ends before its last chunk, without EXIF"
+                    self.problems.append(problem)
+                return
+            if self.png:
+                size, kind = struct.unpack(">I4s", header)
+            else:
+                kind, size = struct.unpack("<4sI", header)
+            if self.png and kind == b"IEND":
+                return
+            if not self._collect(kind, size) and self._held(8) < size:
+                if not self.exif:
+                    problem = f"the file ends inside chunk {kind!r}, without EXIF"
+                    self.problems.append(problem)
+                return
+            self.offset += 8 + size + (4 if self.png else size & 1)
+        self.problems.append(f"scan stopped after {MAX_CHUNKS} chunks")
+
+    def check_riff_length(self, declared: int) -> None:
+        """Compare a walked WebP's declared length with what the file holds.
+
+        Damage the walk already named explains any difference.
+
+        Args:
+            declared: Where the RIFF header says the file ends.
+        """
+        size = self.reader.size
+        if self.problems:
+            return
+        if size < declared:
+            self.problems.append(
+                f"RIFF declares {declared - 8} bytes, only {max(size - 8, 0)} remain"
+            )
+        elif self.offset < declared:
+            self.problems.append("the last chunk does not fit the RIFF length")
+        elif self.reader.read_at(declared + (declared & 1), 8).strip(b"\0"):
+            self.problems.append("data after the declared RIFF length was not read")
+
+    def _held(self, skip: int) -> int:
+        """Count the bytes from the current chunk to the end.
+
+        Args:
+            skip: Bytes of the chunk to leave out.
+
+        Returns:
+            The bytes, never negative.
+        """
+        return max(self.end - self.offset - skip, 0)
+
+    def _collect(self, kind: bytes, size: int) -> bool:
+        """Read the current chunk if it holds EXIF.
+
+        Args:
+            kind: Its type.
+            size: Its declared size.
+
+        Returns:
+            Whether it holds EXIF.
+        """
+        profile = self.png and kind in _PNG_TEXT and self._is_profile()
+        if not profile and kind != (b"eXIf" if self.png else b"EXIF"):
+            return False
+        name = "EXIF profile text" if profile else "EXIF chunk"
+        data = self.reader.read_at(self.offset + 8, min(size, self._held(8)))
+        cut = len(data) < size
+        if cut:
+            self.problems.append(
+                f"{name} declares {size} bytes, only {len(data)} were read"
+            )
+        elif self.png and not self._is_intact(kind, data, name):
+            return True
+        if not profile:
+            self.exif.append(data)
+        elif not cut:
+            self._add_profile(kind, data[len(_PROFILE_KEY) :])
+        return True
+
+    def _is_profile(self) -> bool:
+        """Tell whether the current text chunk is an EXIF profile.
+
+        Returns:
+            Whether its keyword says so.
+        """
+        size = min(len(_PROFILE_KEY), self._held(8))
+        return self.reader.read_at(self.offset + 8, size) == _PROFILE_KEY
+
+    def _is_intact(self, kind: bytes, data: bytes, name: str) -> bool:
+        """Check a PNG chunk's checksum, just after its data was read.
+
+        Args:
+            kind: Its type.
+            data: Its complete data.
+            name: What it is, for the problem text.
+
+        Returns:
+            ``False`` when the checksum says the data changed. A checksum the
+            file does not hold is reported, like a chunk cut short.
+        """
+        stored = self.reader.read(4)
+        if len(stored) < 4:
+            self.problems.append(f"{name} at {self.offset} has no checksum")
+        elif int.from_bytes(stored, "big") != zlib.crc32(kind + data):
+            self.problems.append(f"{name} at {self.offset}: its checksum is wrong")
+            return False
+        return True
+
+    def _add_profile(self, kind: bytes, data: bytes) -> None:
+        """Keep the block an EXIF profile text spells out.
+
+        Args:
+            kind: The text chunk's type.
+            data: Its complete data after the keyword.
+        """
+        try:
+            self.exif.append(_profile_block(self._profile_text(kind, data)))
+        except (ValueError, zlib.error) as exc:
+            self.problems.append(f"EXIF profile text at {self.offset}: {exc}")
+
+    def _profile_text(self, kind: bytes, data: bytes) -> bytes:
+        """Take the text of a PNG text chunk, inflated within the budget.
+
+        Args:
+            kind: The chunk's type.
+            data: Its data after the keyword.
+
+        Returns:
+            The text.
+
+        Raises:
+            ValueError: If the chunk's fields are cut short or its text is
+                longer than the budget.
+        """
+        compressed = kind == b"zTXt"
+        if kind == b"iTXt":
+            flags, fields = data[:2], data[2:].split(b"\0", 2)
+            if len(fields) < 3:
+                raise ValueError("it has no text")
+            compressed, data = flags[0] == 1, fields[2]
+        elif compressed:
+            data = data[1:]
+        if not compressed:
+            return data
+        text = zlib.decompressobj().decompress(data, self.reader.left + 1)
+        if len(text) > self.reader.left:
+            raise ValueError("its text exceeds the read budget")
+        self.reader.left -= len(text)
+        return text
+
+
+def _profile_block(text: bytes) -> bytes:
+    """Read ImageMagick's profile text: a name, a size and hexadecimal data.
+
+    Args:
+        text: The text, each part on its own line after an empty one.
+
+    Returns:
+        The block.
+
+    Raises:
+        ValueError: If the text has another form or not as many bytes as it
+            declares.
+    """
+    parts = text.split(b"\n", 3)
+    if len(parts) < 4:
+        raise ValueError("it is not a hexadecimal profile")
+    declared = int(parts[2])
+    block = bytes.fromhex(parts[3].decode("ascii"))
+    if len(block) != declared:
+        raise ValueError(f"it declares {declared} bytes, holds {len(block)}")
+    return block
 
 
 def read_tiff_block(
@@ -786,8 +998,9 @@ class _TiffWalk:
             Each different offset, in directory order.
         """
         offsets: dict[int, None] = {}
+        kinds = _BIG_POINTER_TYPES if self.big else _POINTER_TYPES
         for entry in entries:
-            if entry.number != 1 or entry.kind not in _POINTER_TYPES:
+            if entry.number != 1 or entry.kind not in kinds:
                 detail = (
                     f"TIFF: {name} pointer has type {entry.kind}"
                     f" and {entry.number} values"
@@ -945,6 +1158,7 @@ __all__ = [
     "TiffDirectory",
     "TiffValue",
     "iim_datasets",
+    "join_exif",
     "read_tiff_block",
     "scan_chunks",
     "scan_jpeg",

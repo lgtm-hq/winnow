@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import struct
+import zlib
 
 import pytest
 from assertpy import assert_that
@@ -23,6 +24,7 @@ from winnow.media.readers._segments import (
     TiffBlock,
     TiffValue,
     iim_datasets,
+    join_exif,
     read_tiff_block,
     scan_chunks,
     scan_jpeg,
@@ -87,7 +89,7 @@ def _scan(data: bytes) -> JpegMetadata:
 
 
 def test_scan_jpeg_collects_exif_and_iptc() -> None:
-    """The first EXIF APP1 and every IPTC resource are returned."""
+    """Every EXIF APP1 and IPTC resource before the image data is returned."""
     data = (
         _SOI
         + _segment(0xE0, b"JFIF\x00")
@@ -102,7 +104,7 @@ def test_scan_jpeg_collects_exif_and_iptc() -> None:
     )
 
     assert_that(_scan(data)).is_equal_to(
-        JpegMetadata(exif=_EXIF, iptc=(b"one", b"two!")),
+        JpegMetadata(exif=(_EXIF, _EXIF + b"second"), iptc=(b"one", b"two!")),
     )
 
 
@@ -135,7 +137,7 @@ def test_scan_jpeg_without_image_data_is_not_damage() -> None:
     """A file that ends after its metadata segments reports nothing."""
     found = _scan(_SOI + _segment(0xE1, _EXIF))
 
-    assert_that(found).is_equal_to(JpegMetadata(exif=_EXIF))
+    assert_that(found).is_equal_to(JpegMetadata(exif=(_EXIF,)))
 
 
 def test_scan_jpeg_stops_after_the_segment_limit() -> None:
@@ -151,7 +153,7 @@ def test_scan_jpeg_skips_standalone_markers() -> None:
     """Restart and TEM markers carry no length and are skipped."""
     data = _SOI + b"\xff\x01\xff\xd3" + _segment(0xE1, _EXIF)
 
-    assert_that(_scan(data).exif).is_equal_to(_EXIF)
+    assert_that(_scan(data).exif).is_equal_to((_EXIF,))
 
 
 @pytest.mark.parametrize(
@@ -256,7 +258,7 @@ def test_scan_jpeg_resynchronises_after_a_gap(gap: bytes, skipped: int) -> None:
 
     found = _scan(data)
 
-    assert_that((found.exif, found.iptc)).is_equal_to((_EXIF, (b"iptc",)))
+    assert_that((found.exif, found.iptc)).is_equal_to(((_EXIF,), (b"iptc",)))
     assert_that(found.problems).is_length(1)
     assert_that(found.problems[0]).contains(f"{skipped} stray bytes skipped")
 
@@ -269,7 +271,7 @@ def test_scan_jpeg_stops_after_too_many_gaps() -> None:
 
     found = _scan(data)
 
-    assert_that(found.exif).is_none()
+    assert_that(found.exif).is_empty()
     assert_that(found.problems[-1]).contains(f"stopped after {MAX_GAPS} gaps")
 
 
@@ -277,7 +279,7 @@ def test_scan_jpeg_gives_up_on_a_long_gap() -> None:
     """No marker within the gap limit ends the walk, reported."""
     found = _scan(_SOI + b"\x00" * (MAX_GAP + 10) + _segment(0xE1, _EXIF))
 
-    assert_that(found.exif).is_none()
+    assert_that(found.exif).is_empty()
     assert_that(found.problems).is_equal_to(
         (f"JPEG: no marker within {MAX_GAP} bytes of offset 2",),
     )
@@ -298,7 +300,7 @@ def test_scan_jpeg_fill_bytes_before_a_marker_are_not_damage() -> None:
     """A few fill bytes before a marker, across a block boundary, are legal."""
     data = _SOI + _segment(0xE0, b"x" * 4085) + b"\xff" * 20 + _segment(0xE1, _EXIF)
 
-    assert_that(_scan(data)).is_equal_to(JpegMetadata(exif=_EXIF))
+    assert_that(_scan(data)).is_equal_to(JpegMetadata(exif=(_EXIF,)))
 
 
 def test_scan_jpeg_stops_at_the_byte_budget() -> None:
@@ -308,7 +310,7 @@ def test_scan_jpeg_stops_at_the_byte_budget() -> None:
 
     found = _scan(data)
 
-    assert_that(found.exif).is_none()
+    assert_that(found.exif).is_empty()
     assert_that(found.problems[-1]).contains(f"stopped after {SCAN_BUDGET} bytes")
 
 
@@ -640,11 +642,11 @@ def test_scan_jpeg_of_nearly_the_budget_is_not_damaged(last: bytes) -> None:
     data = _SOI + full * 255 + _segment(0xE1, _EXIF) + last
 
     assert_that(len(data)).is_between(SCAN_BUDGET - 70000, SCAN_BUDGET - 1)
-    assert_that(_scan(data)).is_equal_to(JpegMetadata(exif=_EXIF))
+    assert_that(_scan(data)).is_equal_to(JpegMetadata(exif=(_EXIF,)))
 
 
 def _png(*chunks: tuple[bytes, bytes]) -> bytes:
-    """Build a PNG from chunks; their checksums are zero.
+    """Build a PNG from chunks, with their checksums.
 
     Args:
         chunks: ``(type, data)`` pairs.
@@ -653,7 +655,10 @@ def _png(*chunks: tuple[bytes, bytes]) -> bytes:
         The file's bytes.
     """
     return b"\x89PNG\r\n\x1a\n" + b"".join(
-        struct.pack(">I", len(data)) + kind + data + b"\x00" * 4
+        struct.pack(">I", len(data))
+        + kind
+        + data
+        + struct.pack(">I", zlib.crc32(kind + data))
         for kind, data in chunks
     )
 
@@ -674,23 +679,123 @@ def _webp(*chunks: tuple[bytes, bytes]) -> bytes:
     return b"RIFF" + struct.pack("<I", len(body) + 4) + b"WEBP" + body
 
 
+_PROFILE_KEY = b"Raw profile type exif\x00"
+
+
+def _profile(block: bytes, *, size: int | None = None) -> bytes:
+    """Write a block as ImageMagick's hexadecimal profile text.
+
+    Args:
+        block: The EXIF block.
+        size: The declared size, when it should differ from the block's.
+
+    Returns:
+        The text.
+    """
+    declared = len(block) if size is None else size
+    return f"\nexif\n{declared:8d}\n{block.hex()}\n".encode()
+
+
+_TEXT_PROFILE = _PROFILE_KEY + _profile(b"meta")
+_BAD_SUM = _png((b"eXIf", b"meta"))[:-1] + b"\x00" + _png((b"IEND", b""))[8:]
+_BAD_PROFILE_SUM = _png((b"tEXt", _TEXT_PROFILE))[:-4] + bytes(4)
+_BAD_PROFILE_SUM += _png((b"IEND", b""))[8:]
+_LONG_WEBP = _webp((b"VP8 ", b"abcd"), (b"EXIF", b"meta"))
+
+
 @pytest.mark.parametrize(
     ("data", "exif", "problem"),
     [
-        (_png((b"IDAT", b"abc"), (b"eXIf", b"meta"), (b"IEND", b"")), b"meta", None),
-        (_png((b"IDAT", b"abc"), (b"IEND", b"")), None, None),
-        (_png((b"eXIf", b"meta"), (b"IDAT", b"abc"))[:-6], b"meta", None),
-        (_png((b"IDAT", b"abc"))[:-6], None, "ends inside chunk b'IDAT'"),
-        (_png((b"IDAT", b"abc")), None, "ends before its last chunk"),
-        (_png((b"eXIf", b"meta"))[:-6], b"me", "declares 4 bytes, only 2"),
+        (_png((b"IDAT", b"abc"), (b"eXIf", b"meta"), (b"IEND", b"")), (b"meta",), None),
+        (_png((b"IDAT", b"abc"), (b"IEND", b"")), (), None),
+        (_png((b"eXIf", b"meta"), (b"IDAT", b"abc"))[:-6], (b"meta",), None),
+        (_png((b"IDAT", b"abc"))[:-6], (), "ends inside chunk b'IDAT'"),
+        (_png((b"IDAT", b"abc")), (), "ends before its last chunk"),
+        (_png((b"eXIf", b"meta"))[:-6], (b"me",), "declares 4 bytes, only 2"),
+        (_png((b"eXIf", b"meta"))[:-2], (b"meta",), "has no checksum"),
+        (_BAD_SUM, (), "checksum is wrong"),
         (
             _png((b"eXIf", b"one"), (b"eXIf", b"two"), (b"IEND", b"")),
-            b"one",
-            "another EXIF chunk",
+            (b"one", b"two"),
+            None,
         ),
-        (_webp((b"VP8X", b"abc"), (b"EXIF", b"meta")), b"meta", None),
-        (_webp((b"VP8 ", b"abc")), None, None),
-        (_webp((b"VP8 ", b"abcdef"))[:-2], None, "ends inside chunk b'VP8 '"),
+        (_png((b"tEXt", _TEXT_PROFILE), (b"IEND", b"")), (b"meta",), None),
+        (
+            _png(
+                (b"zTXt", _PROFILE_KEY + b"\0" + zlib.compress(_profile(b"meta"))),
+                (b"IEND", b""),
+            ),
+            (b"meta",),
+            None,
+        ),
+        (
+            _png(
+                (b"iTXt", _PROFILE_KEY + b"\0\0en\0key\0" + _profile(b"meta")),
+                (b"IEND", b""),
+            ),
+            (b"meta",),
+            None,
+        ),
+        (
+            _png(
+                (
+                    b"iTXt",
+                    _PROFILE_KEY + b"\1\0\0\0" + zlib.compress(_profile(b"meta")),
+                ),
+                (b"IEND", b""),
+            ),
+            (b"meta",),
+            None,
+        ),
+        (_png((b"tEXt", b"Raw profile type xmp\0"), (b"IEND", b"")), (), None),
+        (_BAD_PROFILE_SUM, (), "checksum is wrong"),
+        (
+            _png(
+                (b"tEXt", _PROFILE_KEY + _profile(b"meta", size=9)),
+                (b"IEND", b""),
+            ),
+            (),
+            "declares 9 bytes, holds 4",
+        ),
+        (
+            _png((b"tEXt", _PROFILE_KEY + b"\nexif\n4\nzz"), (b"IEND", b"")),
+            (),
+            "EXIF profile text",
+        ),
+        (_png((b"zTXt", _PROFILE_KEY + b"\0junk"), (b"IEND", b"")), (), "EXIF profile"),
+        (_png((b"iTXt", _PROFILE_KEY), (b"IEND", b"")), (), "EXIF profile text"),
+        (
+            _png((b"tEXt", _TEXT_PROFILE))[:-9],
+            (),
+            "EXIF profile text declares 46 bytes, only 41",
+        ),
+        (_webp((b"VP8X", b"abc"), (b"EXIF", b"meta")), (b"meta",), None),
+        (_webp((b"VP8 ", b"abc")), (), None),
+        (_webp((b"VP8 ", b"abcdef"))[:-2], (), "ends inside chunk b'VP8 '"),
+        (_LONG_WEBP[:-12], (), "RIFF declares 28 bytes, only 16 remain"),
+        (_LONG_WEBP[:-7], (), "RIFF declares 28 bytes, only 21 remain"),
+        (_LONG_WEBP[:-4], (b"",), "EXIF chunk declares 4 bytes, only 0"),
+        (
+            _webp((b"VP8 ", b"abcd"), (b"EXIF", b"meta"), (b"XMP ", b"abcd"))[:-12],
+            (b"meta",),
+            "RIFF declares 40 bytes, only 28 remain",
+        ),
+        (
+            _webp((b"VP8 ", b"abcd")) + _LONG_WEBP[-12:],
+            (),
+            "data after the declared RIFF length",
+        ),
+        (_webp((b"VP8 ", b"abcd")) + b"\0" * 20, (), None),
+        (
+            _LONG_WEBP[:4] + struct.pack("<I", 26) + _LONG_WEBP[8:],
+            (b"me",),
+            "EXIF chunk declares 4 bytes, only 2",
+        ),
+        (
+            _LONG_WEBP[:4] + struct.pack("<I", 20) + _LONG_WEBP[8:],
+            (),
+            "last chunk does not fit the RIFF length",
+        ),
     ],
     ids=[
         "png",
@@ -699,18 +804,39 @@ def _webp(*chunks: tuple[bytes, bytes]) -> bytes:
         "png_cut_in_pixels",
         "png_without_end",
         "png_cut_in_exif",
+        "png_cut_in_checksum",
+        "png_wrong_checksum",
         "png_repeated_exif",
+        "png_text_profile",
+        "png_compressed_profile",
+        "png_international_profile",
+        "png_international_compressed_profile",
+        "png_other_profile",
+        "png_profile_wrong_checksum",
+        "png_profile_wrong_size",
+        "png_profile_not_hexadecimal",
+        "png_profile_not_compressed",
+        "png_profile_without_text",
+        "png_profile_cut",
         "webp",
         "webp_without_exif",
         "webp_cut",
+        "webp_cut_at_the_exif_header",
+        "webp_cut_in_the_exif_header",
+        "webp_cut_after_the_exif_header",
+        "webp_cut_after_exif",
+        "webp_exif_after_the_riff_length",
+        "webp_nul_padding",
+        "webp_exif_past_the_riff_length",
+        "webp_riff_ends_in_a_header",
     ],
 )
 def test_scan_chunks_finds_the_exif_chunk(
     data: bytes,
-    exif: bytes | None,
+    exif: tuple[bytes, ...],
     problem: str | None,
 ) -> None:
-    """The EXIF chunk comes back alone; EXIF that may be lost is reported."""
+    """Every EXIF block comes back; one that may be lost or wrong is reported."""
     found, problems = scan_chunks(io.BytesIO(data))
 
     assert_that(found).is_equal_to(exif)
@@ -724,5 +850,87 @@ def test_scan_chunks_stops_at_the_chunk_limit() -> None:
 
     found, problems = scan_chunks(io.BytesIO(data))
 
-    assert_that(found).is_none()
+    assert_that(found).is_empty()
     assert_that(problems).is_equal_to((f"scan stopped after {MAX_CHUNKS} chunks",))
+
+
+def test_scan_chunks_bounds_compressed_profiles() -> None:
+    """Small chunks that inflate past the byte budget stop there, reported."""
+    bomb = _PROFILE_KEY + b"\0" + zlib.compress(b"\n" * (SCAN_BUDGET + 1))
+    data = _png((b"zTXt", bomb), (b"zTXt", bomb), (b"IEND", b""))
+
+    found, problems = scan_chunks(io.BytesIO(data))
+
+    assert_that(len(data)).is_less_than(100_000)
+    assert_that(found).is_empty()
+    assert_that(problems).is_length(2)
+    assert_that(problems[0]).contains("exceeds the read budget")
+
+
+def test_scan_chunks_says_when_the_byte_budget_ends() -> None:
+    """EXIF chunks past the byte budget are reported, not read as absent."""
+    large = (b"eXIf", b"x" * (SCAN_BUDGET - 1000))
+    data = _png(large, (b"eXIf", b"x" * 2000), (b"IEND", b""))
+
+    found, problems = scan_chunks(io.BytesIO(data))
+
+    assert_that(found[0]).is_length(SCAN_BUDGET - 1000)
+    assert_that(problems[-1]).contains(f"stopped after {SCAN_BUDGET} bytes")
+
+
+def test_scan_jpeg_read_ahead_does_not_exceed_the_budget() -> None:
+    """A valid JPEG whose image data starts just below the budget is whole.
+
+    The search for the marker reads ahead into the image data, past the
+    budget; those bytes are given back.
+    """
+    full = _segment(0xE2, b"x" * 65533)
+    rest = 16_777_016 - len(_SOI) - 255 * len(full)
+    segments = _SOI + full * 255 + _segment(0xE2, b"x" * (rest - 4))
+    assert_that(segments).is_length(16_777_016)
+
+    found = _scan(segments + b"\xff\xda" + b"p" * 5000)
+
+    assert_that(found).is_equal_to(JpegMetadata())
+
+
+@pytest.mark.parametrize(
+    ("segments", "expected"),
+    [
+        ((_EXIF, _EXIF + b"b"), (_EXIF, _EXIF + b"b")),
+        ((_EXIF.ljust(65533, b"a"), b"Exif\0\0rest"), (b"joined",)),
+        ((_EXIF, b"Exif\0\0rest"), (_EXIF, b"Exif\0\0rest")),
+        (
+            (_EXIF.ljust(65533, b"a"), _EXIF + b"b"),
+            (_EXIF.ljust(65533, b"a"), _EXIF + b"b"),
+        ),
+    ],
+    ids=["two_blocks", "continued", "not_full", "full_then_new"],
+)
+def test_join_exif_continues_only_a_full_segment(
+    segments: tuple[bytes, ...],
+    expected: tuple[bytes, ...],
+) -> None:
+    """A block longer than one segment is joined; other segments stay apart."""
+    if expected == (b"joined",):
+        expected = (_EXIF.ljust(65533, b"a") + b"rest",)
+
+    assert_that(join_exif(segments)).is_equal_to(expected)
+
+
+@pytest.mark.parametrize("kind", [16, 18])
+def test_read_tiff_block_rejects_bigtiff_pointers_in_classic_tiff(kind: int) -> None:
+    """An eight-byte pointer type has no meaning in a classic TIFF's field."""
+    exif_ifd = 8 + 2 + 12 * 2 + 4 + len(_DATE)
+    data = _tiff(
+        [(0x0132, 2, 20, _DATE), (0x8769, kind, 1, struct.pack("<I", exif_ifd))],
+    )
+    data += struct.pack("<HHHII", 1, 0x9003, 2, 20, 8 + 2 + 12 * 2 + 4) + bytes(4)
+
+    found = _read_block(data)
+
+    assert_that(_bytes_of(found, "IFD0", 0x0132)).is_equal_to([_DATE])
+    assert_that(_bytes_of(found, "ExifIFD", 0x9003)).is_empty()
+    assert_that(found.problems).is_equal_to(
+        (("ExifIFD", f"TIFF: ExifIFD pointer has type {kind} and 1 values"),),
+    )

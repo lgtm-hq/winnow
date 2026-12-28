@@ -259,15 +259,18 @@ def parse_exif_offset(raw: str) -> int | ParseStatus:
     Returns:
         The offset in minutes; ``EMPTY`` for an empty or ``"   :  "`` value,
         which EXIF uses for "unknown", and for ``-00:00``, which states that
-        the local offset is unknown; ``MALFORMED`` for any other form, a
-        minute above 59 or an offset outside -12:00..+14:00.
+        the local offset is unknown; ``MALFORMED`` for any other form (one
+        without the colon, whatever its sign), a minute above 59 or an
+        offset outside -12:00..+14:00.
     """
     text = raw.strip(_EXIF_PADDING)
-    if text in ("", ":") or text in _UNKNOWN_LOCAL_OFFSETS:
+    if text in ("", ":"):
         return ParseStatus.EMPTY
     match = _EXIF_OFFSET.fullmatch(text)
     if match is None:
         return ParseStatus.MALFORMED
+    if text in _UNKNOWN_LOCAL_OFFSETS:
+        return ParseStatus.EMPTY
     minutes = _offset_minutes(*match.groups())
     return ParseStatus.MALFORMED if minutes is None else minutes
 
