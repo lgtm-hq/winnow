@@ -118,9 +118,9 @@ def apply_move(
         source: Existing file, directory, or symlink to move.
         destination: Destination path to create or replace.
         backup_options: Backup configuration for a replaced destination.
-        ledger: Record shared by all steps, which receives the backup. A failed
-            move that restored the destination from its staged copy notes there
-            what the copy stands for.
+        ledger: Record shared by all steps, which receives the backup and what is
+            set aside. A failed move that restored the destination from its staged
+            copy notes there what the copy stands for.
 
     Returns:
         Applied operation with its log entry and lifecycle hooks.
@@ -156,6 +156,7 @@ def apply_move(
             source=source,
             destination=destination,
             staging=staging,
+            ledger=ledger,
         )
         _execute_replace(source=source, destination=destination, staging=staging)
     except (OSError, shutil.Error) as error:
@@ -168,6 +169,8 @@ def apply_move(
             error=error,
         ) from error
 
+    ledger.set_aside.add(staging.destination_tombstone, staging.source_tombstone)
+    ledger.set_aside.follow(destination)
     log = OperationLog(
         operation=FileOperation.MOVE,
         source=given_source,
@@ -184,6 +187,7 @@ def apply_move(
             ledger=ledger,
         ),
         commit=lambda: _txn._commit_tombstones(
+            ledger.set_aside,
             staging.destination_tombstone,
             staging.source_tombstone,
         ),
@@ -386,7 +390,12 @@ def _retire_copied_source(
             matches=lambda path: (
                 moved is not None
                 and ledger.recognizes(path, moved)
-                and same_content(path, original, additions=ledger.unchanged_backups)
+                and same_content(
+                    path,
+                    original,
+                    additions=ledger.unchanged_backups,
+                    omitted=ledger.set_aside.leave_out,
+                )
             ),
             report=report,
         )
@@ -562,9 +571,13 @@ def _move_failure(
         Structured operation error. When prior state could not be restored it is
         a ``FileSystemRecoveryError`` naming every path that still holds data.
     """
-    # The logs are not complete yet, so only what the undo itself made is shared.
+    # The logs are not complete yet, so nothing that depends on them is shared.
     report = RecoveryReport(
-        ledger=RecoveryLedger(stand_ins=ledger.stand_ins, remade=ledger.remade),
+        ledger=RecoveryLedger(
+            stand_ins=ledger.stand_ins,
+            remade=ledger.remade,
+            set_aside=ledger.set_aside,
+        ),
     )
     _restore_prior_state(
         source=source,
@@ -609,6 +622,7 @@ def _stage_existing_destination(
         destination,
         options=backup_options,
         created_directories=staging.backup_directories,
+        leave_out=ledger.set_aside.leave_out,
     )
     if destination_backup is not None:
         staging.backups.append(destination_backup)
@@ -624,6 +638,7 @@ def _stage_source_into_temp(
     source: Path,
     destination: Path,
     staging: _MoveStaging,
+    ledger: RecoveryLedger,
 ) -> None:
     """Move the source into staging, falling back to copy across devices.
 
@@ -631,6 +646,7 @@ def _stage_source_into_temp(
         source: Source path to move.
         destination: Destination path, used by the recursion guard.
         staging: Staging state to record the rename outcome in.
+        ledger: Record shared by all steps. What they set aside is not copied.
 
     Raises:
         OSError: When the rename fails for a reason other than ``EXDEV``, or
@@ -648,7 +664,11 @@ def _stage_source_into_temp(
             destination=destination,
             operation=FileOperation.MOVE,
         )
-        _txn.copy_path(source=source, destination=staging.temp_path)
+        _txn.copy_path(
+            source=source,
+            destination=staging.temp_path,
+            leave_out=ledger.set_aside.leave_out,
+        )
         staging.source_copied = True
         sync_path(staging.temp_path)
 

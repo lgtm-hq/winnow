@@ -346,6 +346,8 @@ class FileSystemTransaction:
             applied = operation()
         except FileSystemRecoveryError as error:
             self._steps.append(error)
+            for path in error.retained_paths:
+                self._ledger.set_aside.follow(path)
             raise
         self._logs.append(applied.log)
         self._steps.append(applied)

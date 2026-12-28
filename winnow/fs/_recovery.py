@@ -336,6 +336,7 @@ def discard_duplicate(
         path,
         of,
         additions=report.ledger.unchanged_backups if contained else None,
+        omitted=report.ledger.set_aside.leave_out,
         contained=contained,
     ):
         problem = f"kept {home or path}, which is not proven to equal {of}"

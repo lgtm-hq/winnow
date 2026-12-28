@@ -98,9 +98,9 @@ def test_create_backup_removes_partial_backup_on_failure(
     backup_directory = tmp_path / "backups"
     source.write_text("version: 1\n", encoding="utf-8")
 
-    def fail_copy(*, source: Path, destination: Path) -> None:
+    def fail_copy(*, source: Path, destination: Path, leave_out: object) -> None:
         """Write partial staging content then raise a deterministic failure."""
-        del source
+        del source, leave_out
         destination.write_text("partial\n", encoding="utf-8")
         raise OSError("copy failed")
 
@@ -121,9 +121,9 @@ def test_create_backup_preserves_copy_error_when_partial_cleanup_fails(
     backup_directory = tmp_path / "backups"
     source.write_text("version: 1\n", encoding="utf-8")
 
-    def fail_copy(*, source: Path, destination: Path) -> None:
+    def fail_copy(*, source: Path, destination: Path, leave_out: object) -> None:
         """Write partial staging content then raise a deterministic failure."""
-        del source
+        del source, leave_out
         destination.write_text("partial\n", encoding="utf-8")
         raise OSError("copy failed")
 

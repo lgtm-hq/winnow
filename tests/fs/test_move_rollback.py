@@ -607,7 +607,7 @@ def test_partial_copy_is_kept_when_its_source_vanished(
     source, destination = pair
     split_devices(monkeypatch)
 
-    def interrupted_copy(*, source: Path, destination: Path) -> None:
+    def interrupted_copy(*, source: Path, destination: Path, **_: object) -> None:
         """Copy the content, lose the source, then fail."""
         destination.write_bytes(source.read_bytes())
         source.unlink()

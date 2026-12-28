@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import shutil
 from pathlib import Path
+from typing import Any
 
 import pytest
 from assertpy import assert_that
@@ -694,12 +695,13 @@ def test_copy_overwrite_failure_removes_partial_tombstone(
         *,
         source: Path,
         destination: Path,
+        **options: Any,
     ) -> None:
         """Write a partial tombstone, then fail staging the overwritten file."""
         if source == tmp_path / "destination.txt":
             destination.write_text("partial\n", encoding="utf-8")
             raise OSError("staging copy failed")
-        copy_path_helper(source=source, destination=destination)
+        copy_path_helper(source=source, destination=destination, **options)
 
     monkeypatch.setattr(transaction_module, "copy_path", fail_destination_staging_copy)
 

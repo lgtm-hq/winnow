@@ -66,7 +66,8 @@ def apply_copy(
         source: Existing file, directory, or symlink to copy.
         destination: Destination path to create or replace.
         backup_options: Backup configuration for a replaced destination.
-        ledger: Record shared by all steps, which receives the backup.
+        ledger: Record shared by all steps, which receives the backup and what is
+            set aside.
 
     Returns:
         Applied operation with its log entry and lifecycle hooks.
@@ -91,7 +92,7 @@ def apply_copy(
     backup_directories: list[Path] = []
 
     try:
-        _stage_source_copy(source=source, temp_path=temp_path)
+        _stage_source_copy(source=source, temp_path=temp_path, ledger=ledger)
         original = locate_entry(source)
         if path_exists(destination):
             replaced = entry_identity(destination)
@@ -122,6 +123,7 @@ def apply_copy(
         drop_empty_directories(backup_directories)
         raise failure from error
 
+    ledger.set_aside.add(destination_tombstone)
     log = OperationLog(
         operation=FileOperation.COPY,
         source=source,
@@ -140,7 +142,10 @@ def apply_copy(
             backups=backups,
             ledger=ledger,
         ),
-        commit=lambda: _txn._commit_tombstones(destination_tombstone),
+        commit=lambda: _txn._commit_tombstones(
+            ledger.set_aside,
+            destination_tombstone,
+        ),
     )
 
 
@@ -425,6 +430,7 @@ def _stage_existing_destination(
         destination,
         options=backup_options,
         created_directories=backup_directories,
+        leave_out=ledger.set_aside.leave_out,
     )
     if backup_path is not None:
         backups.append(backup_path)
@@ -436,14 +442,20 @@ def _stage_source_copy(
     *,
     source: Path,
     temp_path: Path,
+    ledger: RecoveryLedger,
 ) -> None:
     """Copy the source into the staging path and flush it to stable storage.
 
     Args:
         source: Source path to copy.
         temp_path: Staging path next to the destination.
+        ledger: Record shared by all steps. What they set aside is not copied.
     """
-    _txn.copy_path(source=source, destination=temp_path)
+    _txn.copy_path(
+        source=source,
+        destination=temp_path,
+        leave_out=ledger.set_aside.leave_out,
+    )
     sync_path(temp_path)
 
 
