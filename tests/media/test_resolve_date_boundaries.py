@@ -187,6 +187,14 @@ def test_copy_of_an_outranked_original_never_lowers_the_apple_date(
         ),
         pytest.param(SourceKind.EXIF, "ExifIFD:MyDateTimeOriginal#0", id="exif-prefix"),
         pytest.param(
+            SourceKind.EXIF, "GPS:GPSDateStamp+GPSTimeStampBackup#0", id="gps-suffix"
+        ),
+        pytest.param(
+            SourceKind.XMP,
+            "xmp:http://example.com/DateTimeOriginal#:ModifyDate#0",
+            id="xmp-inside-a-namespace",
+        ),
+        pytest.param(
             SourceKind.XMP,
             "xmp:http://example.com/:LastDateCreatedCheck#0",
             id="xmp-inside-a-word",
@@ -275,12 +283,22 @@ def test_software_of_another_file_never_warns(
     assert_that(decision.warnings).is_empty()
 
 
-def test_equal_values_at_the_end_of_time_agree() -> None:
-    """The last representable moment still agrees with itself."""
-    last = "9999-12-31T23:59:59.999999"
+@pytest.mark.parametrize(
+    "other",
+    [
+        pytest.param("9999-12-31T23:59:59.999999", id="itself"),
+        pytest.param("9999-12-31T23:59:59", id="its-second"),
+    ],
+)
+def test_values_at_the_end_of_time_agree(other: str) -> None:
+    """The last representable moment agrees with every span that holds it.
+
+    Args:
+        other: The second original.
+    """
     observations = [
-        dto(last),
-        dto(last, locator="ExifIFD:DateTimeOriginal#1"),
+        dto("9999-12-31T23:59:59.999999"),
+        dto(other, locator="ExifIFD:DateTimeOriginal#1"),
     ]
 
     decision = resolve_capture_date(
@@ -302,3 +320,37 @@ def test_contradicting_copy_keeps_the_reset_warning() -> None:
 
     assert_that(decision.rule_id).is_equal_to("conflicting-capture")
     assert_that(decision.warnings).contains("suspicious-clock-default")
+
+
+@pytest.mark.parametrize(
+    "locator",
+    [
+        pytest.param("xmp:http://ns.adobe.com/exif/1.0/:{}#0", id="colon"),
+        pytest.param("xmp:http://ns.adobe.com/exif/1.0/{}#0", id="slash"),
+        pytest.param("xmp:{{http://ns.adobe.com/exif/1.0/}}{}#0", id="braces"),
+        pytest.param("XMP-exif:{}", id="prefix"),
+        pytest.param("xmp:exif:{}[1]", id="array-item"),
+    ],
+)
+@pytest.mark.parametrize("name", ["DateTimeOriginal", "DateCreated"])
+def test_every_way_to_write_a_namespace_reaches_the_rule(
+    name: str,
+    locator: str,
+) -> None:
+    """An XMP field is recognised however its namespace is written.
+
+    Args:
+        name: The field.
+        locator: The form of the locator.
+    """
+    field = obs(
+        Claim.CAPTURE_TIME,
+        SourceKind.XMP,
+        locator.format(name),
+        "2019-07-04T10:10:10",
+        540,
+    )
+
+    decision = resolve_capture_date(evidence(field), policy=policy())
+
+    assert_that(decision.chosen).is_equal_to((0,))

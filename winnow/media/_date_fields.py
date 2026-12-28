@@ -29,6 +29,10 @@ _NAMED_FIELDS: Final[dict[SourceKind, tuple[str, FieldKind]]] = {
 observation from that source)."""
 
 
+_GPS_FIELD: Final[str] = "gpsdatestamp+gpstimestamp"
+"""The EXIF reader's name for a GPS directory's date and time together."""
+
+
 def names_field(locator: str, field: str) -> bool:
     """Tell whether a locator names a field, by the field's whole name.
 
@@ -37,10 +41,10 @@ def names_field(locator: str, field: str) -> bool:
         field: The lower-case field name.
 
     Returns:
-        Whether the name stands between the start, ``:`` or ``/`` and the
-        end, ``#`` or ``[``.
+        Whether the name follows the start, ``:``, ``/`` or ``}`` (as in
+        ``{namespace}Name``) and only ``#<n>`` or ``[<n>]`` counters follow it.
     """
-    pattern = rf"(?:^|[:/]){re.escape(field)}(?:$|[#\[])"
+    pattern = rf"(?:^|[:/}}]){re.escape(field)}(?:#\d+|\[\d+\])*$"
     return re.search(pattern, locator.lower()) is not None
 
 
@@ -80,7 +84,7 @@ def _embedded_kind(source: SourceKind, locator: str) -> FieldKind | None:
         GPS for an EXIF GPS field, otherwise the XMP-style field kind.
     """
     if source is SourceKind.EXIF:
-        if locator.lower().startswith("gps:"):
+        if names_field(locator, _GPS_FIELD):
             return FieldKind.GPS
         if names_field(locator, "datetimeoriginal"):
             return FieldKind.ORIGINAL

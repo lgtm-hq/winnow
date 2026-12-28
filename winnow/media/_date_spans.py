@@ -201,12 +201,27 @@ def compare(first: Span, second: Span, *, tolerance: timedelta) -> Agreement:
     """
     if first.is_instant != second.is_instant:
         return Agreement.INCOMPARABLE
-    if first == second or (first.start < second.end and second.start < first.end):
+    if _starts_within(first, second) and _starts_within(second, first):
         return Agreement.AGREE
     gap = max(first.start, second.start) - min(first.end, second.end)
     if tolerance > timedelta(0) and gap <= tolerance:
         return Agreement.AGREE
     return Agreement.DIFFER
+
+
+def _starts_within(first: Span, second: Span) -> bool:
+    """Tell whether one span starts before another ends.
+
+    Args:
+        first: The span that starts.
+        second: The span that ends.
+
+    Returns:
+        Whether it does. An end cut to the last representable moment lies
+        after every start.
+    """
+    is_cut = second.end.replace(tzinfo=None) == datetime.max
+    return is_cut or first.start < second.end
 
 
 def states_as_much(witness: TimeValue, value: TimeValue) -> bool:

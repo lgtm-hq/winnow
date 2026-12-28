@@ -512,8 +512,9 @@ def _confirms(
     Returns:
         Whether the rule is confirmable, an independent GPS fix agrees at the
         value's own precision, nothing conflicts, every incomparable capture
-        field is a file name or a date-only ``DateCreated`` on the chosen
-        value's written day, and no warning in :data:`BLOCKS_CONFIRMED` applies.
+        field is a file name or a date-only ``DateCreated`` that agrees with the
+        chosen value's written date as far as it goes, and no warning in
+        :data:`BLOCKS_CONFIRMED` applies.
     """
     blocking_incomparable = any(
         _blocks_confirmation(entry, value=value) for entry in outcome.incomparable
@@ -537,8 +538,9 @@ def _blocks_confirmation(entry: Screened, *, value: TimeValue) -> bool:
 
     Returns:
         ``False`` for a file name, and for a date-only ``DateCreated`` that
-        writes the chosen value's calendar day; ``True`` for any other full
-        capture reading, whose unresolved clock could change the decision.
+        agrees with the chosen value's written date as far as it goes; ``True``
+        for any other full capture reading, whose unresolved clock could change
+        the decision.
     """
     kind = rule_of(entry).kind
     if kind is FieldKind.FILENAME:
