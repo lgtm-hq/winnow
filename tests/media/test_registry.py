@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import mimetypes
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -19,6 +19,7 @@ from winnow.media import (
     media_type_for_extension,
     normalize_extension,
 )
+from winnow.media import registry as registry_module
 from winnow.media.registry import EXTENSION_ONLY_FORMATS
 from winnow.models.media import MediaType
 
@@ -101,10 +102,11 @@ def test_default_formats_shrunk_to_raw_supplement() -> None:
     )
 
 
-def test_raw_supplement_is_seeded_into_mimetypes() -> None:
-    """Importing the registry seeds RAW extensions into ``mimetypes``."""
+def test_raw_supplement_is_seeded_into_private_host_table() -> None:
+    """The opt-in host MIME table knows every RAW extension (#464)."""
+    host_table = registry_module._host_mime_types()
     for extension, expected_mime_type in RAW_IMAGE_MIME_TYPES.items():
-        mime_type, _ = mimetypes.guess_type(f"photo.{extension}")
+        mime_type, _ = host_table.guess_type(f"photo.{extension}")
 
         assert_that(mime_type).described_as(extension).is_equal_to(
             expected_mime_type,
@@ -165,6 +167,31 @@ def test_registry_can_be_created_from_config_mapping() -> None:
     assert_that(registry.lookup("jpg")).is_none()
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("film.mkv.", ""),
+        ("mkv.", ""),
+        (".film.", ""),
+        ("/library/film.mkv.", ""),
+        ("C:\\library\\..mkv", ""),
+        ("/library/.mkv", ""),
+        ("...", ""),
+        (".mkv", "mkv"),
+        ("..MKV", "mkv"),
+        ("mkv", "mkv"),
+        ("Film.MKV", "mkv"),
+        ("archive.tar.gz", "gz"),
+    ],
+)
+def test_extension_normalization_is_the_same_on_every_python(
+    value: str,
+    expected: str,
+) -> None:
+    """Dots at either end of a name never change with the Python version."""
+    assert_that(registry_module.normalize_extension(value)).is_equal_to(expected)
+
+
 def test_unknown_extensions_return_none() -> None:
     """Lookup returns None for unknown extensions instead of raising."""
     registry = create_default_format_registry()
@@ -174,9 +201,12 @@ def test_unknown_extensions_return_none() -> None:
     assert_that(registry.lookup("pdf")).is_none()
 
 
-def test_mime_fallback_can_infer_unregistered_media_extension() -> None:
+def test_mime_fallback_can_infer_unregistered_media_extension(
+    host_mime_files: Callable[..., None],
+) -> None:
     """MIME fallback can classify unregistered image, video, or audio suffixes."""
-    fallback_registry = FormatRegistry(include_defaults=False)
+    host_mime_files()
+    fallback_registry = FormatRegistry(include_defaults=False, use_mime_fallback=True)
     strict_registry = FormatRegistry(
         include_defaults=False,
         use_mime_fallback=False,
@@ -186,9 +216,12 @@ def test_mime_fallback_can_infer_unregistered_media_extension() -> None:
     assert_that(strict_registry.lookup("svg")).is_none()
 
 
-def test_lookup_override_ignores_mime_fallback() -> None:
+def test_lookup_override_ignores_mime_fallback(
+    host_mime_files: Callable[..., None],
+) -> None:
     """Override lookup only answers from explicit registrations."""
-    registry = FormatRegistry(include_defaults=False)
+    host_mime_files()
+    registry = FormatRegistry(include_defaults=False, use_mime_fallback=True)
 
     assert_that(registry.lookup_override("svg")).is_none()
     assert_that(registry.lookup("svg")).is_equal_to(MediaType.IMAGE)

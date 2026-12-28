@@ -63,7 +63,7 @@ _CONDITION = (
 )
 # Exactly the scopes the pinned reusable's job requests.
 _PERMISSIONS = {"actions": "write", "checks": "read", "contents": "read"}
-# Inputs the pinned reusable (lgtm-ci v0.116.3) declares. Kept here so a typo
+# Inputs the pinned reusable (lgtm-ci v0.124.0) declares. Kept here so a typo
 # or an input removed upstream fails a test rather than the run at startup.
 _DECLARED_INPUTS = frozenset(
     {
@@ -89,7 +89,11 @@ _INPUTS = {
     "run-id": "${{ format('{0}', github.event.workflow_run.id) }}",
     "run-attempt": "${{ format('{0}', github.event.workflow_run.run_attempt) }}",
     "max-reruns": "1",
-    "signatures": "Docker info timed out after harden-runner initialized",
+    # <step name><TAB><text>: counts only when that step is the one that failed.
+    "signatures": (
+        "Wait for hardener Docker readiness"
+        "\tDocker info timed out after harden-runner initialized"
+    ),
     "egress-policy": "block",
     "egress-preset": "github-results",
 }

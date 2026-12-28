@@ -158,6 +158,29 @@ class ContentHash:
         return cls(algorithm=algorithm, digest=digest)
 
 
+class _Digest(Protocol):
+    """The part of a :mod:`hashlib` hash object that :class:`ContentHasher` uses.
+
+    ``hashlib`` has no public name for the type :func:`hashlib.new` returns.
+    """
+
+    def update(self, data: bytes, /) -> None:
+        """Feed ``data`` into the digest.
+
+        Args:
+            data: Bytes to add.
+        """
+        ...
+
+    def hexdigest(self) -> str:
+        """Return the digest of the bytes fed so far.
+
+        Returns:
+            Lowercase hexadecimal digest.
+        """
+        ...
+
+
 @runtime_checkable
 class ContentHasherProtocol(Protocol):
     """Hash a file's bytes into a :class:`ContentHash`.
@@ -245,7 +268,7 @@ class ContentHasher:
             return cls()
         return cls(algorithm=config.hash_algorithm)
 
-    def _new_digest(self) -> hashlib._Hash:
+    def _new_digest(self) -> _Digest:
         """Return a fresh hash object; ``usedforsecurity=False`` keeps MD5 on FIPS.
 
         Returns:
