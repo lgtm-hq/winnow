@@ -28,6 +28,7 @@ from winnow.fs.walk import (
     WalkScope,
     walk_files,
 )
+from winnow.media._suffix import name_suffix
 from winnow.media.registry import detect_media_type
 from winnow.models.config import WinnowConfig
 from winnow.models.enums import SymlinkPolicy
@@ -69,7 +70,7 @@ def _build_media_file(
     return MediaFile(
         path=location.path,
         media_type=media_type,
-        extension=path.suffix.lower(),
+        extension=name_suffix(location.path.name).lower(),
         size_bytes=st.st_size,
         creation_date=datetime.fromtimestamp(st.st_mtime).astimezone(),
     )

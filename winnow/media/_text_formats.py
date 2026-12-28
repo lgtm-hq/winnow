@@ -328,12 +328,7 @@ def svg(content: Content) -> bool:
     prefix, colon, local = head[position + 1 : name_end].partition(b":")
     if not colon or not prefix or local.lower() != b"svg":
         return False
-    tag_end = head.find(b">", name_end)
-    tag = head[name_end : tag_end if tag_end >= 0 else len(head)]
-    binding = b"xmlns:" + prefix + b"="
-    return any(
-        binding + quote + _SVG_NAMESPACE + quote in tag for quote in (b'"', b"'")
-    )
+    return attribute_value(head, name_end, b"xmlns:" + prefix) == _SVG_NAMESPACE
 
 
 _NAME_LIMIT: Final[int] = 64

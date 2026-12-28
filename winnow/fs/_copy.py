@@ -16,7 +16,7 @@ from pathlib import Path, PurePath
 # patchable helper bindings. Attributes are only resolved at call time, after
 # both modules have fully initialized.
 from winnow.fs import transaction as _txn
-from winnow.fs._cleanup import drop_empty_directories
+from winnow.fs._cleanup import CleanupStep, drop_empty_directories
 from winnow.fs._compare import (
     EntryRecord,
     entry_identity,
@@ -29,7 +29,6 @@ from winnow.fs._compare import (
 from winnow.fs._ledger import RecoveryLedger
 from winnow.fs._operation import (
     AppliedOperation,
-    RollbackStep,
     operation_error,
     validate_destination_parent,
     validate_source,
@@ -356,7 +355,7 @@ def _copy_failure(
         path=source,
         error=error,
     )
-    cleanups: list[RollbackStep] = [lambda: _txn._cleanup_path(temp_path)]
+    cleanups: list[CleanupStep] = [lambda: _txn._cleanup_path(temp_path)]
     if destination_tombstone is not None:
         tombstone = destination_tombstone
         if destination_renamed:

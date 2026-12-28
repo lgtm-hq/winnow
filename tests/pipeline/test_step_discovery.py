@@ -301,6 +301,21 @@ def test_discovery_follow_records_escaping_symlink(tmp_path: Path) -> None:
     assert_that(state.result.errors[0]).contains("escape.png")
 
 
+@pytest.mark.skipif(_WINDOWS, reason="names cannot end in a dot on Windows")
+def test_discovery_takes_the_extension_from_the_recorded_path(tmp_path: Path) -> None:
+    """A trailing dot is no extension, and a link's own name does not count."""
+    root = tmp_path / "root"
+    _write_png(root / "photo.PNG")
+    (root / "photo.PNG").rename(root / "dotted.")
+    _write_png(root / ".real" / "in.PNG")
+    (root / "alias").symlink_to(root / ".real" / "in.PNG")
+
+    state = _run(root, config=_follow_config())
+
+    found = {file.path.name: file.extension for file in state.files}
+    assert_that(found).is_equal_to({"dotted.": "", "in.PNG": ".png"})
+
+
 @pytest.mark.skipif(_WINDOWS, reason="symlink creation needs privileges on Windows")
 def test_discovery_follow_accepts_internal_symlink(tmp_path: Path) -> None:
     """Under FOLLOW a link whose target stays inside the root is collected once."""

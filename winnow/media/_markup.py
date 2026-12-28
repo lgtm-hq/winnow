@@ -223,8 +223,8 @@ def attribute_value(data: bytes, position: int, name: bytes) -> bytes | None:
         end = data.find(data[index : index + 1], index + 1)
         if end < 0:
             return None
-        before, equals, _ = data[position:index].rpartition(b"=")
-        if equals and before.split()[-1:] == [name]:
+        before, equals, gap = data[position:index].rpartition(b"=")
+        if equals and not gap.strip() and before.split()[-1:] == [name]:
             return data[index + 1 : end]
         position = end + 1
 

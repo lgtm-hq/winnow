@@ -404,6 +404,24 @@ def test_extract_image_metadata_swallows_malformed_exif(
     assert_that(metadata.captured_at).is_none()
 
 
+@pytest.mark.parametrize(
+    "exif",
+    [b"Exif\0\0II*\0\x08\0", b"Exif\0\0II+\0\x08\0"],
+    ids=["tiff", "bigtiff"],
+)
+def test_cut_exif_header_keeps_the_structure(tmp_path: Path, exif: bytes) -> None:
+    """EXIF that stops inside its header costs only the capture time."""
+    path = tmp_path / "cut.png"
+    Image.new("RGB", (64, 48)).save(path, exif=exif)
+
+    metadata = extract_image_metadata(path)
+
+    assert_that((metadata.width, metadata.height)).is_equal_to((64, 48))
+    assert_that(metadata.image_format).is_equal_to("PNG")
+    assert_that(metadata.captured_at).is_none()
+    assert_that(read_maker_note_tags(path)).is_empty()
+
+
 def test_extract_image_metadata_ignores_zero_date_time_original(
     tmp_path: Path,
 ) -> None:

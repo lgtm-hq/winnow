@@ -434,6 +434,20 @@ def test_running_out_of_memory_is_not_a_failed_file(
         entry_point(path)
 
 
+def test_common_formats_are_asked_before_rare_ones(tmp_path: Path) -> None:
+    """Loading the HEIF decoder does not put rare parsers before JPEG."""
+    pytest.importorskip("pillow_heif")
+    code = """
+import json
+from winnow._image_open import register_heif_decoder
+assert register_heif_decoder()
+from PIL import Image
+print(json.dumps([Image.ID.index("JPEG") < Image.ID.index("IM"), Image.ID[-1]]))
+"""
+
+    assert_that(_run_python(code, cwd=tmp_path)).is_equal_to([True, "HEIF"])
+
+
 def test_running_out_of_memory_once_does_not_disable_heic(tmp_path: Path) -> None:
     """A failure that is not the decoder's own is not remembered."""
     code = """

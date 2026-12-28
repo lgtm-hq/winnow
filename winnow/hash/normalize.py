@@ -13,13 +13,14 @@ before the change are never compared with hashes made after it.
 from __future__ import annotations
 
 import reprlib
-import struct
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Final
 
 from loguru import logger
 from PIL import ExifTags, Image, TiffImagePlugin
+
+from winnow._image_open import EXIF_READ_ERRORS
 
 HASH_PROFILE_ID: Final[str] = "orientation"
 """Name of the preprocessing applied before a perceptual hash."""
@@ -30,14 +31,6 @@ HASH_PROFILE_VERSION: Final[int] = 1
 _ORIENTATION_TAG: Final[int] = ExifTags.Base.Orientation.value
 _EXIF_INFO_KEYS: Final[tuple[str, ...]] = ("exif", "Raw profile type exif")
 _XMP_INFO_KEYS: Final[tuple[str, ...]] = ("XML:com.adobe.xmp", "xmp")
-_EXIF_READ_ERRORS: Final[tuple[type[Exception], ...]] = (
-    OSError,
-    ValueError,
-    SyntaxError,
-    KeyError,
-    TypeError,
-    struct.error,
-)
 
 
 class OrientationStatus(StrEnum):
@@ -140,7 +133,7 @@ def _read_orientation(image: Image.Image) -> int | OrientationStatus:
     source = getattr(image, "filename", "") or "in-memory image"
     try:
         value = _pending_exif(image).get(_ORIENTATION_TAG)
-    except _EXIF_READ_ERRORS as error:
+    except EXIF_READ_ERRORS as error:
         logger.warning("unreadable EXIF in {}, not rotating: {}", source, error)
         return OrientationStatus.INVALID
     if value is None:

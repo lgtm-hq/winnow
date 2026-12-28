@@ -90,6 +90,7 @@ def _load_heif_decoder() -> str | None:
         import pillow_heif
 
         pillow_heif.libheif_info()
+        Image.preinit()  # Common formats first; ``init`` adds the others.
         Image.init()
         pillow_heif.register_heif_opener()
     except MemoryError:
