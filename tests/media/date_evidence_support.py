@@ -164,9 +164,10 @@ def obs(
     )
     if fields:
         raise TypeError(f"unknown fields: {sorted(fields)}")
-    return observation.model_copy(
+    identified: Observation = observation.model_copy(
         update={"id": observation_id(observation, snapshot=SNAPSHOT)},
     )
+    return identified
 
 
 def dto(
