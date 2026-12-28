@@ -46,7 +46,7 @@ from winnow.models.pipeline import PipelineResult, RunMetadata
 from winnow.pipeline import DiscoveryStep, PipelineContext, RunState
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
 _MIDI = (
     b"MThd"
@@ -1477,7 +1477,7 @@ def test_follow_holds_one_entry_per_untyped_file(tmp_path: Path) -> None:
         )
         classified = inventory._Classified(
             entry=entry,
-            identity=(status.st_dev, status.st_ino),
+            opened=inventory._FileState.from_stat(status),
         )
         assert_that(list(claims.offer(classified))).is_empty()
 
@@ -1489,8 +1489,8 @@ def test_follow_holds_one_entry_per_untyped_file(tmp_path: Path) -> None:
     assert_that([event.path for event in events]).is_equal_to(names[1:])
 
 
-def _rewrite_keeping_size_and_mtime(path: Path) -> None:
-    """Rewrite a file with the same bytes and restore its mtime.
+def _rewrite_keeping_size_and_mtime(path: Path, content: bytes | None = None) -> None:
+    """Rewrite a file in place, keeping its size, and restore its mtime.
 
     The rewrite repeats until the inode change time moves, so the test does
     not depend on the filesystem's timestamp granularity (ext4's clock is
@@ -1498,9 +1498,11 @@ def _rewrite_keeping_size_and_mtime(path: Path) -> None:
 
     Args:
         path: The file.
+        content: New bytes of the same length; the same bytes when omitted.
     """
     original = path.stat()
-    content = path.read_bytes()
+    content = path.read_bytes() if content is None else content
+    assert_that(content).is_length(original.st_size)
     deadline = time.monotonic() + 5
     while True:
         path.write_bytes(content)
@@ -1599,9 +1601,226 @@ def test_follow_reports_a_name_whose_file_is_gone_after_it_was_read(
         detection=None,
     )
 
-    counted = list(claims.offer(inventory._Classified(entry=entry, identity=(1, 2))))
+    opened = inventory._FileState(
+        device=1,
+        inode=2,
+        size=1,
+        mtime_ns=0,
+        ctime_ns=0,
+    )
+    counted = list(claims.offer(inventory._Classified(entry=entry, opened=opened)))
 
     assert_that(counted).is_empty()
     assert_that([(event.kind, event.path) for event in events]).is_equal_to(
         [(WalkEventKind.UNREADABLE_ENTRY, gone)],
     )
+
+
+# --- Refresh onto main with #480 (#366, PR 490) -------------------------------
+
+
+def _act_before_second_name(
+    monkeypatch: pytest.MonkeyPatch,
+    action: Callable[[], object],
+) -> None:
+    """Run ``action`` once, after the walk's first name was handled.
+
+    The second name has passed the walk's own checks by then, so only the
+    inventory can notice what ``action`` did.
+
+    Args:
+        monkeypatch: Fixture used to wrap ``iter_regular_files``.
+        action: The change to make.
+    """
+    real_walk = inventory.iter_regular_files
+
+    def acting_walk(*args: Any, **kwargs: Any) -> Iterator[Path]:
+        for position, path in enumerate(real_walk(*args, **kwargs)):
+            if position == 1:
+                action()
+            yield path
+
+    monkeypatch.setattr(inventory, "iter_regular_files", acting_walk)
+
+
+def _swap_in(target: Path, content: bytes) -> None:
+    """Replace a file with a new one, as an atomic save does.
+
+    Args:
+        target: The file to replace.
+        content: The new file's bytes.
+    """
+    staged = target.with_name(".staged")
+    staged.write_bytes(content)
+    staged.replace(target)
+
+
+@pytest.mark.parametrize("fast", [False, True])
+@pytest.mark.parametrize("change", ["typed", "untyped", "in-place"])
+def test_follow_replaced_target_is_not_a_duplicate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    change: str,
+    fast: bool,
+) -> None:
+    """A target replaced between two of its names leaves the result incomplete."""
+    if change == "untyped":
+        target = tmp_path / "z.txt"
+        target.write_text("just text\n")
+        link = tmp_path / "a_link.txt"
+    else:
+        target = _write_jpeg(tmp_path / "z.jpg")
+        link = tmp_path / "a_link.jpg"
+    link.symlink_to(target)
+    old_size = target.stat().st_size
+
+    def replace_target() -> None:
+        if change == "in-place":
+            _rewrite_keeping_size_and_mtime(target, b"x" * old_size)
+        else:
+            _swap_in(target, target.read_bytes() + b"more text\n" * 50)
+
+    _act_before_second_name(monkeypatch, replace_target)
+
+    stats = collect_directory_stats(tmp_path, policy=_follow(), fast=fast)
+
+    assert_that(stats.total_files).is_equal_to(1)
+    assert_that(stats.total_bytes).is_equal_to(old_size)
+    assert_that(stats.complete).is_false()
+    assert_that(stats.unreadable_examples).is_equal_to((target,))
+    assert_that(stats.skipped_by_reason).does_not_contain_key(WalkEventKind.DUPLICATE)
+
+
+def test_follow_counts_the_new_file_when_only_it_has_a_type(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An untyped target replaced by a picture counts once, as the picture."""
+    picture = _write_jpeg(tmp_path / "source" / "p.jpg").read_bytes()
+    root = tmp_path / "root"
+    root.mkdir()
+    target = root / "z.jpg"
+    target.write_text("just text\n")
+    (root / "a_link.jpg").symlink_to(target)
+    _act_before_second_name(monkeypatch, lambda: _swap_in(target, picture))
+
+    stats = collect_directory_stats(root, policy=_follow())
+
+    assert_that(dict(stats.counts_by_type)).is_equal_to({MediaType.IMAGE: 1})
+    assert_that(stats.total_files).is_equal_to(1)
+    assert_that(stats.total_bytes).is_equal_to(len(picture))
+    assert_that(stats.complete).is_true()
+
+
+def test_follow_reports_a_counted_target_that_is_gone(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A counted target deleted before its next name is not a duplicate."""
+    target = _write_jpeg(tmp_path / "z.jpg")
+    (tmp_path / "a_link.jpg").symlink_to(target)
+    _act_before_second_name(monkeypatch, target.unlink)
+
+    stats = collect_directory_stats(tmp_path, policy=_follow())
+
+    assert_that(stats.total_files).is_equal_to(1)
+    assert_that(stats.unreadable_examples).is_equal_to((target,))
+    assert_that(stats.skipped_by_reason).is_empty()
+
+
+def test_follow_reports_a_link_retargeted_to_a_replaced_counted_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The opened file is compared with the counted one, not only its path."""
+    counted = _write_jpeg(tmp_path / "a.jpg")
+    notes = tmp_path / "x_notes.txt"
+    notes.write_text("just text\n")
+    link = tmp_path / "b_link.jpg"
+    link.symlink_to(notes)
+
+    def retargeting_detect(path: Path, **kwargs: Any) -> DetectionResult:
+        if path == link:
+            _swap_in(counted, counted.read_bytes() + b"more")
+            link.unlink()
+            link.symlink_to(counted)
+        return detect(path, **kwargs)
+
+    monkeypatch.setattr(inventory, "detect", retargeting_detect)
+    events: list[WalkEvent] = []
+
+    entries = list(iter_inventory(tmp_path, policy=_follow(), on_event=events.append))
+
+    assert_that([entry.path for entry in entries]).is_equal_to([counted, notes])
+    assert_that(
+        [(event.kind, event.path, event.message) for event in events]
+    ).is_equal_to(
+        [(WalkEventKind.UNREADABLE_ENTRY, link, inventory.FILE_CHANGED)],
+    )
+
+
+@pytest.mark.parametrize("fast", [False, True])
+@pytest.mark.parametrize("name", ["jpg", "noext", ".jpg", "a."])
+def test_suffixless_name_is_not_an_extension(
+    tmp_path: Path,
+    *,
+    name: str,
+    fast: bool,
+) -> None:
+    """A name with no suffix has no extension and gives no type."""
+    path = tmp_path / name
+    path.touch()
+
+    file_info = inspect_file(path, fast=fast)
+    stats = collect_directory_stats(tmp_path, fast=fast)
+
+    assert_that(file_info.extension).is_equal_to("")
+    assert_that(file_info.media_type).is_none()
+    assert_that(stats.counts_by_type).is_empty()
+    assert_that(stats.typed_by_name or {}).is_empty()
+
+
+@pytest.mark.parametrize("is_jpeg", [True, False])
+@pytest.mark.parametrize(
+    "name",
+    ["IMG_0001.bin", "photo.JPG", "jpg", "noext", "a.", ".jpg", ".a.jpg", "..mkv"],
+)
+def test_detect_stats_and_info_agree_on_a_name(
+    tmp_path: Path,
+    *,
+    name: str,
+    is_jpeg: bool,
+) -> None:
+    """All three give one type, and ``fast`` gives the detector's name answer.
+
+    ``stats`` skips hidden names, as Discovery does, so only ``detect`` and
+    ``info`` type those.
+    """
+    path = tmp_path / name
+    if is_jpeg:
+        Image.new("RGB", (8, 8)).save(path, format="JPEG")
+    else:
+        path.touch()
+    detection = detect(path)
+    skipped: list[WalkEvent] = []
+
+    typed = list(iter_inventory(tmp_path, on_event=skipped.append))
+    named = list(iter_inventory(tmp_path, fast=True))
+
+    assert_that(inspect_file(path).media_type).is_equal_to(detection.media_type)
+    assert_that(inspect_file(path, fast=True).media_type).is_equal_to(
+        detection.extension_media_type,
+    )
+    if name.startswith("."):
+        assert_that(typed + named).is_empty()
+        assert_that([event.kind for event in skipped]).is_equal_to(
+            [WalkEventKind.HIDDEN],
+        )
+    else:
+        assert_that([entry.media_type for entry in typed]).is_equal_to(
+            [detection.media_type],
+        )
+        assert_that([entry.media_type for entry in named]).is_equal_to(
+            [detection.extension_media_type],
+        )

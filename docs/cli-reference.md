@@ -90,11 +90,14 @@ Directories below `organize.max_depth`, and directories already visited through 
 path, are not entered and are not counted as skipped entries. A symlink loop (a link to
 itself) is a skipped symlink, or an unreadable file under `symlink_policy: follow`.
 Under `follow`, a file reached under several names (its resolved path) is counted once,
-under the first name that gives it a media type, as discovery does; the other names are
-skipped duplicates and are not read again. Two hard links are two files, as in
-discovery. A name whose link changes while it is read no longer names the file that was
-read: it is counted as an unreadable file (`link changed while it was read`), and the
-files it pointed to are counted under their own names.
+under the first name that gives it a media type, as discovery does; its other names are
+skipped duplicates, and are not read once it is counted. If the file is replaced or
+changed between two of its names, the later name is counted as an unreadable file and
+`Coverage` is `incomplete`, because the totals may describe the older file. Two hard
+links are two files, as in discovery. A name whose link changes while it is read no
+longer names the file that was read: it is counted as an unreadable file
+(`link changed while it was read`), and the files it pointed to are counted under their
+own names.
 
 Each file is identified the way discovery identifies it: by its content, so a JPEG named
 `IMG_0001.bin` is an image and a text file named `clip.mp4` is unknown. When no content
@@ -103,6 +106,10 @@ an image by name). Those files are counted in `Typed by extension only`, not in 
 per-type rows. `--fast` types every file by its extension instead; the table then says
 `extension only`. It still opens each file, without reading it, so a file that cannot be
 opened is unreadable rather than counted by name.
+
+An extension is what follows the last dot, leading dots aside. A file named `jpg` or
+`a.` has none: only its content can give it a type, so with `--fast` it is unknown.
+`info` follows the same rule and shows `(none)` as the `Extension`.
 
 Sizes and times come from the file that was opened, so a file replaced during the scan
 is counted as the file that was read.

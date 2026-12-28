@@ -29,7 +29,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum, auto
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, NamedTuple
 
 from winnow.exceptions import MediaError
 from winnow.fs.walk import (
@@ -42,6 +42,7 @@ from winnow.fs.walk import (
 )
 from winnow.media._detect import detect
 from winnow.media._detect_base import DECISION_PREFIX
+from winnow.media._suffix import name_suffix
 from winnow.media.registry import (
     DEFAULT_FORMAT_REGISTRY,
     FormatRegistry,
@@ -58,6 +59,7 @@ if TYPE_CHECKING:
     from winnow.media._detect_base import DetectionResult
 
 __all__ = [
+    "FILE_CHANGED",
     "LINK_CHANGED",
     "MAX_UNREADABLE_EXAMPLES",
     "Classification",
@@ -86,6 +88,9 @@ _EPOCH: Final[datetime] = datetime(1970, 1, 1, tzinfo=UTC)
 
 LINK_CHANGED: Final[str] = "link changed while it was read"
 """Event message for a name that no longer resolves to the file it opened."""
+
+FILE_CHANGED: Final[str] = "file changed after it was read under another name"
+"""Event message for a name whose file is not as it was when first read."""
 
 
 class Classification(StrEnum):
@@ -235,7 +240,7 @@ class FileInfo:
     Args:
         path: The file.
         media_type: Detected media type, or ``None`` when unknown.
-        extension: Normalized extension of the file name.
+        extension: Normalized extension of the file name, ``""`` without one.
         size_bytes: Size in bytes.
         modified: Modification time (UTC).
         accessed: Access time (UTC).
@@ -406,21 +411,53 @@ def iter_regular_files(
         yield path
 
 
-_Identity = tuple[int, int]
-"""``(st_dev, st_ino)`` of a file that was opened."""
+class _FileState(NamedTuple):
+    """What tells one state of a file from another, whatever name led to it.
+
+    Args:
+        device: ``st_dev``.
+        inode: ``st_ino``.
+        size: Size in bytes.
+        mtime_ns: Modification time in nanoseconds.
+        ctime_ns: Inode change time in nanoseconds.
+    """
+
+    device: int
+    inode: int
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+
+    @classmethod
+    def from_stat(cls, status: os.stat_result) -> _FileState:
+        """Build the state from a ``stat`` result.
+
+        Args:
+            status: The result.
+
+        Returns:
+            The state.
+        """
+        return cls(
+            device=status.st_dev,
+            inode=status.st_ino,
+            size=status.st_size,
+            mtime_ns=status.st_mtime_ns,
+            ctime_ns=status.st_ctime_ns,
+        )
 
 
 @dataclass(frozen=True, slots=True)
 class _Classified:
-    """A classified file and the identity of the file actually opened.
+    """A classified file and the state of the file actually opened.
 
     Args:
         entry: The public entry.
-        identity: Device and inode of the opened file.
+        opened: State of the opened file.
     """
 
     entry: InventoryEntry
-    identity: _Identity
+    opened: _FileState
 
 
 def _classify(
@@ -430,7 +467,7 @@ def _classify(
     fast: bool,
     report: Callable[[WalkEvent], None],
 ) -> _Classified | None:
-    """Classify one file, taking its size, time and identity from the opened file.
+    """Classify one file, taking its size, time and state from the opened file.
 
     Args:
         path: The file.
@@ -454,10 +491,10 @@ def _classify(
             path=path,
             size_bytes=opened.st_size,
             modified=_utc_from_ns(opened.st_mtime_ns),
-            media_type=registry.lookup(path.name),
+            media_type=registry.lookup(name_suffix(path.name)),
             detection=None,
         )
-        return _Classified(entry=entry, identity=(opened.st_dev, opened.st_ino))
+        return _Classified(entry=entry, opened=_FileState.from_stat(opened))
     detection = detect(path, registry=registry)
     snapshot = detection.snapshot
     if snapshot is None:
@@ -472,7 +509,14 @@ def _classify(
         media_type=detection.media_type,
         detection=detection,
     )
-    return _Classified(entry=entry, identity=(snapshot.device, snapshot.inode))
+    state = _FileState(
+        device=snapshot.device,
+        inode=snapshot.inode,
+        size=snapshot.size,
+        mtime_ns=snapshot.mtime_ns,
+        ctime_ns=snapshot.ctime_ns,
+    )
+    return _Classified(entry=entry, opened=state)
 
 
 @dataclass(slots=True)
@@ -481,10 +525,12 @@ class _Pending:
 
     Args:
         first: The first name's entry, the one counted if no name types it.
+        opened: State of the file when that entry was read.
         others: Later untyped names for the same file.
     """
 
     first: InventoryEntry
+    opened: _FileState
     others: list[Path] = field(default_factory=list)
 
 
@@ -500,7 +546,9 @@ class _FollowClaims:
     name for the file is a duplicate. A name with no type never claims: the
     first untyped name of a file is held until the walk ends and counted
     only when no name for the file gave a type. The other names are
-    duplicates.
+    duplicates, unless the file changed since it was read: such a name is
+    reported unreadable, so totals taken from the old file are never called
+    complete.
 
     Args:
         report: Receives the duplicate and read-error events.
@@ -508,55 +556,65 @@ class _FollowClaims:
 
     def __init__(self, report: Callable[[WalkEvent], None]) -> None:
         self._report = report
-        self._claimed: set[Path] = set()
+        self._claimed: dict[Path, _FileState] = {}
         self._pending: dict[Path, _Pending] = {}
 
     def already_claimed(self, path: Path) -> bool:
         """Report, and skip, a name whose target is already counted.
 
         Resolves the name before any content is read, so a name for a counted
-        file is not detected again. The file opened later has the final say
-        for every other name.
+        file is not detected again. It is a duplicate only while the file is
+        as it was when counted, and unreadable otherwise. The file opened
+        later has the final say for every other name.
 
         Args:
             path: The name.
 
         Returns:
-            ``True`` when the name was reported as a duplicate.
+            ``True`` when the name was reported and must not be read.
         """
         try:
             target = path.resolve()
         except (OSError, RuntimeError):
             return False
-        if target not in self._claimed:
+        counted = self._claimed.get(target)
+        if counted is None:
             return False
-        self._duplicate(path)
+        try:
+            current = _FileState.from_stat(os.stat(target))
+        except OSError as exc:
+            self._unreadable(path, _error_text(exc))
+            return True
+        self._repeated(path, unchanged=current == counted)
         return True
 
     def offer(self, classified: _Classified) -> Iterator[InventoryEntry]:
         """Count a file now, hold it, or report it as a duplicate or unreadable.
 
         Args:
-            classified: A classified file and its opened identity.
+            classified: A classified file and its opened state.
 
         Yields:
             The entry when it claims its file.
         """
         entry = classified.entry
-        target = self._verified_target(entry.path, classified.identity)
+        target = self._verified_target(entry.path, classified.opened)
         if target is None:
             return
-        if target in self._claimed:
-            self._duplicate(entry.path)
+        counted = self._claimed.get(target)
+        if counted is not None:
+            self._repeated(entry.path, unchanged=classified.opened == counted)
             return
         if entry.media_type is None:
             pending = self._pending.get(target)
             if pending is None:
-                self._pending[target] = _Pending(first=entry)
-            else:
+                self._pending[target] = _Pending(entry, opened=classified.opened)
+            elif classified.opened == pending.opened:
                 pending.others.append(entry.path)
+            else:
+                self._unreadable(entry.path, FILE_CHANGED)
             return
-        self._claimed.add(target)
+        self._claimed[target] = classified.opened
         held = self._pending.pop(target, None)
         if held is not None:
             for loser in (held.first.path, *held.others):
@@ -575,12 +633,12 @@ class _FollowClaims:
             yield held.first
         self._pending.clear()
 
-    def _verified_target(self, path: Path, identity: _Identity) -> Path | None:
+    def _verified_target(self, path: Path, opened: _FileState) -> Path | None:
         """Resolve a name and check it still names the file that was opened.
 
         Args:
             path: The name.
-            identity: Device and inode of the file opened for it.
+            opened: State of the file opened for it.
 
         Returns:
             The resolved path, or ``None`` after reporting the name unreadable
@@ -595,7 +653,7 @@ class _FollowClaims:
         except RuntimeError:
             self._unreadable(path, SYMLINK_LOOP)
             return None
-        if (status.st_dev, status.st_ino) != identity:
+        if (status.st_dev, status.st_ino) != (opened.device, opened.inode):
             self._unreadable(path, LINK_CHANGED)
             return None
         return target
@@ -608,6 +666,18 @@ class _FollowClaims:
             message: Why.
         """
         self._report(_event(WalkEventKind.UNREADABLE_ENTRY, path, message))
+
+    def _repeated(self, path: Path, *, unchanged: bool) -> None:
+        """Report another name for a counted file.
+
+        Args:
+            path: The name.
+            unchanged: Whether the file is as it was when it was counted.
+        """
+        if unchanged:
+            self._duplicate(path)
+        else:
+            self._unreadable(path, FILE_CHANGED)
 
     def _duplicate(self, path: Path) -> None:
         """Report a name that does not count.
@@ -638,8 +708,9 @@ def iter_inventory(
     Under ``FOLLOW``, a file (one resolved path) reached under several names
     counts once, under the first name that gives it a media type (Discovery's
     rule); a name whose target is already counted is not read again. A name
-    whose link changed while it was read is reported unreadable. Files with
-    no type under any name are yielded after the walk, in walk order.
+    whose link changed while it was read, or whose file changed after it was
+    read under an earlier name, is reported unreadable. Files with no type
+    under any name are yielded after the walk, in walk order.
 
     Args:
         directory: Directory to walk.
@@ -937,8 +1008,8 @@ def _inspect_by_name(path: Path, registry: FormatRegistry) -> FileInfo:
         raise _not_regular(path)
     return FileInfo(
         path=path,
-        media_type=registry.lookup(path.name),
-        extension=normalize_extension(path.name),
+        media_type=registry.lookup(name_suffix(path.name)),
+        extension=normalize_extension(name_suffix(path.name)),
         size_bytes=opened.st_size,
         modified=_utc_from_ns(opened.st_mtime_ns),
         accessed=_utc_from_ns(opened.st_atime_ns),
@@ -991,7 +1062,7 @@ def _inspect_once(
     return FileInfo(
         path=path,
         media_type=media_type,
-        extension=normalize_extension(path.name),
+        extension=normalize_extension(name_suffix(path.name)),
         size_bytes=snapshot.size,
         modified=_utc_from_ns(snapshot.mtime_ns),
         accessed=_utc_from_ns(before.st_atime_ns),
