@@ -41,8 +41,8 @@ recognise:
   otherwise it is unknown, whatever puremagic or the extension says.
 * A plain-text file is non-media unless its own extension's marker is
   present (:data:`~winnow.media._text_formats.TEXT_MEDIA_MARKERS`): an
-  ``.svg`` holding prose is not an image, and a puremagic pattern found
-  in text (``#define``, ``%!``) does not make it one.
+  ``.svg`` holding prose or other XML is not an image, and a puremagic
+  pattern found in text (``#define``, ``%!``) does not make it one.
 
 Playlists (``.m3u``, ``.pls``, ``.asx`` and the others in
 :data:`~winnow.media._format_checks.PLAYLIST_EXTENSIONS`) are not media

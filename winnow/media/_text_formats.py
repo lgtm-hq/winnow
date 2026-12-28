@@ -8,10 +8,11 @@ keep the rules consistent:
 
 * :data:`TEXT_MEDIA_MARKERS`: for a plain-text file that no signature
   recognised, the marker its own extension needs. A text file named
-  ``.svg`` is an image only when it opens as XML; ``notes.svg`` holding
-  prose is not. Extensions without an entry here (XBM, Netpbm) need their
-  full signature; the extension-only formats (EPS, DXF, xfig) need their
-  marker (:mod:`winnow.media._extension_only`).
+  ``.svg`` is an image only when it opens as XML and no root element other
+  than SVG's was read; prose or an XML property list is not. Extensions
+  without an entry here (XBM, Netpbm) need their full signature; the
+  extension-only formats (EPS, DXF, xfig) need their marker
+  (:mod:`winnow.media._extension_only`).
 * :data:`TEXT_BASED_CONTAINERS`: signature containers that may match
   text. Any other signature is skipped for a file that is plain text, so
   ``NSVs are great`` or ``MAC & PC notes`` is never media.
@@ -27,6 +28,7 @@ from typing import Final
 
 from winnow.media._detect_base import Content
 from winnow.media._markup import (
+    attribute_value,
     element_named,
     skip_c_space,
     skip_space,
@@ -356,21 +358,66 @@ def xpm(content: Content) -> bool:
     return head.startswith((b"/* XPM */", b"! XPM2"), position)
 
 
-def _xml_start(content: Content) -> bool:
-    """Report whether a text file opens as XML: a declaration or a comment.
+def _svg_root_possible(content: Content) -> bool:
+    """Report whether a text file opens as XML whose root can be SVG's.
 
-    The marker a plain-text ``.svg`` needs when its root element lies past
-    the bytes read (a long prolog).
+    The marker a plain-text ``.svg`` needs when :func:`svg` did not
+    recognise it: the root element lies past the bytes read (a long
+    prolog), or it is a prefixed ``svg`` whose namespace cannot be read
+    without an XML parser. A root element that was read and is not ``svg``
+    in the SVG namespace is not an image, nor is a whole file without a
+    root element.
 
     Args:
         content: File content.
 
     Returns:
-        Whether ``<?xml`` or ``<!--`` comes first, after a BOM and space.
+        Whether ``<?xml``, ``<!--`` or ``<!DOCTYPE svg`` comes first, after
+        a BOM and space, and no other root element follows.
     """
     head = content.head
     position = skip_space(head, len(_BOM) if head.startswith(_BOM) else 0)
-    return head.startswith((b"<?xml", b"<!--", b"<!DOCTYPE svg"), position)
+    if not head.startswith((b"<?xml", b"<!--", b"<!DOCTYPE svg"), position):
+        return False
+    root = skip_xml_prolog(head, instructions=True, doctype=True)
+    if root is None:
+        return content.size > len(head)
+    return _svg_prefixed_or_cut(content, root)
+
+
+def _svg_prefixed_or_cut(content: Content, root: int) -> bool:
+    """Report whether the root tag may be a prefixed ``svg``, or is cut.
+
+    Namespaces in XML 1.0, 3: the binding may be written with references
+    (``&ns_svg;``, ``&#103;``) or come from a default in the DTD. Neither
+    is resolved here, so such a file stays an image: a drawing must not be
+    lost to a guess.
+
+    Args:
+        content: File content that :func:`svg` did not recognise.
+        root: Position after the prolog.
+
+    Returns:
+        Whether the root is ``svg`` with a prefix that is, or may be, bound
+        to the SVG namespace, or the bytes read end before that can be
+        told.
+    """
+    head = content.head
+    cut = content.size > len(head)
+    name_end = root
+    while name_end < len(head) and head[name_end] not in _NAME_END:
+        name_end += 1
+    if name_end == len(head):
+        return cut
+    prefix, colon, local = head[root:name_end].partition(b":")
+    if not (colon and prefix.startswith(b"<") and local.lower() == b"svg"):
+        return False
+    namespace = attribute_value(head, name_end, b"xmlns:" + prefix[1:])
+    if namespace is None:
+        return cut
+    if not namespace:
+        return b"<!DOCTYPE" in head[:root]
+    return b"&" in namespace or namespace == _SVG_NAMESPACE
 
 
 def _xpm1(content: Content) -> bool:
@@ -394,15 +441,15 @@ def _xpm1(content: Content) -> bool:
 
 
 TEXT_MEDIA_MARKERS: Final[dict[str, tuple[str, Callable[[Content], bool]]]] = {
-    "svg": ("svg", _xml_start),
+    "svg": ("svg", _svg_root_possible),
     "xpm": ("xpm", _xpm1),
 }
 """The marker a plain-text file needs under these extensions to be an image.
 
-Checked only when no signature recognised the file: an SVG whose root lies
-past the bytes read, or XPM 1. Every other text-based image needs its
-signature (FITS, XBM, Netpbm) or, for the extension-only formats, its
-marker.
+Checked only when no signature recognised the file: an SVG whose root the
+signature could not read whole, or XPM 1. Every other text-based image
+needs its signature (FITS, XBM, Netpbm) or, for the extension-only
+formats, its marker.
 """
 
 

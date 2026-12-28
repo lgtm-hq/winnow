@@ -92,9 +92,9 @@ def _past_doctype(data: bytes, position: int) -> int | None:
     """Return the position after a DOCTYPE starting at ``position``.
 
     W3C XML 1.0, 2.8 and 4.2: quoted system and public literals and entity
-    values may hold ``>``, ``[`` or ``]``; comments may hold quotes. The
-    scan skips quoted literals and comments whole and tracks the internal
-    subset's brackets, moving forward only.
+    values may hold ``>``, ``[`` or ``]``; comments and processing
+    instructions may hold those and quotes. The scan skips all of them
+    whole and tracks the internal subset's brackets, moving forward only.
 
     Args:
         data: Bytes to scan.
@@ -110,17 +110,11 @@ def _past_doctype(data: bytes, position: int) -> int | None:
     depth = 0
     while index < len(data):
         byte = data[index]
-        if byte in _QUOTES:
-            end = data.find(bytes([byte]), index + 1)
-            if end < 0:
+        if byte in _OPAQUE_START:
+            after = _past_opaque(data, index)
+            if after is None:
                 return None
-            index = end + 1
-            continue
-        if data.startswith(b"<!--", index):
-            end = data.find(b"-->", index + 4)
-            if end < 0:
-                return None
-            index = end + 3
+            index = index + 1 if after == -1 else after
             continue
         if byte == _OPEN_SUBSET:
             depth += 1
@@ -132,9 +126,28 @@ def _past_doctype(data: bytes, position: int) -> int | None:
     return None
 
 
+def _past_opaque(data: bytes, index: int) -> int | None:
+    """Return the position after a literal, comment or instruction at ``index``.
+
+    Args:
+        data: Bytes to scan.
+        index: Position of a quote or ``<``.
+
+    Returns:
+        The position after it, ``-1`` when other markup starts here, or
+        ``None`` when it is not closed.
+    """
+    quote = data[index : index + 1]
+    if quote != b"<":
+        return _past(data, index, quote, quote)
+    after = _past(data, index, b"<!--", b"-->")
+    return _past(data, index, b"<?", b"?>") if after == -1 else after
+
+
 _QUOTES: Final[frozenset[int]] = frozenset(b"\"'")
 _OPEN_SUBSET: Final[int] = ord("[")
 _CLOSE_SUBSET: Final[int] = ord("]")
+_OPAQUE_START: Final[frozenset[int]] = _QUOTES | frozenset(b"<")
 _TAG_END: Final[int] = ord(">")
 
 
@@ -183,4 +196,46 @@ def element_named(data: bytes, position: int, name: bytes) -> bool:
     return follow in {b">", b"/"} or (bool(follow) and follow[0] in _WHITESPACE)
 
 
-__all__ = ["element_named", "skip_c_space", "skip_space", "skip_xml_prolog"]
+def attribute_value(data: bytes, position: int, name: bytes) -> bytes | None:
+    """Return an attribute's value from the start tag open at ``position``.
+
+    W3C XML 1.0, 3.1: values are quoted and may hold ``>``; whitespace may
+    surround the ``=``. The scan skips values whole, moving forward only.
+
+    Args:
+        data: Bytes to scan.
+        position: Any position after the tag's name and before its
+            attributes.
+        name: Attribute name, prefix included.
+
+    Returns:
+        The value as written, empty when the tag ends without the
+        attribute, or ``None`` when ``data`` ends first.
+    """
+    while True:
+        index = position
+        while index < len(data) and data[index] not in _VALUE_OR_TAG_END:
+            index += 1
+        if index == len(data):
+            return None
+        if data[index] == _TAG_END:
+            return b""
+        end = data.find(data[index : index + 1], index + 1)
+        if end < 0:
+            return None
+        before, equals, _ = data[position:index].rpartition(b"=")
+        if equals and before.split()[-1:] == [name]:
+            return data[index + 1 : end]
+        position = end + 1
+
+
+_VALUE_OR_TAG_END: Final[frozenset[int]] = _QUOTES | {_TAG_END}
+
+
+__all__ = [
+    "attribute_value",
+    "element_named",
+    "skip_c_space",
+    "skip_space",
+    "skip_xml_prolog",
+]

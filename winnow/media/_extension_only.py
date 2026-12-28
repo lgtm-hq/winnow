@@ -209,8 +209,9 @@ def _dib(content: Content) -> bool:
     """Raw DIB: a bitmap header of a known size with sane fields.
 
     Microsoft ``BITMAPINFOHEADER`` and ``BITMAPCOREHEADER``: a known header
-    size, a non-zero width and height, one plane and 1, 4, 8, 16, 24 or 32
-    bits per pixel. The core header's width and height are 16-bit.
+    size, a positive width, a non-zero height (negative in a top-down
+    bitmap), one plane and 1, 4, 8, 16, 24 or 32 bits per pixel. The core
+    header's width and height are unsigned 16-bit.
 
     Args:
         content: File content.
@@ -226,7 +227,7 @@ def _dib(content: Content) -> bool:
         return False
     layout = "<HHHH" if size == 12 else "<iiHH"
     width, height, planes, bits = struct.unpack_from(layout, head, 4)
-    return width != 0 and height != 0 and planes == 1 and bits in _DIB_BIT_COUNTS
+    return width > 0 and height != 0 and planes == 1 and bits in _DIB_BIT_COUNTS
 
 
 _TGA_IMAGE_TYPES: Final[frozenset[int]] = frozenset({1, 2, 3, 9, 10, 11})

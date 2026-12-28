@@ -504,3 +504,178 @@ def test_svg_with_a_bom_and_doctype_first(tmp_path: Path) -> None:
     data = b"\xef\xbb\xbf  <!DOCTYPE svg PUBLIC" + b" x" * 40000 + b">\n<svg/>\n"
 
     assert_that(_detect_bytes(tmp_path, data, "x.svg").media_type).is_equal_to(IMAGE)
+
+
+# --- #460, pull request A: non-media typed as an image -----------------------
+
+_SVG_NS = b"http://www.w3.org/2000/svg"
+_XML = b'<?xml version="1.0" encoding="UTF-8"?>\n'
+_PLIST = (
+    _XML + b'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"'
+    b' "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+    b'<plist version="1.0"><dict><key>a</key><string>b</string></dict></plist>\n'
+)
+_XML_PLAYLIST = (
+    b"<!-- my songs -->\n<playlist><track>one.mp3</track><track>two.mp3</track>"
+    b"</playlist>\n"
+)
+_HEAD_BYTES = 64 * 1024
+
+
+def _filled_prolog(root: bytes, *, visible: int) -> bytes:
+    """Build XML whose root tag starts just before the end of the bytes read.
+
+    Args:
+        root: The root element.
+        visible: Bytes of ``root`` inside the bytes read.
+
+    Returns:
+        The document.
+    """
+    comment = b"x" * (_HEAD_BYTES - visible - len(_XML) - len(b"<!---->"))
+    return _XML + b"<!--" + comment + b"-->" + root
+
+
+def _assert_type_under_svg(
+    tmp_path: Path, data: bytes, expected: MediaType | None
+) -> None:
+    """Assert what ``data`` named ``.svg`` is typed, with and without the MIME table.
+
+    Args:
+        tmp_path: Directory to write in.
+        data: File bytes.
+        expected: Expected media type.
+    """
+    for fallback in (True, False):
+        registry = create_default_format_registry(use_mime_fallback=fallback)
+        result = _detect_bytes(tmp_path, data, "x.svg", registry=registry)
+
+        assert_that(result.media_type).described_as(
+            f"use_mime_fallback={fallback}"
+        ).is_equal_to(expected)
+        assert_that(result.container).is_equal_to("svg" if expected else "text")
+
+
+def test_xml_plist_named_svg_is_not_media(tmp_path: Path) -> None:
+    """An XML property list named ``.svg`` is plain text, not an image."""
+    _assert_type_under_svg(tmp_path, _PLIST, None)
+
+
+def test_xml_playlist_named_svg_is_not_media(tmp_path: Path) -> None:
+    """A commented XML playlist named ``.svg`` is plain text, not an image."""
+    _assert_type_under_svg(tmp_path, _XML_PLAYLIST, None)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"<!-- saved page --><html><body><svg/></body></html>\n",
+        _XML + b'<x:svg xmlns:x="http://example.invalid/not-svg"/>\n',
+        _XML + b"<x:svg/>\n",
+        _XML + b'<x:rect xmlns:x="' + _SVG_NS + b'"/>\n',
+        _XML + b"<svgs/>\n",
+        _XML + b"just words\n",
+        _XML,
+        b"<!-- only a comment -->\n",
+        b"<!-- saved page",
+        b'<?xml version="1.0"',
+        b"<!DOCTYPE svg [",
+        _filled_prolog(b"<plist version='1.0'>" + b"<a/>" * 50, visible=10),
+    ],
+    ids=[
+        "html",
+        "prefix-of-another-namespace",
+        "prefix-unbound",
+        "another-element-of-the-namespace",
+        "longer-name",
+        "no-markup",
+        "declaration-only",
+        "comment-only",
+        "comment-not-closed",
+        "declaration-not-closed",
+        "doctype-not-closed",
+        "root-name-at-the-end-of-the-window",
+    ],
+)
+def test_xml_without_an_svg_root_is_not_media(tmp_path: Path, data: bytes) -> None:
+    """XML whose root element is read and is not SVG's is non-media."""
+    _assert_type_under_svg(tmp_path, data, None)
+
+
+_DRAWING = b'<svg xmlns="' + _SVG_NS + b'" width="1" height="1"/>\n'
+_PREFIXED = b'<svg:svg xmlns:svg="' + _SVG_NS + b'"/>\n'
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        _DRAWING,
+        _XML + _DRAWING,
+        b"<!-- drawn by hand -->\n" + _DRAWING,
+        _XML + b"<!-- drawn by hand -->\n" + _DRAWING,
+        _XML + b"<svg/>\n",
+        _XML + b'<svg:svg version="1.1" xmlns:svg = "' + _SVG_NS + b'"/>\n',
+        _XML + b'<svg:svg id="a>b" xmlns:svg=\'' + _SVG_NS + b"'/>\n",
+        _XML
+        + b'<!DOCTYPE svg:svg [ <!ENTITY ns_svg "'
+        + _SVG_NS
+        + b'"> ]>\n<svg:svg xmlns:svg="&ns_svg;"/>\n',
+        _XML + b'<p:svg xmlns:p="http://www.w3.org/2000/sv&#103;"/>\n',
+        _XML
+        + b"<!DOCTYPE p:svg [ <!ENTITY a 'http://www.w3.org/'>"
+        + b" <!ENTITY b '2000/svg'> ]>\n<p:svg xmlns:p=\"&a;&b;\"/>\n",
+        _XML
+        + b"<!DOCTYPE p:svg [ <!ATTLIST p:svg xmlns:p CDATA #FIXED '"
+        + _SVG_NS
+        + b"'> ]>\n<p:svg/>\n",
+        b"<!DOCTYPE svg [<?editor ]?>]>" + _DRAWING,
+        b"<!DOCTYPE svg [<?editor it's > \" [ ?>]>" + _DRAWING,
+        _filled_prolog(_DRAWING, visible=0),
+        _filled_prolog(_DRAWING, visible=1),
+        _filled_prolog(_DRAWING, visible=3),
+        _filled_prolog(_DRAWING, visible=4),
+        _filled_prolog(b"<!-- more -->" + _DRAWING, visible=3),
+        _filled_prolog(_PREFIXED, visible=12),
+        _filled_prolog(_PREFIXED, visible=30),
+    ],
+    ids=[
+        "bare",
+        "declaration",
+        "comment",
+        "declaration-and-comment",
+        "no-namespace",
+        "prefix-spaced-binding",
+        "prefix-tag-end-in-a-value",
+        "prefix-bound-by-an-entity",
+        "prefix-bound-with-a-character-reference",
+        "prefix-bound-by-two-entities",
+        "prefix-bound-by-a-dtd-default",
+        "doctype-instruction-with-a-bracket",
+        "doctype-instruction-with-quotes",
+        "root-just-past-the-window",
+        "window-ends-after-the-bracket",
+        "window-ends-in-the-name",
+        "window-ends-after-the-name",
+        "window-ends-in-a-comment-opener",
+        "window-ends-before-the-binding",
+        "window-ends-in-the-binding",
+    ],
+)
+def test_svg_with_declaration_and_comment_is_image(tmp_path: Path, data: bytes) -> None:
+    """A real SVG stays an image, whatever its prolog and root tag look like."""
+    _assert_type_under_svg(tmp_path, data, IMAGE)
+
+
+@pytest.mark.parametrize("size", [16, 40], ids=["os2-short", "info"])
+def test_dib_negative_width_is_unknown(tmp_path: Path, size: int) -> None:
+    """A bitmap header with a negative width is not a DIB."""
+    data = struct.pack("<IiiHH", size, -1, 1, 1, 24) + b"\x00" * 32
+
+    assert_that(_detect_bytes(tmp_path, data, "x.dib").media_type).is_none()
+
+
+def test_dib_negative_height_is_image(tmp_path: Path) -> None:
+    """A negative height marks a top-down bitmap and stays an image."""
+    data = struct.pack("<IiiHH", 40, 1, -1, 1, 24) + b"\x00" * 32
+
+    assert_that(_detect_bytes(tmp_path, data, "x.dib").media_type).is_equal_to(IMAGE)
