@@ -21,6 +21,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+## [0.38.2] - 2026-12-28
+
+### Changed
+
+- **deps**: update dependency lgtm-hq/lgtm-ci to v0.131.0 (minor) (#549) (d34a097)
+
+### Fixed
+
+- **lint**: type-check against the locked dependencies in CI (#554) (7a556ab)
+
 ## [0.38.1] - 2026-12-28
 
 ### Changed
