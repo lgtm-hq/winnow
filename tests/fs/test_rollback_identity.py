@@ -374,6 +374,34 @@ def test_folder_that_cannot_be_removed_keeps_its_modes(
     assert_that(modes).is_equal_to([0o555, 0o500])
 
 
+@pytest.mark.parametrize("mode", [0o400, 0o000], ids=["listed", "closed"])
+def test_read_only_folder_in_a_locked_folder_is_removed(
+    tmp_path: Path,
+    mode: int,
+) -> None:
+    """A folder that cannot be entered does not hide the ones inside.
+
+    Args:
+        tmp_path: Working directory.
+        mode: Mode of the outer folder and of the innermost one.
+    """
+    outside = tmp_path / "outside"
+    outside.mkdir(mode=0o500)
+    top = tmp_path / "top"
+    inner = top / "inner"
+    (inner / "last").mkdir(parents=True)
+    (inner / "x").write_bytes(A)
+    (inner / "last" / "y").write_bytes(B)
+    (inner / "link").symlink_to(outside)
+    for folder, locked in ((inner / "last", mode), (inner, 0o500), (top, mode)):
+        folder.chmod(locked)
+
+    path_ops_module.remove_path(top)
+
+    assert_that(top.exists()).is_false()
+    assert_that(outside.stat().st_mode & 0o777).is_equal_to(0o500)
+
+
 def _calls_of(action: Callable[[], object]) -> int:
     """Return how many function calls an action makes."""
     calls = 0

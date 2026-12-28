@@ -71,10 +71,21 @@ def remove_path(path: Path) -> None:
     try:
         shutil.rmtree(path)
     except PermissionError:
-        modes = [(folder, os.stat(folder).st_mode) for folder, _, _ in os.walk(path)]
+        modes: list[tuple[str, int]] = []
+
+        def unlock(folder: str) -> None:
+            """Open a folder to its owner, and note the mode it had."""
+            modes.append((folder, os.stat(folder).st_mode))
+            os.chmod(folder, stat.S_IRWXU)
+
         try:
-            for folder, _ in modes:
-                os.chmod(folder, stat.S_IRWXU)
+            # Each folder is opened before the walk lists it.
+            unlock(str(path))
+            for folder, names, _ in os.walk(path):
+                for name in names:
+                    child = os.path.join(folder, name)
+                    if not os.path.islink(child):
+                        unlock(child)
             shutil.rmtree(path)
         except OSError:
             for folder, mode in reversed(modes):

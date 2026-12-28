@@ -71,6 +71,7 @@ import os
 import shutil
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import BinaryIO
 from uuid import uuid4
@@ -457,8 +458,8 @@ def _save_late_bytes(
     made: list[Path] = []
 
     def save(name: Path) -> None:
-        """Write the bytes to a new file."""
-        with name.open("xb") as file:
+        """Write the bytes to a new file, as private as the placeholder was."""
+        with open(name, "xb", opener=partial(os.open, mode=0o600)) as file:
             made.append(name)
             shutil.copyfileobj(reserved, file)
 

@@ -403,13 +403,13 @@ def test_late_bytes_that_cannot_be_saved_are_reported_as_lost(
         target.write(source.read(3))
         raise OSError(errno.ENOSPC, "injected")
 
-    working_open = Path.open
+    working_open = os.open
 
-    def refuse_open(self: Path, mode: str = "r", *args: Any) -> Any:
+    def refuse_open(path: Path, *args: Any, **kwargs: Any) -> int:
         """Refuse to make the file that would hold the bytes."""
-        if mode == "xb":
+        if Path(path).suffix == ".rec":
             raise OSError(errno.ENOSPC, "injected")
-        return working_open(self, mode, *args)
+        return working_open(path, *args, **kwargs)
 
     def steps(txn: FileSystemTransaction) -> None:
         """Delete the file and let saving a late write fail."""
@@ -418,7 +418,7 @@ def test_late_bytes_that_cannot_be_saved_are_reported_as_lost(
         if trouble == "disk-full":
             monkeypatch.setattr(shutil, "copyfileobj", fill_disk)
         else:
-            monkeypatch.setattr(Path, "open", refuse_open)
+            monkeypatch.setattr(os, "open", refuse_open)
 
     transaction = abort_after(steps)
     monkeypatch.undo()
@@ -436,7 +436,7 @@ def test_late_bytes_skip_a_private_name_in_use(
     contested: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Saving late bytes takes the next name when the first is taken."""
+    """Late bytes go to the next free name, readable by nobody else."""
     names = iter(["taken", "free"])
     taken = tmp_path / ".x.taken.rec"
     taken.write_bytes(B)
@@ -454,7 +454,9 @@ def test_late_bytes_skip_a_private_name_in_use(
     transaction = abort_after(steps)
 
     assert_that(taken.read_bytes()).is_equal_to(B)
-    assert_that((tmp_path / ".x.free.rec").read_bytes()).is_equal_to(C)
+    saved = tmp_path / ".x.free.rec"
+    assert_that(saved.read_bytes()).is_equal_to(C)
+    assert_that(saved.stat().st_mode & 0o777).is_equal_to(0o600)
     assert_that(_named_versions(transaction)).contains(C)
 
 
