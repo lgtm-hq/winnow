@@ -45,6 +45,7 @@ _DIRECT_JOBS = {
     ("publish-pypi-on-tag.yml", "homebrew-dispatch"),
     ("publish-pypi-on-tag.yml", "pypi-smoke-test"),
     ("publish-pypi-on-tag.yml", "pypi-upload"),
+    ("quality-ci.yml", "type-check"),
 }
 _VERIFY_ID = "verify-harden-runner"
 _VERIFY_NAME = "Verify harden-runner agent"
