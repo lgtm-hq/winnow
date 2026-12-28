@@ -47,6 +47,19 @@ def file_versions(root: Path) -> list[bytes]:
     ]
 
 
+def set_aside_files(root: Path) -> list[Path]:
+    """Return hidden files that steps, commits or undos made and left behind.
+
+    A backup is a plain copy of a folder, with whatever was set aside in it.
+    """
+    return [
+        path
+        for path in root.rglob(".*")
+        if path.suffix in {".tmp", ".rec", ".partial"}
+        and not any(parent.suffix == ".bak" for parent in path.parents)
+    ]
+
+
 def split_devices(monkeypatch: pytest.MonkeyPatch) -> None:
     """Make every rename or hard link between two directories raise EXDEV."""
     original_replace = Path.replace

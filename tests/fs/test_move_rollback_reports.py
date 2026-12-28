@@ -577,8 +577,10 @@ def test_aborted_folder_move_finds_a_backup_listed_in_another_unicode_form(
         transaction.move(source, destination)
         log = transaction.delete(destination / name)
         ledger.logs.extend(transaction.logs)
+        (backup,) = log.backups
+        ledger.record_backup(backup)
 
-        found = ledger.backups_in(destination)
+        (found,) = ledger.backups_in(destination)
 
-    assert_that(list(found)).is_equal_to(list(log.backups))
-    assert_that(found).is_length(1)
+    assert_that(found.name).is_not_equal_to(backup.name)
+    assert_that(found.samefile(backup)).is_true()

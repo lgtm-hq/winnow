@@ -10,13 +10,13 @@ from winnow.fs._cleanup import (
     CleanupStep,
     cleanup_path,
     drop_empty_directories,
-    missing_directories,
     restore_tombstone,
     run_cleanups,
 )
 from winnow.fs._compare import locate_entry
 from winnow.fs._path_ops import (
     copy_path,
+    missing_directories,
     path_exists,
     remove_path,
     sync_path,

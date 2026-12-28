@@ -31,12 +31,22 @@ Some gaps remain, because no portable call checks an entry and acts on it at onc
   after that.
 - A folder is renamed onto a name found vacant right before. An empty folder that
   another program makes there in between is replaced. Anything else refuses the rename.
+- What is added to a copied folder under its private name after the last check, for
+  example by a program that works inside it, is deleted along with the copy.
+- After a hard link has published a file, its private name is removed. A file that
+  another program renames onto that name between the check of its number and the
+  removal is lost.
+- If the folder of an entry is replaced right after it was checked, a restore can still
+  put the entry into the replacement, but never over anything that is there. In the
+  same moment, undoing a mkdir can remove an empty folder of the same name.
 - exFAT numbers an empty file anew on each rename. Where a step has seen that happen
   to its own empty file, any empty file at that path is taken for it, and only an empty
-  file can be lost by that. A backup of an empty file is recognized by its unique name.
-- A changed backup inside a copied folder is noticed by its number, size, kind or
-  modification time, not by its bytes. An edit in place that sets the old time again
-  and keeps the size goes unnoticed, and the backup is deleted along with the folder.
+  file can be lost by that.
+- A backup inside a copied folder is recognized by its folder and its unique name. A
+  change is noticed by the number, size, kind or modification time of each entry in it,
+  not by its bytes. An edit in place that sets the old time again and keeps the size
+  goes unnoticed, and the backup is deleted along with the folder. For an empty file
+  the number is not compared.
 
 The original returns to its public path only after that delete. A program that writes
 to it there has made a normal write to a restored file, even while the rollback is
@@ -50,12 +60,14 @@ import os
 import shutil
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from pathlib import Path, PurePath
+from pathlib import Path
 from typing import BinaryIO
 from uuid import uuid4
 
 from winnow.fs._compare import (
     Identity,
+    Level,
+    entry_folder,
     entry_identity,
     entry_present,
     locate_entry,
@@ -64,7 +76,7 @@ from winnow.fs._compare import (
     take_snapshot,
 )
 from winnow.fs._ledger import RecoveryLedger
-from winnow.fs._path_ops import remove_path
+from winnow.fs._path_ops import missing_directories, remove_path
 from winnow.fs.errors import FileSystemRecoveryError
 
 EntryCheck = Callable[[Path], bool]
@@ -212,7 +224,7 @@ def claim_entry(
     if matches(held):
         report.watch(held)
         return held
-    restore_entry(held, path, report=report)
+    restore_entry(held, path, folder=entry_folder(held), report=report)
     report.add(f"kept an entry that appeared at {path} during recovery", path)
     return None
 
@@ -221,18 +233,20 @@ def restore_entry(
     staged: Path,
     target: Path,
     *,
+    folder: Level,
     report: RecoveryReport,
     stand_in: StandIn | None = None,
 ) -> bool:
     """Move a privately named entry to its target if the target is vacant.
 
-    Nothing is moved when a link has taken the place of a folder on the way to the
-    target, because it would lead to another folder.
+    Nothing is moved when a link or another folder has taken the place of the
+    target's folder. If nothing has taken its place, the folder is made again.
 
     Args:
         staged: Private path holding the entry.
         target: Path the entry belongs at, as :func:`locate_entry` gave it when
             the entry was there.
+        folder: Folder of the target, as :func:`entry_folder` gave it then.
         report: Report that receives any conflict.
         stand_in: Identity of a file and of its staged copy. If the staged entry
             still is that copy, the undo of earlier steps takes it for the file.
@@ -241,7 +255,9 @@ def restore_entry(
         Whether the entry is now at ``target`` alone. Otherwise the staged
         entry and any occupant of ``target`` both stay where they are.
     """
-    if locate_entry(target) != target:
+    ledger, location = report.ledger, entry_folder(target)[0]
+    gone = location == folder[0] and not entry_present(location)
+    if not gone and not ledger.is_folder(target, folder):
         report.add(f"the folder of {target} was moved or replaced", target, staged)
         return False
     if not entry_present(staged):
@@ -249,14 +265,22 @@ def restore_entry(
         return False
     identity = entry_identity(staged)
     try:
-        _publish_exclusive(staged=staged, target=target, report=report)
+        for missing in missing_directories(location):
+            missing.mkdir()
+            ledger.remade.add(entry_identity(missing))
+        _publish_exclusive(
+            staged=staged,
+            target=target,
+            identity=identity,
+            report=report,
+        )
     except OSError as error:
         report.add(f"could not restore {target}", target, staged, error=error)
         return False
     if stand_in is not None:
         original, copy = stand_in
         if original is not None and identity is not None and identity == copy:
-            report.ledger.stand_ins[original] = identity
+            ledger.stand_ins[original] = identity
     return True
 
 
@@ -265,7 +289,6 @@ def discard_duplicate(
     *,
     of: Path,
     report: RecoveryReport,
-    backups: Mapping[Path, PurePath] | None = None,
     contained: bool = False,
     home: Path | None = None,
 ) -> bool:
@@ -278,9 +301,9 @@ def discard_duplicate(
         path: Private copy to delete.
         of: Entry that must hold the same bytes.
         report: Report that receives any conflict.
-        backups: Backups that steps made inside the copy, by logged path. They go
-            away with it if nobody has changed them.
-        contained: Accept that the other entry holds more than the copy.
+        contained: Accept that the other entry holds more than the copy, and that
+            the copy holds backups of later steps. They go away with it if nobody
+            has changed them.
         home: Public path the copy was claimed from. It returns there when it is
             not proven to be a duplicate, because then it may be a newer file.
 
@@ -298,7 +321,7 @@ def discard_duplicate(
     if None in before or not same_content(
         path,
         of,
-        additions=report.ledger.unchanged_backups(backups or {}, path),
+        additions=report.ledger.unchanged_backups if contained else None,
         contained=contained,
     ):
         problem = f"kept {home or path}, which is not proven to equal {of}"
@@ -306,7 +329,7 @@ def discard_duplicate(
         problem = f"kept {home or path}, which changed while it was compared"
     if problem is not None:
         if home is not None:
-            restore_entry(path, home, report=report)
+            restore_entry(path, home, folder=entry_folder(path), report=report)
         report.add(problem, home or path, path, of)
         return False
     try:
@@ -342,13 +365,19 @@ def _at_private_name(path: Path, make: Callable[[Path], object]) -> Path:
         return name
 
 
-def _publish_exclusive(*, staged: Path, target: Path, report: RecoveryReport) -> None:
+def _publish_exclusive(
+    *,
+    staged: Path,
+    target: Path,
+    identity: Identity | None,
+    report: RecoveryReport,
+) -> None:
     """Move a private entry to a target, failing if the target is occupied.
 
-    A hard link refuses an existing name atomically. Filesystems without hard links
-    reserve the name with an empty placeholder instead.
+    A hard link refuses an existing name atomically. The private name is removed
+    after that, unless something with another identity has taken it. Filesystems
+    without hard links reserve the name with an empty placeholder instead.
     """
-    target.parent.mkdir(parents=True, exist_ok=True)
     if not _is_real_directory(staged):
         try:
             os.link(staged, target, follow_symlinks=False)
@@ -357,7 +386,10 @@ def _publish_exclusive(*, staged: Path, target: Path, report: RecoveryReport) ->
         except (OSError, NotImplementedError):
             pass
         else:
-            staged.unlink()
+            if entry_identity(staged) == identity:
+                staged.unlink()
+            else:
+                report.add(f"kept an entry that appeared at {staged}", staged)
             return
     _rename_into_reserved_slot(source=staged, target=target, report=report)
 

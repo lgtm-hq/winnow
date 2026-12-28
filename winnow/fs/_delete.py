@@ -15,7 +15,7 @@ from pathlib import Path
 # both modules have fully initialized.
 from winnow.fs import transaction as _txn
 from winnow.fs._cleanup import drop_empty_directories
-from winnow.fs._compare import locate_entry
+from winnow.fs._compare import Level, entry_folder, locate_entry
 from winnow.fs._ledger import RecoveryLedger
 from winnow.fs._operation import (
     AppliedOperation,
@@ -49,13 +49,21 @@ def apply_delete(
     Raises:
         FileSystemOperationError: When the path cannot be deleted.
     """
+    try:
+        validate_source(source=path, operation=FileOperation.DELETE)
+    except OSError as error:
+        raise operation_error(
+            operation=FileOperation.DELETE,
+            path=path,
+            error=error,
+        ) from error
     given, path = path, locate_entry(path)
+    folder = entry_folder(path)
     tombstone = temporary_path(path)
     backups: list[Path] = []
     backup_directories: list[Path] = []
 
     try:
-        validate_source(source=path, operation=FileOperation.DELETE)
         backup_path = create_backup(
             path,
             options=backup_options,
@@ -90,6 +98,7 @@ def apply_delete(
         log=log,
         rollback=lambda ledger: rollback_delete(
             path=path,
+            folder=folder,
             tombstone=tombstone,
             backups=backups,
             ledger=ledger,
@@ -101,6 +110,7 @@ def apply_delete(
 def rollback_delete(
     *,
     path: Path,
+    folder: Level,
     tombstone: Path,
     backups: list[Path],
     ledger: RecoveryLedger,
@@ -109,6 +119,7 @@ def rollback_delete(
 
     Args:
         path: Path the entry was deleted from.
+        folder: Folder the entry was deleted from.
         tombstone: Private name that holds the entry.
         backups: Persistent backups of the entry, which are kept.
         ledger: Paths that the whole rollback has to keep.
@@ -119,7 +130,7 @@ def rollback_delete(
     """
     report = RecoveryReport(ledger=ledger)
     report.watch(path, tombstone, *backups)
-    restore_entry(tombstone, path, report=report)
+    restore_entry(tombstone, path, folder=folder, report=report)
     if report.problems:
         raise report.to_error(
             "could not fully roll back filesystem delete",

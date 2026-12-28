@@ -8,6 +8,7 @@ import pytest
 from assertpy import assert_that
 
 from winnow.fs import _cleanup as cleanup_module
+from winnow.fs import _path_ops as path_ops_module
 from winnow.fs import transaction as transaction_module
 from winnow.fs._cleanup import restore_tombstone
 
@@ -77,7 +78,7 @@ def test_transaction_delegates_to_shared_cleanup_helpers() -> None:
         cleanup_module.cleanup_path,
     )
     assert_that(transaction_module._missing_directories).is_same_as(
-        cleanup_module.missing_directories,
+        path_ops_module.missing_directories,
     )
     assert_that(transaction_module._restore_tombstone).is_same_as(
         cleanup_module.restore_tombstone,

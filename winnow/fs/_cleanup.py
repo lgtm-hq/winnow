@@ -13,7 +13,7 @@ import shutil
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 
-from winnow.fs._compare import locate_entry
+from winnow.fs._compare import entry_folder, locate_entry
 from winnow.fs._path_ops import path_exists, remove_path
 from winnow.fs._recovery import RecoveryReport, restore_entry
 from winnow.fs.errors import FileSystemOperationError
@@ -98,27 +98,6 @@ def commit_tombstones(*tombstones: Path | None) -> None:
             remove_path(tombstone)
 
 
-def missing_directories(path: Path) -> list[Path]:
-    """Return missing directories from highest parent to leaf.
-
-    Args:
-        path: Directory path whose missing ancestors should be collected.
-
-    Returns:
-        Missing directories ordered so they can be created top-down.
-    """
-    missing_paths: list[Path] = []
-    cursor = path
-    while not path_exists(cursor):
-        missing_paths.append(cursor)
-        parent = cursor.parent
-        if parent == cursor:
-            break
-        cursor = parent
-    missing_paths.reverse()
-    return missing_paths
-
-
 def restore_tombstone(
     *,
     tombstone: Path,
@@ -140,7 +119,12 @@ def restore_tombstone(
     if not path_exists(tombstone):
         return
     report = RecoveryReport()
-    restore_entry(tombstone, locate_entry(destination), report=report)
+    restore_entry(
+        tombstone,
+        locate_entry(destination),
+        folder=entry_folder(destination),
+        report=report,
+    )
     if report.problems:
         kept = ", ".join(str(path) for path in report.retained)
         raise OSError(f"{'; '.join(report.problems)} (data is kept at {kept})")

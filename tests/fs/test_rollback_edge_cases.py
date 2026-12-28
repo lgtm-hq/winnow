@@ -48,7 +48,9 @@ def album(tmp_path: Path) -> Path:
 
 
 @pytest.mark.parametrize("operation", ["copy", "move"])
-@pytest.mark.parametrize("change", ["edited", "replaced", "beside", "inside"])
+@pytest.mark.parametrize(
+    "change", ["edited", "replaced", "beside", "inside", "replaced-inside"]
+)
 @devices
 def test_changed_backup_inside_a_folder_is_not_removed_with_it(
     tmp_path: Path,
@@ -66,15 +68,12 @@ def test_changed_backup_inside_a_folder_is_not_removed_with_it(
     def steps(txn: FileSystemTransaction) -> None:
         """Put the folder in place, back up a child, and touch the backup."""
         getattr(txn, operation)(album, target)
-        (backup,) = txn.delete(target / ("sub" if change == "inside" else "x")).backups
+        child = "sub" if change.endswith("inside") else "x"
+        (backup,) = txn.delete(target / child).backups
         if change == "edited":
             backup.write_bytes(C)
-        elif change == "replaced":
-            info = backup.stat()
-            other = tmp_path / "other"
-            other.write_bytes(C)
-            os.utime(other, ns=(info.st_atime_ns, info.st_mtime_ns))
-            os.replace(other, backup)
+        elif change.startswith("replaced"):
+            _replace_by_twin(backup / "y" if backup.is_dir() else backup, C)
         else:
             (backup if change == "inside" else backup.parent).joinpath(
                 "new",
@@ -162,10 +161,12 @@ def test_folder_does_not_go_into_itself_under_another_spelling(
     before = describe_tree(tmp_path)
     split_devices(monkeypatch)
 
-    with pytest.raises(FileSystemOperationError):
+    with pytest.raises(FileSystemOperationError) as caught:
         with FileSystemTransaction(backup=False) as txn:
-            getattr(txn, operation)(other_spelling(album), album / "sub" / "y")
+            getattr(txn, operation)(other_spelling(album), album / "sub" / "new")
 
+    # The recursion fails as well in the end, but only when a name is too long.
+    assert_that(str(caught.value.context.details["error"])).contains("own subtree")
     assert_that(describe_tree(tmp_path)).is_equal_to(before)
 
 

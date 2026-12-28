@@ -19,7 +19,6 @@ from winnow.fs import transaction as _txn
 from winnow.fs._cleanup import drop_empty_directories
 from winnow.fs._compare import (
     EntryRecord,
-    entry_folder,
     entry_identity,
     entry_lineage,
     entry_present,
@@ -75,6 +74,14 @@ def apply_copy(
     Raises:
         FileSystemOperationError: When the copy cannot be applied.
     """
+    try:
+        _validate_copy(source=source, destination=destination)
+    except OSError as error:
+        raise operation_error(
+            operation=FileOperation.COPY,
+            path=source,
+            error=error,
+        ) from error
     given, destination = destination, locate_entry(destination)
     temp_path = temporary_path(destination)
     destination_tombstone: Path | None = None
@@ -84,7 +91,6 @@ def apply_copy(
     backup_directories: list[Path] = []
 
     try:
-        _validate_copy(source=source, destination=destination)
         _stage_source_copy(source=source, temp_path=temp_path)
         original = locate_entry(source)
         if path_exists(destination):
@@ -178,6 +184,7 @@ def rollback_copy(
         if destination_tombstone is not None and restore_entry(
             destination_tombstone,
             destination,
+            folder=copied.folder,
             report=report,
             stand_in=stand_in,
         ):
@@ -209,12 +216,11 @@ def _remove_copy(
         copied: Evidence that identifies the copy.
         report: Report that receives any conflict.
     """
+    ledger = report.ledger
     if not entry_present(destination):
-        if entry_folder(destination) != copied.folder:
+        if not ledger.is_folder(destination, copied.folder):
             report.add(f"the folder of {destination} was moved or replaced")
         return
-    ledger = report.ledger
-    backups = ledger.backups_in(destination)
     held = claim_entry(
         destination,
         matches=lambda path: (
@@ -222,7 +228,7 @@ def _remove_copy(
             and matches_snapshot(
                 path,
                 copied.snapshot,
-                additions=ledger.unchanged_backups(backups, path),
+                additions=ledger.unchanged_backups,
             )
         ),
         report=report,
@@ -233,12 +239,10 @@ def _remove_copy(
         held,
         of=original,
         report=report,
-        backups=backups,
         contained=True,
         home=destination,
     )
-    if entry_present(held):
-        ledger.relocate_backups(backups, held)
+    ledger.relocate_backups(held)
 
 
 def _path_inside(path: Path, root: Path) -> PurePath | None:
@@ -259,10 +263,11 @@ def reject_recursive_directory_copy(
 ) -> None:
     """Reject copying a real directory into a destination inside its own tree.
 
-    Staging happens next to the destination, so a destination that resolves
+    Staging happens in the folder of the destination, so a destination in a folder
     beneath the source would create the temporary copy within the source and
-    recurse into it, consuming disk without bound. Symlinked and non-directory
-    sources cannot recurse and are left untouched.
+    recurse into it, consuming disk without bound. Where the destination itself
+    leads does not matter. Symlinked and non-directory sources cannot recurse and
+    are left untouched.
 
     Args:
         source: Source path about to be copied.
@@ -270,13 +275,14 @@ def reject_recursive_directory_copy(
         operation: Operation being validated, used in the error message.
 
     Raises:
-        OSError: With ``errno.EINVAL`` when the destination resolves inside the
-            source directory tree.
+        OSError: With ``errno.EINVAL`` when the folder of the destination is
+            inside the source directory tree.
     """
     if not source.is_dir() or source.is_symlink():
         return
     # By identity, because a volume may accept a folder name in several spellings.
-    if any(parent.samefile(source) for parent in destination.resolve().parents):
+    inside = entry_identity(source)
+    if any(identity == inside for _, identity in entry_lineage(destination)[1:]):
         raise OSError(
             errno.EINVAL,
             f"cannot {operation.value} directory into its own subtree: "

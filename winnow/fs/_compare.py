@@ -13,8 +13,7 @@ from __future__ import annotations
 
 import os
 import stat
-import unicodedata
-from collections.abc import Iterable
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePath
 
@@ -26,6 +25,8 @@ _ROOT = PurePath()
 Snapshot = dict[PurePath, str]
 Identity = tuple[int, int]
 Level = tuple[Path, Identity | None]
+# Picks, from entries beneath a root that were not expected there, those that are fine.
+Additions = Callable[[Path, Iterable[PurePath]], Iterable[PurePath]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,8 +37,8 @@ class EntryRecord:
         folder: Location and identity of the folder the entry is in.
         identity: Identity of the entry itself.
         snapshot: Description of the entry and everything beneath it.
-        renumbered: Whether the volume gave the entry another identity when the
-            step renamed it, as exFAT does with an empty file.
+        renumbered: Whether the entry is an empty file that got another identity
+            when the step renamed it, as on exFAT.
     """
 
     folder: Level
@@ -54,7 +55,11 @@ class EntryRecord:
         Returns:
             Evidence that also tells whether the identity outlives a rename.
         """
-        return replace(self, renumbered=entry_identity(path) != self.identity)
+        empty = is_empty_file((self.snapshot or {}).get(_ROOT, ""))
+        return replace(
+            self,
+            renumbered=empty and entry_identity(path) != self.identity,
+        )
 
 
 def entry_present(path: Path) -> bool:
@@ -180,18 +185,9 @@ def same_entry(left: Path, right: Path) -> bool:
         return True
 
 
-def plain_name(name: str) -> str:
-    """Return a name in the one form used to look it up.
-
-    A volume may list a name in another case or Unicode form than it was given.
-
-    Args:
-        name: Name of an entry.
-
-    Returns:
-        Form that all spellings of the name have in common.
-    """
-    return unicodedata.normalize("NFC", unicodedata.normalize("NFD", name).casefold())
+def is_empty_file(detail: str) -> bool:
+    """Return whether a snapshot describes an entry as an empty regular file."""
+    return detail.startswith(f"{stat.S_IFREG} 0 ")
 
 
 def take_snapshot(
@@ -245,14 +241,14 @@ def matches_snapshot(
     path: Path,
     expected: Snapshot | None,
     *,
-    additions: Iterable[PurePath] = (),
+    additions: Additions | None = None,
 ) -> bool:
     """Return whether an entry still is what a snapshot described.
 
     Args:
         path: Entry to check.
         expected: Earlier default snapshot of the entry.
-        additions: Relative paths that may have been added since.
+        additions: Picks the entries that may have been added since.
 
     Returns:
         Whether nothing but the additions and new companion files differs.
@@ -271,7 +267,7 @@ def same_content(
     left: Path,
     right: Path,
     *,
-    additions: Iterable[PurePath] = (),
+    additions: Additions | None = None,
     contained: bool = False,
 ) -> bool:
     """Return whether two entries are proven to hold the same bytes.
@@ -279,7 +275,7 @@ def same_content(
     Args:
         left: First file, directory, or symlink.
         right: Second file, directory, or symlink.
-        additions: Relative paths that only ``left`` may hold.
+        additions: Picks the entries that only ``left`` may hold.
         contained: Accept anything that only ``right`` holds, because it is
             enough to know that no file in ``left`` is unique. Attributes in
             companion files are not compared, as on a volume that stores them.
@@ -321,44 +317,43 @@ def same_content(
 
 def _all_added(
     root: Path,
-    extra: Iterable[PurePath],
-    additions: Iterable[PurePath],
+    extra: Collection[PurePath],
+    additions: Additions | None,
 ) -> bool:
     """Return whether extra entries beneath a root are all accounted for.
 
-    They may be additions, parents of those, or companion files. What lies inside
-    an addition is not accounted for by it.
+    They may be additions, parents or contents of those, or companion files.
     """
-    allowed = {
-        level
-        for addition in map(_plain_path, additions)
-        for level in (addition, *addition.parents)
-    }
+    allowed = set(additions(root, extra)) if additions is not None and extra else set()
+    parents = {parent for addition in allowed for parent in addition.parents}
     return all(
-        _plain_path(relative) in allowed or _is_companion(root / relative)
+        relative in allowed
+        or relative in parents
+        or not allowed.isdisjoint(relative.parents)
+        or _is_companion(root / relative)
         for relative in extra
     )
-
-
-def _plain_path(path: PurePath) -> PurePath:
-    """Return a relative path with each of its names in plain form."""
-    return PurePath(*map(plain_name, path.parts))
 
 
 def _spelled_as(known: set[str], listed: Iterable[str], folder: Path) -> list[str]:
     """Return listed names of a folder, in a known spelling where there is one.
 
-    A listed name takes a known spelling only when the volume finds an entry by
-    that spelling, so names that a volume tells apart stay apart.
+    A volume may list an entry in another case or accent form than it was given. It
+    finds the entry by both, so the volume is asked instead of comparing letters.
+    Each known name is given to one entry at most.
     """
-    listed = set(listed)
-    others = {plain_name(name): name for name in known - listed}
-    if not others:
-        return list(listed)
-    names: list[str] = []
-    for name in listed:
-        spelling = name if name in known else others.get(plain_name(name), name)
-        names.append(spelling if entry_present(folder / spelling) else name)
+    names = list(listed)
+    spellings: dict[Identity, list[str]] = {}
+    for name in known.difference(names):
+        identity = entry_identity(folder / name)
+        if identity is not None:
+            spellings.setdefault(identity, []).append(name)
+    if not spellings:
+        return names
+    for index, name in enumerate(names):
+        identity = None if name in known else entry_identity(folder / name)
+        if identity is not None and spellings.get(identity):
+            names[index] = spellings[identity].pop()
     return names
 
 

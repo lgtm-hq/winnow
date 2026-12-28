@@ -38,7 +38,7 @@ _LOGGER = logging.getLogger(__name__)
 copy_path = _path_ops.copy_path
 _cleanup_path = _cleanup.cleanup_path
 _commit_tombstones = _cleanup.commit_tombstones
-_missing_directories = _cleanup.missing_directories
+_missing_directories = _path_ops.missing_directories
 _restore_tombstone = _cleanup.restore_tombstone
 _run_cleanups = _cleanup.run_cleanups
 

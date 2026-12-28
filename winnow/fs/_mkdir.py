@@ -16,7 +16,6 @@ from pathlib import Path
 from winnow.fs import transaction as _txn
 from winnow.fs._compare import (
     EntryRecord,
-    entry_folder,
     entry_present,
     record_entry,
 )
@@ -113,14 +112,19 @@ def rollback_mkdir(
     created = {record.folder[0] / path.name: record for path, record in created.items()}
     report = RecoveryReport(ledger=ledger)
     top = next(iter(created))
-    if entry_folder(top) != created[top].folder:
+    changed = (
+        path
+        for path, record in created.items()
+        if entry_present(path) and not ledger.is_same(path, record.identity)
+    )
+    if ledger.holds(top):
+        report.add(f"kept {top} because it holds retained data", top)
+    elif not ledger.is_folder(top, created[top].folder):
         report.add(f"the folder of {top} was moved or replaced", top)
-    for path, record in created.items():
-        if ledger.holds(path):
-            report.add(f"kept {path} because it holds retained data", path)
-        elif entry_present(path) and not ledger.recognizes(path, record):
-            report.add(f"left a changed entry in place at {path}", path)
-    if not report.problems:
+    elif (path := next(changed, None)) is not None:
+        # The folders inside it were replaced along with it, so one name is enough.
+        report.add(f"left a changed entry in place at {path}", path)
+    else:
         _remove_empty_directories(created, report=report)
     if report.problems:
         raise report.to_error(
