@@ -36,20 +36,32 @@ from winnow.hash.image_hasher import (
     PerceptualHash,
     hash_image,
 )
+from winnow.hash.normalize import (
+    HASH_PROFILE_ID,
+    HASH_PROFILE_VERSION,
+    NormalizedImage,
+    OrientationStatus,
+    normalize_orientation,
+)
 from winnow.hash.protocol import PerceptualHasher
 
 __all__ = [
     "DEFAULT_HASH_SIZE",
+    "HASH_PROFILE_ID",
+    "HASH_PROFILE_VERSION",
     "PERCEPTUAL_ALGORITHMS",
     "CacheEntry",
     "CacheKey",
     "CacheStats",
     "HashCache",
     "ImageHasher",
+    "NormalizedImage",
+    "OrientationStatus",
     "PerceptualHash",
     "PerceptualHasher",
     "hamming_distance",
     "hash_image",
+    "normalize_orientation",
     "open_hash_cache",
     "parse_digest",
     "BatchHashResult",

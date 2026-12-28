@@ -13,6 +13,11 @@ import pytest
 from assertpy import assert_that
 from PIL import Image
 
+from tests.hash.orientation_support import (
+    orientation_exif,
+    store_with_orientation,
+    upright_picture,
+)
 from winnow.exceptions import HashError
 from winnow.hash import (
     DEFAULT_HASH_SIZE,
@@ -182,6 +187,19 @@ def test_hash_file_matches_in_memory_hash(tmp_path: Path) -> None:
     from_memory = hasher.hash(image)
 
     assert_that(from_file).is_equal_to(from_memory)
+
+
+def test_orientation_compensated_copy_matches(tmp_path: Path) -> None:
+    """Rotated pixels with a compensating Orientation tag match the upright copy."""
+    upright = tmp_path / "upright.png"
+    stored = tmp_path / "stored-rotated.png"
+    upright_picture().save(upright)
+    store_with_orientation(upright_picture(), 6).save(stored, exif=orientation_exif(6))
+    hasher = ImageHasher()
+
+    distance = hasher.hash_file(upright).distance(hasher.hash_file(stored))
+
+    assert_that(distance).is_equal_to(0)
 
 
 def test_configuring_non_perceptual_algorithm_raises() -> None:

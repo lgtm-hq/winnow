@@ -8,6 +8,9 @@ failures instead of raw library or Pillow exceptions.
 Hashes are square: an ``ImageHasher`` with ``hash_size`` ``n`` produces
 ``n * n`` bits. Two hashes are only comparable when they share the same
 algorithm and hash size.
+
+Images are hashed in their displayed orientation; see
+:mod:`winnow.hash.normalize`.
 """
 
 from __future__ import annotations
@@ -23,6 +26,11 @@ from PIL import Image, UnidentifiedImageError
 
 from winnow.exceptions import HashError
 from winnow.hash.digest import hamming_distance
+from winnow.hash.normalize import (
+    HASH_PROFILE_ID,
+    HASH_PROFILE_VERSION,
+    normalize_orientation,
+)
 from winnow.models.enums import HashAlgorithm
 
 if TYPE_CHECKING:
@@ -257,16 +265,41 @@ class ImageHasher:
     def cache_algorithm(self) -> str:
         """Identity string for the hash cache.
 
-        Combines the algorithm name and edge length, for example
-        ``"phash:8"``, so hashes of different sizes never share a cache key.
+        Combines the algorithm name, edge length and hash profile, for example
+        ``"phash:8:orientation-v1"``, so hashes of different sizes or made with
+        different preprocessing never share a cache key. The string is opaque:
+        compare it whole, never split it.
 
         Returns:
             Stable hasher identity satisfying :class:`PerceptualHasher`.
         """
-        return f"{self.algorithm.value}:{self.hash_size}"
+        return (
+            f"{self.algorithm.value}:{self.hash_size}:"
+            f"{HASH_PROFILE_ID}-v{HASH_PROFILE_VERSION}"
+        )
+
+    @property
+    def hash_profile_id(self) -> str:
+        """Name of the preprocessing applied before hashing.
+
+        Returns:
+            :data:`~winnow.hash.normalize.HASH_PROFILE_ID`.
+        """
+        return HASH_PROFILE_ID
+
+    @property
+    def hash_profile_version(self) -> int:
+        """Version of the preprocessing applied before hashing.
+
+        Returns:
+            :data:`~winnow.hash.normalize.HASH_PROFILE_VERSION`.
+        """
+        return HASH_PROFILE_VERSION
 
     def hash(self, image: Image.Image) -> PerceptualHash:
         """Compute the perceptual hash of an in-memory image.
+
+        The displayed orientation is hashed; ``image`` itself is not changed.
 
         Args:
             image: Pillow image to hash. Any mode is accepted; the underlying
@@ -286,7 +319,8 @@ class ImageHasher:
             )
         hash_function = _HASH_FUNCTIONS[self.algorithm]
         try:
-            computed = hash_function(image, hash_size=self.hash_size)
+            displayed = normalize_orientation(image).image
+            computed = hash_function(displayed, hash_size=self.hash_size)
         except (ValueError, TypeError, OSError) as error:
             raise HashError(
                 "failed to compute perceptual hash",
