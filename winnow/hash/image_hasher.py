@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Self
 import imagehash
 from PIL import Image, UnidentifiedImageError
 
+from winnow._image_open import ImageTooLargeError, open_image_file
 from winnow.exceptions import HashError
 from winnow.hash.digest import hamming_distance
 from winnow.hash.normalize import (
@@ -350,10 +351,14 @@ class ImageHasher:
         """
         file_path = Path(path)
         try:
-            with Image.open(file_path) as image:
-                image.load()
+            with open_image_file(file_path, load=True) as image:
                 return self.hash(image)
-        except (OSError, UnidentifiedImageError, ValueError) as error:
+        except (
+            OSError,
+            UnidentifiedImageError,
+            ValueError,
+            ImageTooLargeError,
+        ) as error:
             raise HashError(
                 "failed to read image file for hashing",
                 operation="hash_file",

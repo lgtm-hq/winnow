@@ -32,21 +32,17 @@ from exifread.tags.exif import EXIF_TAGS, GPS_TAGS
 from loguru import logger
 from PIL import Image, UnidentifiedImageError
 
+from winnow._image_open import (
+    ImageTooLargeError,
+    open_image_file,
+    register_heif_decoder,
+)
 from winnow.exceptions import MediaError
 from winnow.media._dates import parse_exif_datetime
 from winnow.models.media import MediaMetadata
 
 if TYPE_CHECKING:
     from winnow.media.readers._segments import TiffBlock
-
-_HEIF_AVAILABLE: bool = False
-try:
-    import pillow_heif
-
-    pillow_heif.register_heif_opener()
-    _HEIF_AVAILABLE = True
-except Exception as exc:  # noqa: BLE001 - optional codec, any failure degrades
-    logger.debug("pillow-heif unavailable; HEIF/HEIC support disabled: {}", exc)
 
 DEFAULT_THUMBNAIL_SIZE: Final[tuple[int, int]] = (256, 256)
 
@@ -126,7 +122,7 @@ def heif_supported() -> bool:
     Returns:
         ``True`` when the optional ``pillow-heif`` codec loaded successfully.
     """
-    return _HEIF_AVAILABLE
+    return register_heif_decoder()
 
 
 def heif_encoding_supported() -> bool:
@@ -138,7 +134,7 @@ def heif_encoding_supported() -> bool:
     Returns:
         ``True`` when a tiny in-memory HEIF encode succeeds.
     """
-    if not _HEIF_AVAILABLE:
+    if not heif_supported():
         return False
     try:
         Image.new("RGB", (2, 2)).save(io.BytesIO(), format="HEIF")
@@ -171,7 +167,7 @@ def extract_image_metadata(path: Path) -> MediaMetadata:
         )
 
     try:
-        with Image.open(path) as image:
+        with open_image_file(path) as image:
             width, height = image.size
             return MediaMetadata(
                 width=width,
@@ -185,7 +181,7 @@ def extract_image_metadata(path: Path) -> MediaMetadata:
     except UnidentifiedImageError:
         logger.debug("Pillow could not identify {}; trying EXIF fallback", path)
         return _metadata_from_exif(path=path, tags=read_exif(path))
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, ImageTooLargeError) as exc:
         raise MediaError(
             "failed to read image",
             operation="extract_image_metadata",
@@ -310,7 +306,7 @@ def read_maker_note_tags(path: Path) -> dict[str, str]:
         parsed.
     """
     try:
-        with Image.open(path) as image:
+        with open_image_file(path) as image:
             tags = _maker_note_tags_from_pillow(path, image)
     except Exception as exc:  # noqa: BLE001 - codec plugins may raise anything
         logger.debug("Pillow MakerNote read failed for {}: {}", path, exc)
@@ -496,12 +492,12 @@ def generate_thumbnail(
             written.
     """
     try:
-        with Image.open(path) as image:
+        with open_image_file(path, load=True) as image:
             thumbnail = image.copy()
             thumbnail.thumbnail(size)
             destination.parent.mkdir(parents=True, exist_ok=True)
             thumbnail.save(destination)
-    except (OSError, ValueError, UnidentifiedImageError) as exc:
+    except (OSError, ValueError, UnidentifiedImageError, ImageTooLargeError) as exc:
         raise MediaError(
             "failed to generate thumbnail",
             operation="generate_thumbnail",

@@ -19,6 +19,8 @@ from pathlib import Path
 
 from PIL import Image, ImageFilter, ImageStat
 
+from winnow._image_open import ImageTooLargeError, open_image_file
+
 _LAPLACIAN_KERNEL: tuple[int, ...] = (0, 1, 0, 1, -4, 1, 0, 1, 0)
 _NEGATED_LAPLACIAN_KERNEL: tuple[int, ...] = tuple(
     -value for value in _LAPLACIAN_KERNEL
@@ -40,12 +42,12 @@ def laplacian_sharpness(path: Path) -> float | None:
         ``None`` when the file cannot be opened and processed as an image.
     """
     try:
-        with Image.open(path) as image:
+        with open_image_file(path, load=True) as image:
             grayscale = image.convert("L")
         positive = _filtered(grayscale, kernel=_LAPLACIAN_KERNEL)
         negative = _filtered(grayscale, kernel=_NEGATED_LAPLACIAN_KERNEL)
         return _signed_variance(positive=positive, negative=negative)
-    except (OSError, ValueError, IndexError):
+    except (OSError, ValueError, IndexError, ImageTooLargeError):
         return None
 
 

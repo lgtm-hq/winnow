@@ -21,6 +21,7 @@ planned, not implemented.
 ```text
 winnow/
 ├── __init__.py          # package version
+├── _image_open.py       # the one place an image file is opened
 ├── cli.py               # Click entry point (adapter)
 ├── exceptions.py        # WinnowError hierarchy
 ├── py.typed             # PEP 561 typed-package marker
@@ -121,6 +122,7 @@ WinnowError
 ├── ConfigError
 ├── MediaError
 ├── HashError
+├── ImageTooLargeError   # private to _image_open.py; each caller maps it
 ├── CacheError
 ├── PipelineError
 ├── SecurityError
