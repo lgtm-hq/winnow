@@ -93,10 +93,11 @@ itself) is a skipped symlink, or an unreadable file under `symlink_policy: follo
 Under `follow`, a link is judged by its target as well as its name. A link that leads
 out of DIRECTORY is a skipped symlink, and one that leads into `.winnow-backups`,
 `.winnow-staging` or anything `paths.exclude_patterns` matches is skipped for that
-reason. A file reached under several names (its resolved path, spelled as on disk) is
-counted once, under the first name that gives it a media type, as discovery does; its
-other names are skipped duplicates, and are not read once it is counted. Two hard links
-are two files, as in discovery.
+reason. Everything with a real name is visited first and links last, whatever they are
+called, so a link never hides the folder it leads to. A file reached under several names
+(its resolved path, spelled as on disk) is counted once, under the first name that gives
+it a media type, as discovery does; its other names are skipped duplicates, and are not
+read once it is counted. Two hard links are two files, as in discovery.
 
 If a file is replaced or changed between two of its names, what happens depends on the
 types the names give:
@@ -107,9 +108,13 @@ types the names give:
 - The first name gave it no type and the later one does: only the later state is
   counted, the first name is a skipped duplicate, and `Coverage` stays `complete`.
 
-A name that was counted through a link is checked again at the end of the scan. If it no
-longer leads to the file as it was counted, it is also counted as an unreadable file;
-the totals keep the state that was counted.
+Under `follow`, every counted name is checked again at the end of the scan. If it no
+longer leads to the place of the file it counted, or if a link leads to that file too
+and the file changed, it is also counted as an unreadable file; the totals keep the
+state that was counted.
+
+Under `symlink_policy: error`, a refused link makes `Coverage` `incomplete`, and
+`Skipped entries` names the policy.
 
 Each file is identified the way discovery identifies it: by its content, so a JPEG named
 `IMG_0001.bin` is an image and a text file named `clip.mp4` is unknown. When no content
@@ -147,7 +152,7 @@ The table has one row per metric, in this order:
 | `Skipped entries`                  | Entries the walk policy skipped, with a count per reason: hidden or winnow folder, excluded by pattern, symlink, and others.                                      |
 | `Total size`                       | Combined size of the files read.                                                                                                                                  |
 | `Earliest` / `Latest modified`     | File modification times (UTC) of the files read; `n/a` when none.                                                                                                 |
-| `Coverage`                         | `complete`, or `incomplete: ...` when any file or directory could not be read.                                                                                    |
+| `Coverage`                         | `complete`, or `incomplete: ...` when any file or directory could not be read, or a link was refused under `error`.                                               |
 | `Unreadable ... examples`          | After `Coverage`, only when there are read errors: up to 10 file paths and up to 10 directory paths, the first in sorted order.                                   |
 
 Content detection reads the start of each file and, for some formats, a short tail or a

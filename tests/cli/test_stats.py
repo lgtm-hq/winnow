@@ -323,6 +323,26 @@ def test_stats_skips_winnow_folders_and_symlinks(
     assert_that(_row(result.output, "Coverage")).is_equal_to("complete")
 
 
+def test_stats_error_policy_reports_refused_links(tmp_path: Path) -> None:
+    """Under ``error`` a refused link is named and the result is incomplete."""
+    library = tmp_path / "library"
+    _write_jpeg(library / "a.jpg")
+    (library / "link.jpg").symlink_to(library / "a.jpg")
+    config = tmp_path / "winnow.toml"
+    config.write_text('symlink_policy = "error"\n')
+
+    result = _invoke_stats(str(library), config=config)
+
+    assert_that(result.exit_code).is_equal_to(0)
+    assert_that(_row(result.output, "Total files")).is_equal_to("1")
+    assert_that(_row(result.output, "Skipped entries")).is_equal_to(
+        "1 (1 symlink refused by symlink_policy: error)",
+    )
+    assert_that(_row(result.output, "Coverage")).is_equal_to(
+        "incomplete: what refused symlinks lead to was not checked",
+    )
+
+
 def test_stats_reports_an_unreadable_root(
     tmp_path: Path,
     empty_config: Path,
