@@ -6,6 +6,7 @@ import io
 import os
 import struct
 import sys
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import BinaryIO
@@ -29,8 +30,8 @@ from winnow.media.image import (
     read_exif,
     read_maker_note_tags,
 )
-from winnow.media.readers import ExifReader
-from winnow.media.readers._bmff import is_bmff
+from winnow.media.readers import ExifReader, _exif_tags, _segments
+from winnow.media.readers import exif as exif_module
 from winnow.models.media import MediaType
 
 _STANDARD_IMAGES: list[tuple[str, str]] = [
@@ -189,12 +190,13 @@ def test_read_exif_swallows_struct_error(
 ) -> None:
     """Malformed EXIF that raises struct.error degrades to an empty mapping."""
     path = tmp_path / "broken.jpg"
-    path.write_bytes(b"not-an-image")
+    _write_jpeg_with_exif(path, {0x9003: "2024:03:01 12:34:56"})
+    assert_that(read_exif(path)).is_not_empty()
 
     def boom(*_args: object, **_kwargs: object) -> dict[str, str]:
         raise struct.error("unpack requires a buffer")
 
-    monkeypatch.setattr("winnow.media.image.exifread.process_file", boom)
+    monkeypatch.setattr(exifread, "process_file", boom)
     assert_that(read_exif(path)).is_equal_to({})
 
 
@@ -603,23 +605,19 @@ def test_read_maker_note_tags_empty_for_malformed_note(
     assert_that(read_maker_note_tags(path)).is_equal_to({})
 
 
-def test_non_apple_maker_note_uses_exifread_fallback(
+def test_non_apple_maker_note_is_not_decoded(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A MakerNote from another vendor is left to the exifread reader."""
-    monkeypatch.setattr(
-        exifread,
-        "process_file",
-        lambda *a, **k: {"MakerNote Tag 0x0011": "EXIFREAD-RESCUE"},
-    )
+    """Another maker's MakerNote gives no tags and never reaches exifread."""
+    calls: list[str] = []
+    monkeypatch.setattr(exifread, "process_file", lambda *_a, **_k: calls.append(""))
     path = tmp_path / "canon.jpg"
     note = b"Canon\x00\x00\x01MM" + struct.pack(">H", 0)
     Image.new("RGB", (8, 8)).save(path, exif=_apple_exif(note))
 
-    assert_that(read_maker_note_tags(path)).is_equal_to(
-        {"Tag 0x0011": "EXIFREAD-RESCUE"},
-    )
+    assert_that(read_maker_note_tags(path)).is_equal_to({})
+    assert_that(calls).is_empty()
 
 
 def test_malformed_apple_note_never_falls_back_to_exifread(
@@ -717,31 +715,42 @@ def test_read_maker_note_tags_skips_non_string_entries(
     assert_that(read_maker_note_tags(path)).is_equal_to({"Tag 0x0011": "abc"})
 
 
-def test_read_maker_note_tags_falls_back_to_exifread(
-    fixtures_dir: Path,
+@pytest.mark.parametrize("suffix", ["jpg", "tiff", "png", "webp"])
+def test_the_fallback_reads_what_pillow_reads(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    suffix: str,
 ) -> None:
-    """When Pillow finds no Apple MakerNote, exifread's MakerNote keys are used."""
-    monkeypatch.setattr(
-        exifread,
-        "process_file",
-        lambda handle, details: (
-            {"MakerNote Tag 0x0011": "from-exifread", "Image Make": "X"}
-            if details
-            else {}
-        ),
+    """A file Pillow refuses keeps its date and content identifier (#564)."""
+    path = tmp_path / f"live.{suffix}"
+    exif = _apple_exif(_apple_maker_note(_UUID))
+    exif[ExifTags.IFD.Exif] = {
+        **exif[ExifTags.IFD.Exif],
+        **{0x9003: "2024:03:01 12:34:56", 0xA002: 8, 0xA003: 6},
+    }
+    Image.new("RGB", (8, 6)).save(path, exif=exif.tobytes())
+    pillow = extract_image_metadata(path)
+    identifier = read_maker_note_tags(path)
+
+    def refuse(*_args: object, **_kwargs: object) -> Image.Image:
+        raise UnidentifiedImageError("refused")
+
+    monkeypatch.setattr(Image, "open", refuse)
+    fallback = extract_image_metadata(path)
+
+    assert_that(pillow.captured_at).is_equal_to(datetime(2024, 3, 1, 12, 34, 56))
+    assert_that((fallback.width, fallback.height, fallback.captured_at)).is_equal_to(
+        (pillow.width, pillow.height, pillow.captured_at),
     )
-
-    tags = read_maker_note_tags(fixtures_dir / "sample.jpg")
-
-    assert_that(tags).is_equal_to({"Tag 0x0011": "from-exifread"})
+    assert_that(identifier).is_equal_to({"Tag 0x0011": _UUID})
+    assert_that(read_maker_note_tags(path)).is_equal_to(identifier)
 
 
 def test_read_maker_note_tags_swallows_unexpected_pillow_error(
     fixtures_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An unlisted codec exception from Pillow degrades to the exifread path."""
+    """An unlisted codec exception from Pillow degrades to the bounded readers."""
 
     def _boom(*args: object, **kwargs: object) -> Image.Image:
         raise RuntimeError("codec exploded")
@@ -824,6 +833,205 @@ def test_read_exif_without_an_exif_item_is_empty(tmp_path: Path) -> None:
     assert_that(read_maker_note_tags(path)).is_empty()
 
 
+def _repeating_tiff(entries: int) -> bytes:
+    """Build a TIFF whose first directory names one GPS directory many times.
+
+    exifread reads that directory again for every mention (#564).
+
+    Args:
+        entries: Entries of each of the two directories.
+
+    Returns:
+        The file, 24 bytes per entry.
+    """
+
+    def directory(entry: bytes) -> bytes:
+        return struct.pack("<H", entries) + entry * entries + b"\0" * 4
+
+    gps_at = 8 + 2 + 12 * entries + 4
+    return (
+        struct.pack("<2sHI", b"II", 42, 8)
+        + directory(struct.pack("<HHII", 0x8825, 4, 1, gps_at))
+        + directory(struct.pack("<HHII", 0x0001, 4, 1, 1))
+    )
+
+
+def _in_jpeg(tiff: bytes) -> bytes:
+    """Wrap a TIFF structure as the EXIF of a JPEG that holds nothing else.
+
+    Args:
+        tiff: The structure.
+
+    Returns:
+        The file.
+    """
+    length = struct.pack(">H", len(tiff) + 8)
+    return b"\xff\xd8\xff\xe1" + length + b"Exif\0\0" + tiff + b"\xff\xd9"
+
+
+@pytest.mark.parametrize("command", ["info", "live-photos"])
+@pytest.mark.parametrize(
+    ("data", "warning"),
+    [
+        (_repeating_tiff(8000), "a.jpg may be incomplete: TIFF: directory at 8"),
+        (_in_jpeg(_repeating_tiff(2700)), ""),
+    ],
+    ids=["tiff", "jpeg"],
+)
+def test_commands_finish_on_a_directory_named_many_times(
+    tmp_path: Path,
+    command: str,
+    data: bytes,
+    warning: str,
+) -> None:
+    """A crafted TIFF or JPEG does not keep a command busy (#564).
+
+    Both have a name ``live-photos`` takes for a still.
+    """
+    path = tmp_path / "a.jpg"
+    path.write_bytes(data)
+    target = path if command == "info" else tmp_path
+
+    result = run_script(
+        [
+            sys.executable,
+            "-c",
+            "from winnow.cli import main; main()",
+            command,
+            str(target),
+        ],
+        env=os.environ,
+        cwd=tmp_path,
+        timeout=15,
+    )
+
+    assert_that(result.returncode).is_equal_to(0)
+    assert_that(result.stderr).contains(warning)
+
+
+@pytest.mark.parametrize("wrap", [bytes, _in_jpeg], ids=["tiff", "jpeg"])
+def test_exifread_work_does_not_grow_with_repeated_directories(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    wrap: Callable[[bytes], bytes],
+) -> None:
+    """Naming a directory more often gives exifread nothing more to read."""
+    process, reads = exifread.process_file, []
+
+    class Counted(io.BytesIO):
+        """Counts the reads of one structure."""
+
+        def read(self, size: int | None = -1, /) -> bytes:
+            reads.append(size)
+            return super().read(size)
+
+    def spy(
+        handle: BinaryIO, *, details: bool = True, extract_thumbnail: bool = True
+    ) -> object:
+        handle.seek(0)
+        return process(
+            Counted(handle.read()),
+            details=details,
+            extract_thumbnail=extract_thumbnail,
+        )
+
+    monkeypatch.setattr(exifread, "process_file", spy)
+    path = tmp_path / "a.bin"
+    work = []
+    for entries in (10, 100, 400):
+        path.write_bytes(wrap(_repeating_tiff(entries)))
+        reads.clear()
+        tags = read_exif(path)
+        read_maker_note_tags(path)
+        work.append(len(reads))
+
+        assert_that(tags["GPS GPSLatitudeRef"]).is_equal_to("1")
+
+    assert_that(work[0]).is_between(1, 50)
+    assert_that(set(work)).is_length(1)
+
+
+@pytest.fixture
+def exifread_input(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[bytes]]:
+    """Record what winnow writes for exifread and what exifread receives.
+
+    Args:
+        monkeypatch: Replaces both functions with recording ones.
+
+    Returns:
+        The ``written`` and the ``received`` structures.
+    """
+    process, write = exifread.process_file, _segments.tiff_block_bytes
+    seen: dict[str, list[bytes]] = {"written": [], "received": []}
+
+    def received(
+        handle: BinaryIO, *, details: bool = True, extract_thumbnail: bool = True
+    ) -> object:
+        handle.seek(0)
+        seen["received"].append(handle.read())
+        return process(handle, details=details, extract_thumbnail=extract_thumbnail)
+
+    def written(
+        endian: str,
+        directories: Mapping[str, Mapping[int, _segments.TiffValue]],
+    ) -> bytes:
+        seen["written"].append(write(endian, directories))
+        return seen["written"][-1]
+
+    monkeypatch.setattr(exifread, "process_file", received)
+    for module in (_exif_tags, exif_module):
+        monkeypatch.setattr(module, "tiff_block_bytes", written)
+    return seen
+
+
+@pytest.mark.parametrize("opens", [True, False], ids=["opens", "refused"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        *("dated.jpg", "dated.heic", "corrupt.jpg", "sample.jpg", "sample.tiff"),
+        *("sample.png", "sample.webp", "sample.gif", "sample.mp4"),
+    ],
+)
+def test_exifread_receives_only_what_winnow_wrote(
+    fixtures_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    exifread_input: dict[str, list[bytes]],
+    name: str,
+    opens: bool,
+) -> None:
+    """No path hands exifread a file, or bytes straight from one (#564)."""
+    path = fixtures_dir / name
+    detection = detect(path).model_copy(update={"media_type": MediaType.IMAGE})
+    if not opens:
+
+        def refuse(*_args: object, **_kwargs: object) -> Image.Image:
+            raise UnidentifiedImageError("refused")
+
+        monkeypatch.setattr(Image, "open", refuse)
+
+    ExifReader().read(path, detection=detection)
+    tags = read_exif(path)
+    read_maker_note_tags(path)
+
+    received = exifread_input["received"]
+    assert_that(set(received) - set(exifread_input["written"])).is_empty()
+    assert_that(bool(received)).is_equal_to(bool(tags))
+
+
+def test_only_the_guarded_readers_call_exifread() -> None:
+    """A new caller of exifread has to join the test above."""
+    package = Path(image_module.__file__).parents[1]
+    callers = {
+        source.relative_to(package).as_posix()
+        for source in package.rglob("*.py")
+        if "process_file(" in source.read_text(encoding="utf-8").replace("``", "")
+    }
+
+    assert_that(callers).is_equal_to(
+        {"media/readers/exif.py", "media/readers/_exif_tags.py"},
+    )
+
+
 @pytest.mark.parametrize(
     "head",
     [
@@ -835,28 +1043,21 @@ def test_read_exif_without_an_exif_item_is_empty(tmp_path: Path) -> None:
 )
 def test_exifread_never_receives_a_file_made_of_boxes(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    exifread_input: dict[str, list[bytes]],
     head: bytes,
 ) -> None:
     """No path hands an ISO-BMFF file to exifread, whatever its brand."""
     built = Heic(_apple_item(), iloc_version=1, method=1).build()
     path = tmp_path / "a.heic"
     path.write_bytes(head + built[built.index(b"meta") - 4 :])
-    process, heads = exifread.process_file, []
-
-    def spy(handle: BinaryIO, *, details: bool = True, **_: bool) -> object:
-        heads.append(handle.read(12))
-        handle.seek(0)
-        return process(handle, details=details)
-
-    monkeypatch.setattr(exifread, "process_file", spy)
     detection = detect(path).model_copy(update={"media_type": MediaType.IMAGE})
 
     ExifReader().read(path, detection=detection)
     tags = read_exif(path)
     read_maker_note_tags(path)
 
-    assert_that([is_bmff(found) for found in heads]).does_not_contain(True)
+    assert_that(exifread_input["received"]).is_not_empty()
+    assert_that(exifread_input["written"]).contains(*exifread_input["received"])
     assert_that(tags["EXIF DateTimeOriginal"]).is_equal_to("2024:03:01 12:34:56")
 
 
