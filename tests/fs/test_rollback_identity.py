@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import os
 import shutil
+import struct
 import sys
 import unicodedata
 from collections.abc import Callable
@@ -26,7 +27,7 @@ from tests.fs.rollback_helpers import (
 )
 from winnow.fs import FileSystemOperationError, FileSystemTransaction
 from winnow.fs import _path_ops as path_ops_module
-from winnow.fs._compare import record_entry
+from winnow.fs._compare import is_companion, record_entry
 from winnow.fs._ledger import RecoveryLedger
 
 A = b"VERSION-A"
@@ -733,6 +734,48 @@ def test_unchecked_content_is_not_put_back(
     assert_that((drive / "x").exists()).is_false()
     assert_that(staged[0].read_bytes()).is_equal_to(C)
     assert_that(named_paths(transaction)).contains(staged[0])
+
+
+@pytest.mark.parametrize(
+    ("length", "supported", "known", "expected"),
+    [
+        pytest.param(36, 0, 0x4000, True, id="without-extended-attributes"),
+        pytest.param(36, 0x4000, 0x4000, False, id="with-extended-attributes"),
+        pytest.param(36, 0, 0, False, id="not-known"),
+        pytest.param(20, 0, 0x4000, False, id="short-reply"),
+    ],
+)
+def test_volume_answer_decides_who_makes_companion_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    length: int,
+    supported: int,
+    known: int,
+    expected: bool,
+) -> None:
+    """macOS makes them only where a volume says it has no extended attributes."""
+
+    def answer(_path: bytes, _wanted: bytes, reply: Any, *_: int) -> int:
+        """Reply like ``getattrlist``: length, four capabilities, four valid masks."""
+        reply.raw = struct.pack("=9I", length, 1, supported, 0, 0, 1, known, 0, 0)
+        return 0
+
+    monkeypatch.setattr("winnow.fs._compare._GETATTRLIST", answer)
+    (tmp_path / "x").write_bytes(A)
+    companion = tmp_path / "._x"
+    companion.write_bytes(b"\x00\x05\x16\x07")
+
+    assert_that(is_companion(companion)).is_equal_to(expected)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="asks a macOS volume")
+def test_the_system_volume_makes_no_companion_files(tmp_path: Path) -> None:
+    """The real call answers for APFS, which has extended attributes."""
+    (tmp_path / "x").write_bytes(A)
+    companion = tmp_path / "._x"
+    companion.write_bytes(b"\x00\x05\x16\x07")
+
+    assert_that(is_companion(companion)).is_false()
 
 
 def test_unknown_volume_capability_keeps_companion_file(
