@@ -7,12 +7,15 @@ other types. Those become :class:`ImageReadError`, so one file cannot stop a
 batch. Each caller maps it to its own documented result. Pillow's pixel limit is
 never changed.
 
+:func:`read_exif` reads the EXIF of an opened image and survives damage to it.
+
 This module imports nothing else from winnow but its exceptions, so any package
 can use it.
 """
 
 from __future__ import annotations
 
+import struct
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from functools import cache
@@ -20,7 +23,7 @@ from pathlib import Path
 from typing import Final
 
 from loguru import logger
-from PIL import Image, ImageFile
+from PIL import Image, ImageFile, TiffImagePlugin, TiffTags
 
 from winnow.exceptions import WinnowError
 
@@ -28,6 +31,17 @@ from winnow.exceptions import WinnowError
 class ImageReadError(WinnowError):
     """Raised when an image is over the pixel limit or its decoder fails."""
 
+
+EXIF_READ_ERRORS: Final[tuple[type[Exception], ...]] = (
+    OSError,
+    ValueError,
+    SyntaxError,
+    KeyError,
+    TypeError,
+    OverflowError,
+    struct.error,
+)
+"""What Pillow raises for damaged EXIF. ``MemoryError`` is not about the file."""
 
 _UNREPORTED: Final[Iterator[bool]] = iter((True,))
 """Yields ``True`` once, so that a missing decoder is logged once."""
@@ -110,6 +124,7 @@ def open_image_file(
         try:
             image = stack.enter_context(Image.open(path))
             if load:
+                _settle_tiff_metadata(image)
                 image.load()
         except (OSError, ValueError, MemoryError):
             raise
@@ -125,3 +140,60 @@ def open_image_file(
                 file_path=path,
             ) from error
         yield image
+
+
+def read_exif(image: Image.Image) -> Image.Exif:
+    """Read an image's EXIF, or as much of it as is not damaged.
+
+    Pillow keeps what it read before an error and returns that when asked again,
+    without reading again. Damage is logged as one debug line.
+
+    Args:
+        image: Opened Pillow image.
+
+    Returns:
+        The EXIF; empty when there is none or its start is damaged.
+    """
+    try:
+        return image.getexif()
+    except EXIF_READ_ERRORS as error:
+        log_damaged_exif(image, error)
+    try:
+        return image.getexif()
+    except EXIF_READ_ERRORS:
+        return Image.Exif()
+
+
+def log_damaged_exif(image: Image.Image, error: Exception) -> None:
+    """Log that part of an image's EXIF is left out.
+
+    Args:
+        image: The image. Its file is named, or its format if it has none.
+        error: What Pillow raised.
+    """
+    source = getattr(image, "filename", "") or f"{image.format} image"
+    logger.debug("ignoring damaged EXIF in {}: {!r}", source, error)
+
+
+def _settle_tiff_metadata(image: Image.Image) -> None:
+    """Read a TIFF's metadata before its pixels, and drop damaged pointers.
+
+    Pillow reads it at the end of decoding a TIFF, before it checks whether the
+    decoder failed. An error there would pass for damaged pixels. Pillow reads it
+    only once, so doing it here first costs nothing extra, and a failing decoder is
+    still reported.
+
+    Args:
+        image: Opened image that is not decoded yet. Other formats are left alone.
+    """
+    if not isinstance(image, TiffImagePlugin.TiffImageFile):
+        return
+    exif = read_exif(image)
+    for pointer in TiffTags.TAGS_V2_GROUPS:
+        if pointer not in exif:
+            continue
+        try:
+            exif.get_ifd(pointer)
+        except EXIF_READ_ERRORS as error:
+            log_damaged_exif(image, error)
+            del exif[pointer]

@@ -16,7 +16,13 @@ from pathlib import Path
 
 from PIL import ExifTags, Image, UnidentifiedImageError
 
-from winnow._image_open import ImageReadError, open_image_file
+from winnow._image_open import (
+    EXIF_READ_ERRORS,
+    ImageReadError,
+    log_damaged_exif,
+    open_image_file,
+    read_exif,
+)
 from winnow.exceptions import MediaError
 
 _ALPHA_MODES = frozenset({"RGBA", "LA", "PA", "RGBa", "La"})
@@ -106,32 +112,52 @@ def extract_exif(image: Image.Image) -> Mapping[str, str]:
     """Extract EXIF tags as a mapping of human-readable names to string values.
 
     Both the base IFD and the EXIF sub-IFD are merged; base-IFD values win on
-    name collisions.
+    name collisions. Damaged EXIF counts as missing: a damaged tag or sub-IFD
+    leaves the other tags, and damage to the start of the EXIF leaves none.
 
     Args:
         image: Open Pillow image.
 
     Returns:
         Mapping of EXIF tag names to normalized string values. Empty when the
-        image has no EXIF metadata.
+        image has no readable EXIF metadata.
     """
-    raw_exif = image.getexif()
+    raw_exif = read_exif(image)
     if not raw_exif:
         return {}
 
-    tags: dict[str, str] = {}
-    for tag_id, value in raw_exif.items():
-        name = ExifTags.TAGS.get(tag_id, str(tag_id))
-        stringified = _stringify_exif_value(value)
-        if stringified:
-            tags[name] = stringified
+    tags = _named_tags(image, raw_exif)
+    try:
+        sub_ifd = raw_exif.get_ifd(ExifTags.IFD.Exif)
+    except EXIF_READ_ERRORS as error:
+        log_damaged_exif(image, error)
+        return tags
+    for name, value in _named_tags(image, sub_ifd).items():
+        tags.setdefault(name, value)
+    return tags
 
-    sub_ifd = raw_exif.get_ifd(ExifTags.IFD.Exif)
-    for tag_id, value in sub_ifd.items():
-        name = ExifTags.TAGS.get(tag_id, str(tag_id))
-        stringified = _stringify_exif_value(value)
-        if stringified:
-            tags.setdefault(name, stringified)
+
+def _named_tags(image: Image.Image, ifd: Mapping[int, object]) -> dict[str, str]:
+    """Return the tags of one IFD that can be read and are not blank.
+
+    Pillow decodes a base tag when it is asked for, so each can fail alone.
+
+    Args:
+        image: The image, to name it when a tag is damaged.
+        ifd: Raw values by tag number.
+
+    Returns:
+        Normalized values by tag name.
+    """
+    tags: dict[str, str] = {}
+    for tag_id in ifd:
+        try:
+            value = _stringify_exif_value(ifd[tag_id])
+        except EXIF_READ_ERRORS as error:
+            log_damaged_exif(image, error)
+            continue
+        if value:
+            tags[ExifTags.TAGS.get(tag_id, str(tag_id))] = value
     return tags
 
 
