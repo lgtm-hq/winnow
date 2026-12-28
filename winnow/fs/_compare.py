@@ -23,7 +23,7 @@ _COMPANION_MAGIC = b"\x00\x05\x16\x07"
 _ROOT = PurePath()
 
 Snapshot = dict[PurePath, str]
-Identity = tuple[int, int]
+Identity = tuple[int, int, int]
 Level = tuple[Path, Identity | None]
 # Picks, from entries beneath a root that were not expected there, those that are fine.
 Additions = Callable[[Path, Iterable[PurePath]], Iterable[PurePath]]
@@ -94,7 +94,10 @@ def locate_entry(path: Path) -> Path:
 
 
 def entry_identity(path: Path) -> Identity | None:
-    """Return the device and inode number of an entry.
+    """Return the device, inode number and type of an entry.
+
+    Linux may give the number of a removed entry to the next one that is made. With
+    the type, a file at least never passes for a folder or a link.
 
     Args:
         path: Path of the entry. The entry itself is not followed.
@@ -106,7 +109,7 @@ def entry_identity(path: Path) -> Identity | None:
         info = path.lstat()
     except OSError:
         return None
-    return info.st_dev, info.st_ino
+    return info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode)
 
 
 def entry_folder(path: Path) -> Level:

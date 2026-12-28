@@ -536,7 +536,11 @@ def test_empty_files_that_get_a_new_number_on_a_rename_are_undone(
 
 
 def test_replaced_staged_file_does_not_pass_for_the_original(tmp_path: Path) -> None:
-    """A file that took a private name is not moved on as the user's file."""
+    """A file that took a private name is not moved on as the user's file.
+
+    On Linux it can get the number of the user's file once that is gone, and would
+    pass for it (#569). The open handle keeps the number from being used again.
+    """
     first, last, new = (tmp_path / name for name in ("a", "b", "new"))
     first.write_bytes(A)
     new.write_bytes(B)
@@ -548,7 +552,8 @@ def test_replaced_staged_file_does_not_pass_for_the_original(tmp_path: Path) -> 
         (staged,) = tmp_path.glob(".b.*.tmp")
         _replace_by_twin(staged, C)
 
-    transaction = abort_after(steps)
+    with first.open("rb"):
+        transaction = abort_after(steps)
 
     assert_that(first.exists()).is_false()
     assert_that(_named_versions(transaction)).contains(C)
