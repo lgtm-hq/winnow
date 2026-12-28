@@ -261,13 +261,15 @@ def _restore_prior_state(
         staging.destination_tombstone,
         *staging.backups,
     )
+    replaced = staging.destination_tombstone
+    readable = True
     if check:
         folders = [(source, staging.source_folder, True)]
         staged = [staging.source_tombstone]
-        replaced = staging.destination_tombstone
-        # Nothing can be done at a target that is gone or cannot be read, as on a
-        # failing drive. That must not keep the source from returning.
-        if entry_identity(destination) or (replaced and entry_identity(replaced)):
+        # A target that is gone or cannot be read, as on a failing drive, is left
+        # alone. It must not keep the source from returning.
+        readable = any(p and entry_identity(p) for p in (destination, replaced))
+        if readable:
             folders.append(
                 (destination, staging.destination_folder, replaced is not None),
             )
@@ -288,9 +290,11 @@ def _restore_prior_state(
             staging=staging,
             report=report,
         )
-    if staging.destination_tombstone is not None:
+    if replaced is not None and not readable:
+        report.add(f"could not check what {destination} held", destination, replaced)
+    elif replaced is not None:
         _restore_prior_destination(
-            tombstone=staging.destination_tombstone,
+            tombstone=replaced,
             staging=staging,
             destination=destination,
             vacated=vacated,

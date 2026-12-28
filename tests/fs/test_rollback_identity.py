@@ -698,6 +698,43 @@ def test_source_returns_when_the_target_drive_cannot_be_read(
     assert_that(named_paths(transaction)).contains(drive / "x")
 
 
+def test_unchecked_content_is_not_put_back(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One read error at the check is enough to leave the target as it is."""
+    source, drive = tmp_path / "x", tmp_path / "drive"
+    source.write_bytes(A)
+    drive.mkdir()
+    (drive / "x").write_bytes(B)
+    split_devices(monkeypatch)
+    real_lstat, failures = Path.lstat, [errno.EIO]
+    staged: list[Path] = []
+
+    def failing(path: Path) -> os.stat_result:
+        """Fail the first look at the set-aside file."""
+        if path in staged and failures:
+            raise OSError(failures.pop(), "read failed", str(path))
+        return real_lstat(path)
+
+    def steps(txn: FileSystemTransaction) -> None:
+        """Replace a file, then swap what was set aside for it."""
+        txn.move(source, drive / "x")
+        (hidden,) = set_aside_files(drive)
+        hidden.unlink()
+        hidden.write_bytes(C)
+        (drive / "x").unlink()
+        staged.append(hidden)
+        monkeypatch.setattr(Path, "lstat", failing)
+
+    transaction = abort_after(steps)
+
+    assert_that(source.read_bytes()).is_equal_to(A)
+    assert_that((drive / "x").exists()).is_false()
+    assert_that(staged[0].read_bytes()).is_equal_to(C)
+    assert_that(named_paths(transaction)).contains(staged[0])
+
+
 def test_unknown_volume_capability_keeps_companion_file(
     tmp_path: Path,
     album: Path,
