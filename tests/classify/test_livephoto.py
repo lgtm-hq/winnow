@@ -8,11 +8,15 @@ ffmpeg (skipped when the binary is absent) to drive the real video reader.
 
 from __future__ import annotations
 
+import builtins
+import os
 import shutil
 import struct
 import subprocess  # nosec B404 - fixed argv list to build a test fixture
-from collections.abc import Mapping
+from collections import Counter
+from collections.abc import Iterator, Mapping
 from pathlib import Path
+from typing import Any
 
 import pytest
 from assertpy import assert_that
@@ -29,7 +33,12 @@ from winnow.classify.livephoto import (
     still_content_identifier,
     video_content_identifier,
 )
+from winnow.fs.walk import WalkPolicy
+from winnow.media import inventory
 from winnow.media.image import heif_encoding_supported
+from winnow.media.inventory import collect_directory_stats
+from winnow.models.enums import SymlinkPolicy
+from winnow.models.media import MediaType
 
 _UUID = "A1B2C3D4-E5F6-4711-8899-AABBCCDDEEFF"
 _ROOT = Path("/library")
@@ -383,3 +392,143 @@ def test_detect_live_photos_non_recursive_skips_subdirectories(
     assert_that(deep.unpaired_stills).is_equal_to(
         (nested / "deep.jpg", tmp_path / "top.jpg"),
     )
+
+
+# --- Shared walk, content typing, link policies and read errors (#601) -------
+
+_FIXTURE_DIR = Path(__file__).resolve().parents[1] / "media" / "fixtures"
+
+
+def _jpg(path: Path) -> Path:
+    """Write a small JPEG to ``path``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (8, 8)).save(path, format="JPEG")
+    return path
+
+
+def test_detect_live_photos_matches_stats_on_mixed_folder(tmp_path: Path) -> None:
+    """Only stats-counted Live Photo candidates enter ``detect_live_photos``."""
+    lib = tmp_path / "library"
+    real_jpg, mov = _jpg(lib / "real.jpg"), lib / "clip.mov"
+    Image.new("RGB", (8, 8)).save(lib / "photo.png", format="PNG")
+    for dst in (lib / "movie.mp4", mov, lib / "video_as.jpg"):
+        shutil.copyfile(_FIXTURE_DIR / "sample.mp4", dst)
+    _jpg(lib / "image_as.mov")
+    for name in ("fake.jpg", "fake.mov"):
+        (lib / name).write_text("plain text\n")
+    for rel in (".hidden.jpg", ".winnow-backups/b.jpg", "draft_1.jpg", "a/b/deep.jpg"):
+        _jpg(lib / rel)
+    (lib / "link_out.jpg").symlink_to(_jpg(tmp_path / "outside" / "secret.jpg"))
+
+    policy = WalkPolicy(exclude_patterns=("draft_*",), max_depth=1)
+    stats = collect_directory_stats(lib, policy=policy)
+    scan = detect_live_photos(lib, policy=policy)
+    assert_that((scan.pairs, scan.complete)).is_equal_to(((), True))
+    assert_that(scan.unpaired_stills).is_equal_to((real_jpg,))
+    assert_that(scan.unpaired_videos).is_equal_to((mov,))
+    assert_that(scan.skipped_by_reason).is_equal_to(stats.skipped_by_reason)
+
+
+def test_detect_live_photos_reports_unreadable_directory_and_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unreadable directories and vanished files are recorded and mark incomplete."""
+    lib = tmp_path / "library"
+    keep, doomed, locked = _jpg(lib / "keep.jpg"), _jpg(lib / "doomed.jpg"), lib / "bad"
+    _jpg(locked / "inside.jpg")
+    real_scandir, real_walk = os.scandir, inventory.iter_regular_files
+
+    def fake_scandir(d: Any) -> Any:
+        if Path(d) == locked:
+            raise PermissionError(13, "Permission denied", str(d))
+        return real_scandir(d)
+
+    def vanishing_walk(*a: Any, **kw: Any) -> Iterator[Path]:
+        for path in real_walk(*a, **kw):
+            if path == doomed:
+                path.unlink()
+            yield path
+
+    monkeypatch.setattr(os, "scandir", fake_scandir)
+    monkeypatch.setattr(inventory, "iter_regular_files", vanishing_walk)
+    scan = detect_live_photos(lib)
+    assert_that((scan.complete, scan.unpaired_stills)).is_equal_to((False, (keep,)))
+    assert_that(scan.unreadable_directory_examples).is_equal_to((locked,))
+    assert_that(scan.unreadable_examples).is_equal_to((doomed,))
+
+
+@pytest.mark.parametrize("symlink_policy", list(SymlinkPolicy))
+def test_detect_live_photos_symlink_policies_match_stats(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    symlink_policy: SymlinkPolicy,
+) -> None:
+    """Under each link policy, ``live-photos`` and ``stats`` count the same files."""
+    outside = _jpg(tmp_path / "outside" / "secret.jpg")
+    lib = tmp_path / "library"
+    (lib / "dup.jpg").symlink_to(_jpg(lib / "real.jpg"))
+    (lib / "in.jpg").symlink_to(_jpg(lib / ".hidden_dir" / "in.jpg"))
+    (lib / "out.jpg").symlink_to(outside)
+
+    policy = WalkPolicy(symlink_policy=symlink_policy)
+    stats = collect_directory_stats(lib, policy=policy)
+    opened_outside: list[Path] = []
+    real_open = os.open
+
+    def tracking_open(path: Any, flags: int, *a: Any, **kw: Any) -> int:
+        if Path(path).resolve() == outside.resolve():
+            opened_outside.append(Path(path))
+        return real_open(path, flags, *a, **kw)
+
+    monkeypatch.setattr(os, "open", tracking_open)
+    scan = detect_live_photos(lib, policy=policy)
+    images = stats.counts_by_type.get(MediaType.IMAGE, 0) + (
+        stats.typed_by_name or {}
+    ).get(MediaType.IMAGE, 0)
+    assert_that(opened_outside).is_empty()
+    assert_that(scan.unpaired_stills).is_length(images)
+    assert_that((scan.complete, scan.refused_link_count)).is_equal_to(
+        (stats.complete, stats.refused_link_count),
+    )
+    assert_that(scan.skipped_by_reason).is_equal_to(stats.skipped_by_reason)
+
+
+def test_detect_live_photos_file_open_budget(
+    tmp_path: Path,
+    make_image: ImageFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Files open once for typing plus existing reader opens; skipped open 0 times."""
+    outside = _jpg(tmp_path / "outside" / "outside.jpg")
+    lib = tmp_path / "library"
+    lib.mkdir()
+    lp = make_image(
+        name="library/IMG_0001.JPG",
+        exif={0x010F: "Apple"},
+        exif_ifd={0x927C: apple_maker_note(_UUID)},
+    )
+    plain, hidden = _jpg(lib / "plain.jpg"), _jpg(lib / ".hidden.jpg")
+    fake, png, link = lib / "fake.jpg", lib / "p.png", lib / "link.jpg"
+    fake.write_text("just text\n")
+    Image.new("RGB", (8, 8)).save(png, format="PNG")
+    link.symlink_to(outside)
+
+    opens: Counter[Path] = Counter()
+
+    def _wrap(fn: Any) -> Any:
+        def wrapped(target: Any, *a: Any, **kw: Any) -> Any:
+            if isinstance(target, (str, os.PathLike)):
+                p = Path(target)
+                if p.is_relative_to(tmp_path):
+                    opens[p] += 1
+            return fn(target, *a, **kw)
+
+        return wrapped
+
+    for obj, attr in ((os, "open"), (builtins, "open"), (Path, "open")):
+        monkeypatch.setattr(obj, attr, _wrap(getattr(obj, attr)))
+
+    detect_live_photos(lib)
+    assert_that([opens[p] for p in (lp, plain, fake, png)]).is_equal_to([2, 3, 1, 1])
+    assert_that([opens[p] for p in (hidden, link, outside)]).is_equal_to([0, 0, 0])

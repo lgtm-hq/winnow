@@ -20,7 +20,10 @@ from rich.table import Table
 
 from winnow.classify import LivePhotoScan, detect_live_photos
 from winnow.cli.console import console_from_context
-from winnow.cli.standards import OutputFormat, format_option
+from winnow.cli.rendering import build_coverage_table
+from winnow.cli.standards import OutputFormat, config_path_option, format_option
+from winnow.config import load_config
+from winnow.fs.walk import WalkPolicy
 
 if TYPE_CHECKING:
     from rich.console import Console
@@ -98,13 +101,24 @@ def scan_to_dict(scan: LivePhotoScan) -> dict[str, Any]:
         ],
         "unpaired_stills": [str(path) for path in scan.unpaired_stills],
         "unpaired_videos": [str(path) for path in scan.unpaired_videos],
+        "complete": scan.complete,
+        "unreadable_count": scan.unreadable_count,
+        "unreadable_examples": [str(path) for path in scan.unreadable_examples],
+        "unreadable_directory_count": scan.unreadable_directory_count,
+        "unreadable_directory_examples": [
+            str(path) for path in scan.unreadable_directory_examples
+        ],
+        "skipped_by_reason": {
+            kind.value: count for kind, count in scan.skipped_by_reason.items()
+        },
+        "refused_link_count": scan.refused_link_count,
     }
 
 
 @click.command(name="live-photos")
 @click.argument(
     "directory",
-    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    type=click.Path(exists=True, file_okay=False, readable=False, path_type=Path),
 )
 @click.option(
     "--recursive/--no-recursive",
@@ -119,6 +133,7 @@ def scan_to_dict(scan: LivePhotoScan) -> dict[str, Any]:
     help="List unpaired stills and videos instead of pairs (table output only).",
 )
 @format_option()
+@config_path_option()
 @click.pass_context
 def live_photos(
     ctx: click.Context,
@@ -127,6 +142,7 @@ def live_photos(
     recursive: bool,
     unpaired: bool,
     format: str,
+    config_path: Path | None,
 ) -> None:
     """Report Apple Live Photo pairs under DIRECTORY.
 
@@ -143,6 +159,7 @@ def live_photos(
         unpaired: When set, print the unpaired table instead of the pairs
             table; ignored for JSON output.
         format: Output format; only ``table`` and ``json`` are supported.
+        config_path: Explicit configuration file, or ``None`` to discover.
 
     Raises:
         click.UsageError: If ``format`` is not ``table`` or ``json``.
@@ -151,7 +168,9 @@ def live_photos(
     if output_format not in _SUPPORTED_FORMATS:
         raise click.UsageError("format not supported by live-photos")
 
-    scan = detect_live_photos(directory, recursive=recursive)
+    config = load_config(config_path=config_path)
+    policy = WalkPolicy.from_config(config, recursive=recursive)
+    scan = detect_live_photos(directory, recursive=recursive, policy=policy)
     if output_format is OutputFormat.JSON:
         click.echo(json.dumps(scan_to_dict(scan), indent=2))
         return
@@ -159,3 +178,5 @@ def live_photos(
     console: Console = console_from_context(ctx)
     builder = build_unpaired_table if unpaired else build_pairs_table
     console.print(builder(directory, scan))
+    if not scan.complete:
+        console.print(build_coverage_table(scan))

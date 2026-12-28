@@ -25,10 +25,16 @@ import click
 from rich.table import Table
 
 from winnow.cli.console import console_from_context
-from winnow.cli.rendering import format_size, format_timestamp
+from winnow.cli.rendering import (
+    add_unreadable_example_rows,
+    format_coverage,
+    format_size,
+    format_skipped,
+    format_timestamp,
+)
 from winnow.cli.standards import config_path_option
 from winnow.config import load_config
-from winnow.fs.walk import WalkEventKind, WalkPolicy
+from winnow.fs.walk import WalkPolicy
 from winnow.media.inventory import (
     Classification,
     DirectoryStats,
@@ -43,15 +49,6 @@ __all__ = ["build_stats_table", "stats"]
 
 EXTENSION_ONLY: Final[str] = "extension only"
 """Label for results classified by file name extension alone."""
-
-_SKIP_LABELS: Final[dict[WalkEventKind, str]] = {
-    WalkEventKind.HIDDEN: "hidden or winnow folder",
-    WalkEventKind.EXCLUDED: "excluded by pattern",
-    WalkEventKind.SYMLINK: "symlink",
-    WalkEventKind.NOT_REGULAR: "not a regular file",
-    WalkEventKind.DUPLICATE: "duplicate symlink target",
-}
-"""Row text for each skip reason, in display order."""
 
 
 def _extension_count(count: int | None) -> str:
@@ -90,52 +87,6 @@ def _typed_by_name(directory_stats: DirectoryStats) -> str:
     return f"{total} ({', '.join(parts)})"
 
 
-def _skipped(directory_stats: DirectoryStats) -> str:
-    """Render the skipped-entry total with its reasons.
-
-    Args:
-        directory_stats: Aggregated statistics.
-
-    Returns:
-        ``"0"``, or the total followed by each reason's count.
-    """
-    by_reason = directory_stats.skipped_by_reason
-    total = sum(by_reason.values())
-    if total == 0:
-        return "0"
-    labels = dict(_SKIP_LABELS)
-    if directory_stats.refused_link_count:
-        labels[WalkEventKind.SYMLINK] = "symlink refused by symlink_policy: error"
-    parts = [
-        f"{by_reason[kind]} {label}"
-        for kind, label in labels.items()
-        if by_reason.get(kind)
-    ]
-    return f"{total} ({', '.join(parts)})"
-
-
-def _coverage(directory_stats: DirectoryStats) -> str:
-    """Say whether every admitted entry was read.
-
-    Args:
-        directory_stats: Aggregated statistics.
-
-    Returns:
-        ``"complete"``, or ``"incomplete"`` with what was not read.
-    """
-    if directory_stats.complete:
-        return "complete"
-    reasons: list[str] = []
-    if directory_stats.unreadable_count or directory_stats.unreadable_directory_count:
-        reasons.append(
-            "contents of unreadable directories are not counted, "
-            "unreadable files are not in the totals",
-        )
-    if directory_stats.refused_link_count:
-        reasons.append("what refused symlinks lead to was not checked")
-    return f"incomplete: {'; '.join(reasons)}"
-
-
 def build_stats_table(directory: Path, directory_stats: DirectoryStats) -> Table:
     """Build a Rich table summarizing directory statistics.
 
@@ -171,7 +122,7 @@ def build_stats_table(directory: Path, directory_stats: DirectoryStats) -> Table
         "Unreadable directories",
         str(directory_stats.unreadable_directory_count),
     )
-    table.add_row("Skipped entries", _skipped(directory_stats))
+    table.add_row("Skipped entries", format_skipped(directory_stats))
     table.add_row(
         "Total size",
         f"{format_size(directory_stats.total_bytes)} "
@@ -188,19 +139,8 @@ def build_stats_table(directory: Path, directory_stats: DirectoryStats) -> Table
         "Latest modified (UTC)",
         format_timestamp(latest) if latest is not None else "n/a",
     )
-    table.add_row("Coverage", _coverage(directory_stats))
-    if directory_stats.unreadable_examples:
-        table.add_row(
-            "Unreadable file examples",
-            "\n".join(str(path) for path in directory_stats.unreadable_examples),
-        )
-    if directory_stats.unreadable_directory_examples:
-        table.add_row(
-            "Unreadable directory examples",
-            "\n".join(
-                str(path) for path in directory_stats.unreadable_directory_examples
-            ),
-        )
+    table.add_row("Coverage", format_coverage(directory_stats))
+    add_unreadable_example_rows(table, directory_stats)
 
     return table
 

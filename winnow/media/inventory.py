@@ -72,6 +72,8 @@ __all__ = [
     "ExtensionCheck",
     "FileInfo",
     "InventoryEntry",
+    "WalkEventTally",
+    "WalkSummary",
     "collect_directory_stats",
     "decided_by_name",
     "extension_check",
@@ -919,6 +921,76 @@ class _Examples:
             del self.paths[MAX_UNREADABLE_EXAMPLES:]
 
 
+@dataclass(frozen=True, slots=True)
+class WalkSummary:
+    """Counts and example paths for entries a walk skipped or could not read."""
+
+    unreadable_count: int = 0
+    unreadable_examples: tuple[Path, ...] = ()
+    unreadable_directory_count: int = 0
+    unreadable_directory_examples: tuple[Path, ...] = ()
+    skipped_by_reason: Mapping[WalkEventKind, int] = field(default_factory=dict)
+    refused_link_count: int = 0
+
+    @property
+    def complete(self) -> bool:
+        """Whether every admitted entry was read.
+
+        Returns:
+            ``False`` on any read error or refused symlink under ``error``.
+        """
+        return not (
+            self.unreadable_count
+            or self.unreadable_directory_count
+            or self.refused_link_count
+        )
+
+
+class WalkEventTally:
+    """Accumulate walk skips and read errors into a :class:`WalkSummary`.
+
+    Args:
+        links_are_errors: Whether a refused symlink is an error, not a skip.
+    """
+
+    def __init__(self, *, links_are_errors: bool = False) -> None:
+        self._links_are_errors = links_are_errors
+        self._skipped: dict[WalkEventKind, int] = defaultdict(int)
+        self.unreadable_files = _Examples()
+        self.unreadable_directories = _Examples()
+
+    def record(self, event: WalkEvent) -> None:
+        """Count an entry the inventory did not read.
+
+        Args:
+            event: The walk event.
+        """
+        if event.kind in SKIP_KINDS:
+            self._skipped[event.kind] += 1
+        elif event.kind is WalkEventKind.UNREADABLE_DIRECTORY:
+            self.unreadable_directories.add(event.path)
+        else:
+            self.unreadable_files.add(event.path)
+
+    def summary(self) -> WalkSummary:
+        """Freeze the recorded skip and read-error totals.
+
+        Returns:
+            The walk summary.
+        """
+        refused = (
+            self._skipped.get(WalkEventKind.SYMLINK, 0) if self._links_are_errors else 0
+        )
+        return WalkSummary(
+            unreadable_count=self.unreadable_files.count,
+            unreadable_examples=tuple(self.unreadable_files.paths),
+            unreadable_directory_count=self.unreadable_directories.count,
+            unreadable_directory_examples=tuple(self.unreadable_directories.paths),
+            skipped_by_reason=dict(self._skipped),
+            refused_link_count=refused,
+        )
+
+
 class _Tally:
     """Running totals for :func:`collect_directory_stats`.
 
@@ -927,7 +999,9 @@ class _Tally:
     """
 
     def __init__(self, *, links_are_errors: bool = False) -> None:
-        self._links_are_errors = links_are_errors
+        self._events = WalkEventTally(links_are_errors=links_are_errors)
+        self.unreadable_files = self._events.unreadable_files
+        self.unreadable_directories = self._events.unreadable_directories
         self.counts: dict[MediaType, int] = defaultdict(int)
         self.by_name: dict[MediaType, int] = defaultdict(int)
         self.total_files = 0
@@ -937,9 +1011,6 @@ class _Tally:
         self.untyped = 0
         self.earliest: datetime | None = None
         self.latest: datetime | None = None
-        self.skipped: dict[WalkEventKind, int] = defaultdict(int)
-        self.unreadable_files = _Examples()
-        self.unreadable_directories = _Examples()
 
     def record_event(self, event: WalkEvent) -> None:
         """Count an entry the inventory did not read.
@@ -947,12 +1018,7 @@ class _Tally:
         Args:
             event: The walk event.
         """
-        if event.kind in SKIP_KINDS:
-            self.skipped[event.kind] += 1
-        elif event.kind is WalkEventKind.UNREADABLE_DIRECTORY:
-            self.unreadable_directories.add(event.path)
-        else:
-            self.unreadable_files.add(event.path)
+        self._events.record(event)
 
     def add(self, entry: InventoryEntry) -> None:
         """Count a file that was read.
@@ -990,6 +1056,7 @@ class _Tally:
             The statistics.
         """
         by_content = classified_by is Classification.CONTENT
+        events = self._events.summary()
         return DirectoryStats(
             total_files=self.total_files,
             total_bytes=self.total_bytes,
@@ -1001,16 +1068,12 @@ class _Tally:
             extension_mismatch_count=self.mismatched if by_content else None,
             extension_untyped_count=self.untyped if by_content else None,
             typed_by_name=dict(self.by_name) if by_content else None,
-            unreadable_count=self.unreadable_files.count,
-            unreadable_examples=tuple(self.unreadable_files.paths),
-            unreadable_directory_count=self.unreadable_directories.count,
-            unreadable_directory_examples=tuple(self.unreadable_directories.paths),
-            skipped_by_reason=dict(self.skipped),
-            refused_link_count=(
-                self.skipped.get(WalkEventKind.SYMLINK, 0)
-                if self._links_are_errors
-                else 0
-            ),
+            unreadable_count=events.unreadable_count,
+            unreadable_examples=events.unreadable_examples,
+            unreadable_directory_count=events.unreadable_directory_count,
+            unreadable_directory_examples=events.unreadable_directory_examples,
+            skipped_by_reason=events.skipped_by_reason,
+            refused_link_count=events.refused_link_count,
         )
 
 
