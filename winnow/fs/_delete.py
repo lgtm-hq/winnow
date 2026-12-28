@@ -74,7 +74,7 @@ def apply_delete(
     )
     return AppliedOperation(
         log=log,
-        rollback=lambda: _txn._restore_tombstone(
+        rollback=lambda _ledger: _txn._restore_tombstone(
             tombstone=tombstone,
             destination=path,
         ),

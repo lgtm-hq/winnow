@@ -16,6 +16,7 @@ from pathlib import Path
 # patchable helper bindings. Attributes are only resolved at call time, after
 # both modules have fully initialized.
 from winnow.fs import transaction as _txn
+from winnow.fs._compare import entry_present
 from winnow.fs._operation import (
     AppliedOperation,
     RollbackStep,
@@ -29,6 +30,7 @@ from winnow.fs._path_ops import (
     sync_path,
     temporary_path,
 )
+from winnow.fs._recovery import RecoveryReport
 from winnow.fs.backup import create_backup
 from winnow.fs.backup_options import BackupOptions
 from winnow.fs.operation_log import OperationLog
@@ -89,7 +91,7 @@ def apply_copy(
     )
     return AppliedOperation(
         log=log,
-        rollback=lambda: rollback_copy(
+        rollback=lambda _ledger: rollback_copy(
             destination=destination,
             destination_tombstone=destination_tombstone,
         ),
@@ -204,7 +206,9 @@ def _copy_failure(
         error: Underlying filesystem error.
 
     Returns:
-        Structured operation error annotated with any cleanup failures.
+        Structured operation error annotated with any cleanup failures. When a
+        directory that was renamed aside could not be put back it is a
+        ``FileSystemRecoveryError`` naming where the directory is.
     """
     failure = operation_error(
         operation=FileOperation.COPY,
@@ -225,7 +229,24 @@ def _copy_failure(
             cleanups.append(lambda: _txn._cleanup_path(tombstone))
     cleanups.append(lambda: _txn._cleanup_backups(backups))
     _txn._run_cleanups(failure, cleanups)
-    return failure
+    if (
+        destination_tombstone is None
+        or not destination_renamed
+        or not entry_present(destination_tombstone)
+    ):
+        return failure
+    report = RecoveryReport()
+    report.watch(destination, *backups)
+    report.add(f"could not restore {destination}", destination_tombstone)
+    recovery_error = report.to_error(
+        "failed to apply filesystem copy and to restore prior state",
+        operation="fs.copy",
+        file_path=source,
+        details={"error": str(error)},
+    )
+    for note in getattr(failure, "__notes__", ()):
+        recovery_error.add_note(note)
+    return recovery_error
 
 
 def _execute_replace(

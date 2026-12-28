@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterable, Mapping
+from dataclasses import replace
 from pathlib import Path
 
 from winnow.exceptions import WinnowError
@@ -39,6 +41,19 @@ class FileSystemRecoveryError(FileSystemOperationError):
             file_path=file_path,
             details={
                 **(details or {}),
+                "retained_paths": [str(path) for path in self.retained_paths],
+            },
+        )
+
+    def drop_vanished_paths(self) -> None:
+        """Stop naming paths that a later step has moved or removed since."""
+        self.retained_paths = tuple(
+            path for path in self.retained_paths if os.path.lexists(path)
+        )
+        self.context = replace(
+            self.context,
+            details={
+                **self.context.details,
                 "retained_paths": [str(path) for path in self.retained_paths],
             },
         )

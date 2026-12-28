@@ -3,11 +3,13 @@
 Patchable filesystem helpers (``copy_path``, ``_cleanup_path``, ...) are resolved
 through :mod:`winnow.fs.transaction` at call time so failure-injection tests keep
 a single stable patch point. Rollback goes through :mod:`winnow.fs._recovery`,
-which never replaces or deletes an entry it cannot account for.
+which never replaces or deletes an entry it cannot account for, nor one that the
+rollback of a later step had to keep.
 """
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import os
 import shutil
@@ -18,10 +20,19 @@ from pathlib import Path
 # patchable helper bindings. Attributes are only resolved at call time, after
 # both modules have fully initialized.
 from winnow.fs import transaction as _txn
+from winnow.fs._cleanup import drop_empty_backup_directory
+from winnow.fs._compare import (
+    Snapshot,
+    entry_present,
+    matches_snapshot,
+    same_content,
+    take_snapshot,
+)
 from winnow.fs._copy import (
     reject_recursive_directory_copy,
     stage_destination_for_replace,
 )
+from winnow.fs._ledger import RecoveryLedger
 from winnow.fs._operation import (
     AppliedOperation,
     operation_error,
@@ -38,10 +49,7 @@ from winnow.fs._recovery import (
     RecoveryReport,
     claim_entry,
     discard_duplicate,
-    entry_present,
-    metadata_fingerprint,
     restore_entry,
-    same_content,
 )
 from winnow.fs.backup import create_backup
 from winnow.fs.backup_options import BackupOptions
@@ -59,10 +67,11 @@ class _MoveStaging:
         destination_tombstone: Staged prior destination content, if any.
         destination_replaced: Whether the destination was atomically replaced.
         source_tombstone: Staged source path for the copy fallback, if any.
+        source_touched: Whether the move got as far as reading the source.
         source_moved_to_temp: Whether the source was renamed into staging.
         source_copied: Whether the copy fallback staged a complete copy.
-        fingerprint: Metadata fingerprint of the renamed source, used to
-            recognize it at the destination during a rollback.
+        snapshot: Description of the renamed source, used to recognize it at
+            the destination during a rollback.
     """
 
     temp_path: Path
@@ -70,9 +79,10 @@ class _MoveStaging:
     destination_tombstone: Path | None = None
     destination_replaced: bool = False
     source_tombstone: Path | None = None
+    source_touched: bool = False
     source_moved_to_temp: bool = False
     source_copied: bool = False
-    fingerprint: str | None = None
+    snapshot: Snapshot | None = None
 
 
 def apply_move(
@@ -131,10 +141,11 @@ def apply_move(
     )
     return AppliedOperation(
         log=log,
-        rollback=lambda: rollback_move(
+        rollback=lambda ledger: rollback_move(
             source=source,
             destination=destination,
             staging=staging,
+            ledger=ledger,
         ),
         commit=lambda: _txn._commit_tombstones(
             staging.destination_tombstone,
@@ -148,6 +159,7 @@ def rollback_move(
     source: Path,
     destination: Path,
     staging: _MoveStaging,
+    ledger: RecoveryLedger,
 ) -> None:
     """Roll back a completed move operation.
 
@@ -157,12 +169,13 @@ def rollback_move(
         source: Source path of the move.
         destination: Destination path of the move.
         staging: Staging state accumulated while applying the move.
+        ledger: Paths that the whole rollback has to keep.
 
     Raises:
         FileSystemRecoveryError: When prior state could not be fully restored.
             It names every path that still holds data.
     """
-    report = RecoveryReport()
+    report = RecoveryReport(ledger=ledger)
     _restore_prior_state(
         source=source,
         destination=destination,
@@ -196,6 +209,14 @@ def _restore_prior_state(
         staging: Staging state accumulated while applying the move.
         report: Report that receives any conflict.
     """
+    report.watch(
+        source if staging.source_touched else None,
+        destination,
+        staging.temp_path,
+        staging.source_tombstone,
+        staging.destination_tombstone,
+        *staging.backups,
+    )
     if staging.source_moved_to_temp:
         vacated = _return_renamed_source(
             source=source,
@@ -217,8 +238,6 @@ def _restore_prior_state(
             vacated=vacated,
             report=report,
         )
-    if report.problems:
-        report.retain(*staging.backups)
 
 
 def _return_renamed_source(
@@ -244,7 +263,8 @@ def _return_renamed_source(
         Whether the original no longer occupies the destination.
     """
     if not staging.destination_replaced:
-        restore_entry(staging.temp_path, source, report=report)
+        if restore_entry(staging.temp_path, source, report=report):
+            report.settle(source)
         return True
     if not entry_present(destination):
         report.add(f"moved original is no longer at {destination}", source)
@@ -256,17 +276,22 @@ def _return_renamed_source(
             destination,
         )
         return False
+    backups = report.ledger.backups_in(destination)
     held = claim_entry(
         destination,
-        matches=lambda path: (
-            staging.fingerprint is not None
-            and metadata_fingerprint(path) == staging.fingerprint
+        matches=lambda path: matches_snapshot(
+            path,
+            staging.snapshot,
+            additions=backups.values(),
         ),
         report=report,
     )
     if held is None:
         return False
-    restore_entry(held, source, report=report)
+    restored = restore_entry(held, source, report=report)
+    if restored:
+        report.settle(source)
+    report.ledger.relocate_backups(backups, source if restored else held)
     return True
 
 
@@ -280,6 +305,7 @@ def _retire_copied_source(
     """Restore the staged original of a copied move and drop its copy.
 
     The copy is deleted only after comparing it with the original byte for byte.
+    Backups that later steps made inside the copy are first added to the original.
 
     Args:
         source: Source path of the move.
@@ -293,7 +319,9 @@ def _retire_copied_source(
     original = source
     tombstone = staging.source_tombstone
     if tombstone is not None and entry_present(tombstone):
-        if not restore_entry(tombstone, source, report=report):
+        if restore_entry(tombstone, source, report=report):
+            report.settle(source)
+        else:
             original = tombstone
 
     if not staging.destination_replaced:
@@ -303,15 +331,55 @@ def _retire_copied_source(
         if not entry_present(original):
             report.add(f"no copy of {source} is left to restore", source)
         return True
+    backups = report.ledger.backups_in(destination)
     held = claim_entry(
         destination,
-        matches=lambda path: same_content(path, original),
+        matches=lambda path: same_content(
+            path,
+            original,
+            additions=backups.values(),
+        ),
         report=report,
     )
     if held is None:
         return False
-    discard_duplicate(held, of=original, report=report)
+    carried = all(
+        _carry_backup(held / relative, original / relative, report=report)
+        for relative in backups.values()
+    )
+    discarded = carried and discard_duplicate(held, of=original, report=report)
+    if discarded:
+        report.settle(original)
+    report.ledger.relocate_backups(backups, original if discarded else held)
     return True
+
+
+def _carry_backup(backup: Path, target: Path, *, report: RecoveryReport) -> bool:
+    """Copy a backup out of a moved copy that is about to be deleted.
+
+    Args:
+        backup: Backup inside the copy.
+        target: Same place inside the original.
+        report: Report that receives any conflict.
+
+    Returns:
+        Whether the backup is now at ``target`` as well.
+    """
+    if entry_present(target):
+        # It was already there when the folder was moved. The comparison that
+        # follows still decides whether the two are equal.
+        return True
+    staged = temporary_path(target)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _txn.copy_path(source=backup, destination=staged)
+        sync_path(staged)
+    except (OSError, shutil.Error) as error:
+        report.add(f"could not copy backup {backup}", backup, error=error)
+        with contextlib.suppress(OSError, shutil.Error):
+            _txn._cleanup_path(staged)
+        return False
+    return restore_entry(staged, target, report=report)
 
 
 def _discard_staged_copy(
@@ -331,7 +399,8 @@ def _discard_staged_copy(
     if not entry_present(copy):
         return
     if staging.source_copied or not os.path.lexists(original):
-        discard_duplicate(copy, of=original, report=report)
+        if discard_duplicate(copy, of=original, report=report):
+            report.settle(original)
         return
     # The copy was interrupted and its source is still there, so what was
     # written so far is only a fragment.
@@ -358,12 +427,15 @@ def _restore_prior_destination(
     """
     if not vacated:
         report.add(f"kept the prior content of {destination} aside", tombstone)
-    elif entry_present(tombstone) and entry_present(destination):
+        return
+    if entry_present(tombstone) and entry_present(destination):
         # Either the move failed before replacing the destination, or something
         # else claimed the path since.
-        discard_duplicate(tombstone, of=destination, report=report)
+        restored = discard_duplicate(tombstone, of=destination, report=report)
     else:
-        restore_entry(tombstone, destination, report=report)
+        restored = restore_entry(tombstone, destination, report=report)
+    if restored:
+        report.settle(destination)
 
 
 def _execute_replace(
@@ -380,7 +452,7 @@ def _execute_replace(
         staging: Staging state accumulated while applying the move.
     """
     if staging.source_moved_to_temp:
-        staging.fingerprint = metadata_fingerprint(staging.temp_path)
+        staging.snapshot = take_snapshot(staging.temp_path)
     staging.temp_path.replace(destination)
     staging.destination_replaced = True
     sync_directory(destination.parent)
@@ -421,7 +493,8 @@ def _move_failure(
     )
     if not report.problems:
         for backup in staging.backups:
-            discard_duplicate(backup, of=destination, report=report)
+            if discard_duplicate(backup, of=destination, report=report):
+                drop_empty_backup_directory(backup.parent)
     if report.problems:
         return report.to_error(
             "failed to apply filesystem move and to restore prior state",
@@ -472,6 +545,7 @@ def _stage_source_into_temp(
         OSError: When the rename fails for a reason other than ``EXDEV``, or
             when the copy fallback would recurse into the source tree.
     """
+    staging.source_touched = True
     try:
         source.replace(staging.temp_path)
         staging.source_moved_to_temp = True

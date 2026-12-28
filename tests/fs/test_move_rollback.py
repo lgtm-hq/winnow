@@ -13,6 +13,12 @@ from types import SimpleNamespace
 import pytest
 from assertpy import assert_that
 
+from tests.fs.rollback_helpers import (
+    before_mutation,
+    describe_tree,
+    file_versions,
+    split_devices,
+)
 from winnow.fs import (
     FileSystemOperationError,
     FileSystemRecoveryError,
@@ -24,6 +30,7 @@ from winnow.fs import (
 )
 from winnow.fs import _recovery as recovery_module
 from winnow.fs import transaction as transaction_module
+from winnow.fs._compare import same_content
 
 ORIGINAL = b"ONLY-ORIGINAL"
 OLD_DESTINATION = b"OLD-DESTINATION"
@@ -42,57 +49,6 @@ devices = pytest.mark.parametrize(
 )
 
 
-def _versions(root: Path) -> list[bytes]:
-    """Return the bytes of every file beneath a root, hidden files included."""
-    return [
-        path.read_bytes()
-        for path in sorted(root.rglob("*"))
-        if path.is_file() and not path.is_symlink()
-    ]
-
-
-def _split_devices(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Make every rename or hard link between two directories raise EXDEV."""
-    original_replace = Path.replace
-    original_link = os.link
-
-    def replace(self: Path, target: str | Path) -> Path:
-        """Rename only within one directory."""
-        if self.parent != Path(target).parent:
-            raise OSError(errno.EXDEV, "cross-device link")
-        return original_replace(self, target)
-
-    def link(
-        src: str | Path,
-        dst: str | Path,
-        *,
-        follow_symlinks: bool = True,
-    ) -> None:
-        """Hard link only within one directory."""
-        if Path(src).parent != Path(dst).parent:
-            raise OSError(errno.EXDEV, "cross-device link")
-        original_link(src, dst, follow_symlinks=follow_symlinks)
-
-    monkeypatch.setattr(Path, "replace", replace)
-    monkeypatch.setattr(os, "link", link)
-
-
-def _tree(root: Path) -> dict[str, bytes | str]:
-    """Describe every entry beneath a root except persistent backups."""
-    tree: dict[str, bytes | str] = {}
-    for path in sorted(root.rglob("*")):
-        relative = path.relative_to(root)
-        if ".winnow-backups" in relative.parts:
-            continue
-        if path.is_symlink():
-            tree[str(relative)] = f"-> {path.readlink()}"
-        elif path.is_dir():
-            tree[str(relative)] = "directory"
-        else:
-            tree[str(relative)] = path.read_bytes()
-    return tree
-
-
 def _retained_versions(transaction: FileSystemTransaction) -> list[bytes]:
     """Return the bytes stored at every path the rollback errors name."""
     return [
@@ -100,7 +56,7 @@ def _retained_versions(transaction: FileSystemTransaction) -> list[bytes]:
         for error in transaction.rollback_errors
         if isinstance(error, FileSystemRecoveryError)
         for path in error.retained_paths
-        for version in ([path.read_bytes()] if path.is_file() else _versions(path))
+        for version in ([path.read_bytes()] if path.is_file() else file_versions(path))
     ]
 
 
@@ -119,34 +75,6 @@ def _roll_back_move(
             interfere()
             raise RuntimeError("abort")
     return transaction, log
-
-
-def _before_mutation(
-    monkeypatch: pytest.MonkeyPatch,
-    action: Callable[[int], object],
-) -> None:
-    """Call an action with a running index before each filesystem mutation."""
-    indexes = count()
-
-    def hook(original: Callable[..., object]) -> Callable[..., object]:
-        """Wrap one mutating primitive."""
-
-        def mutate(*args: object, **kwargs: object) -> object:
-            """Run the action, then the wrapped primitive."""
-            action(next(indexes))
-            return original(*args, **kwargs)
-
-        return mutate
-
-    for owner, name in (
-        (Path, "replace"),
-        (Path, "unlink"),
-        (Path, "mkdir"),
-        (os, "link"),
-        (shutil, "rmtree"),
-        (shutil, "copy2"),
-    ):
-        monkeypatch.setattr(owner, name, hook(getattr(owner, name)))
 
 
 @pytest.fixture
@@ -182,7 +110,7 @@ def test_recreated_source_keeps_every_version(
         destination.write_bytes(OLD_DESTINATION)
         expected.append(OLD_DESTINATION)
     if cross_device:
-        _split_devices(monkeypatch)
+        split_devices(monkeypatch)
 
     transaction, log = _roll_back_move(
         source,
@@ -191,7 +119,7 @@ def test_recreated_source_keeps_every_version(
         interfere=lambda: source.write_bytes(NEW_SOURCE),
     )
 
-    assert_that(_versions(tmp_path)).contains(*expected)
+    assert_that(file_versions(tmp_path)).contains(*expected)
     assert_that(source.read_bytes()).is_equal_to(NEW_SOURCE)
     if occupied:
         assert_that(destination.read_bytes()).is_equal_to(OLD_DESTINATION)
@@ -224,16 +152,16 @@ def test_clean_rollback_restores_the_tree(
             (path / "nested" / "leaf").write_bytes(payload)
         else:
             path.symlink_to(payload.decode())
-    before = _tree(tmp_path)
+    before = describe_tree(tmp_path)
     if cross_device:
-        _split_devices(monkeypatch)
+        split_devices(monkeypatch)
 
     transaction, log = _roll_back_move(source, destination, backup=backup)
 
     assert_that(transaction.rollback_errors).is_empty()
     assert_that(log.status).is_equal_to(OperationStatus.ROLLED_BACK)
     assert_that(log.as_dict()).does_not_contain_key("retained_paths")
-    assert_that(_tree(tmp_path)).is_equal_to(before)
+    assert_that(describe_tree(tmp_path)).is_equal_to(before)
     assert_that(log.backups).is_length(1 if backup else 0)
     for path in log.backups:
         assert_that(os.path.lexists(path)).is_true()
@@ -258,7 +186,7 @@ def test_recreated_source_keeps_other_entry_kinds(
     else:
         source.symlink_to("original-target")
     if cross_device:
-        _split_devices(monkeypatch)
+        split_devices(monkeypatch)
 
     def recreate() -> None:
         """Occupy the source with an empty directory."""
@@ -266,7 +194,7 @@ def test_recreated_source_keeps_other_entry_kinds(
 
     transaction, _ = _roll_back_move(source, destination, interfere=recreate)
 
-    tree = _tree(tmp_path)
+    tree = describe_tree(tmp_path)
     kept = ORIGINAL if kind == "directory" else "-> original-target"
     assert_that(list(tree.values())).contains(kept, OLD_DESTINATION)
     assert_that(list(source.iterdir())).is_empty()
@@ -290,7 +218,7 @@ def test_changed_destination_is_never_cleared(
     destination.write_bytes(OLD_DESTINATION)
     elsewhere = tmp_path / "elsewhere"
     if cross_device:
-        _split_devices(monkeypatch)
+        split_devices(monkeypatch)
 
     def interfere() -> None:
         """Change the destination the way another program would."""
@@ -306,7 +234,7 @@ def test_changed_destination_is_never_cleared(
         interfere=interfere,
     )
 
-    versions = _versions(tmp_path)
+    versions = file_versions(tmp_path)
     assert_that(versions).contains(OLD_DESTINATION)
     if change == "remove":
         assert_that(destination.read_bytes()).is_equal_to(OLD_DESTINATION)
@@ -342,12 +270,12 @@ def test_failure_at_any_recovery_step_keeps_every_version(
         destination.parent.mkdir()
         source.write_bytes(ORIGINAL)
         destination.write_bytes(OLD_DESTINATION)
-        before = _tree(root)
+        before = describe_tree(root)
         reached: list[int] = []
 
         with monkeypatch.context() as patches:
             if cross_device:
-                _split_devices(patches)
+                split_devices(patches)
 
             def fail(
                 index: int,
@@ -369,7 +297,7 @@ def test_failure_at_any_recovery_step_keeps_every_version(
                 """Recreate the source, then start failing."""
                 if recreated:
                     path.write_bytes(NEW_SOURCE)
-                _before_mutation(active, action)
+                before_mutation(active, action)
 
             transaction, log = _roll_back_move(
                 source,
@@ -378,11 +306,11 @@ def test_failure_at_any_recovery_step_keeps_every_version(
                 interfere=interfere,
             )
 
-        assert_that(_versions(root)).contains(ORIGINAL, OLD_DESTINATION)
+        assert_that(file_versions(root)).contains(ORIGINAL, OLD_DESTINATION)
         if recreated:
             assert_that(source.read_bytes()).is_equal_to(NEW_SOURCE)
         if log.status is OperationStatus.ROLLED_BACK:
-            assert_that(_tree(root)).is_equal_to(before)
+            assert_that(describe_tree(root)).is_equal_to(before)
         else:
             assert_that(transaction.rollback_errors).is_not_empty()
         if not reached:
@@ -411,7 +339,7 @@ def test_failure_at_any_move_step_keeps_every_version(
         destination.parent.mkdir()
         source.write_bytes(ORIGINAL)
         destination.write_bytes(OLD_DESTINATION)
-        before = _tree(root)
+        before = describe_tree(root)
         extra: list[bytes] = []
 
         def fail(
@@ -431,8 +359,8 @@ def test_failure_at_any_move_step_keeps_every_version(
         failure: FileSystemOperationError | None = None
         with monkeypatch.context() as patches:
             if cross_device:
-                _split_devices(patches)
-            _before_mutation(patches, fail)
+                split_devices(patches)
+            before_mutation(patches, fail)
             try:
                 with FileSystemTransaction(backup=backup) as transaction:
                     transaction.move(source, destination)
@@ -444,12 +372,12 @@ def test_failure_at_any_move_step_keeps_every_version(
             except FileSystemOperationError as error:
                 failure = error
 
-        assert_that(_versions(root)).contains(ORIGINAL, OLD_DESTINATION, *extra)
+        assert_that(file_versions(root)).contains(ORIGINAL, OLD_DESTINATION, *extra)
         if isinstance(failure, FileSystemRecoveryError):
             assert_that(failure.retained_paths).is_not_empty()
             assert_that(transaction.rollback_errors).contains(failure)
         else:
-            assert_that(_tree(root)).is_equal_to(before)
+            assert_that(describe_tree(root)).is_equal_to(before)
     pytest.fail("the move never ran without an injected failure")
 
 
@@ -474,7 +402,7 @@ def test_late_arrival_at_any_recovery_step_survives(
 
         with monkeypatch.context() as patches:
             if cross_device:
-                _split_devices(patches)
+                split_devices(patches)
 
             def arrive(
                 index: int,
@@ -497,12 +425,12 @@ def test_late_arrival_at_any_recovery_step_survives(
                 action: Callable[[int], object] = arrive,
             ) -> None:
                 """Start watching once the move is applied."""
-                _before_mutation(active, action)
+                before_mutation(active, action)
 
             transaction, _ = _roll_back_move(source, destination, interfere=interfere)
 
         expected = [ORIGINAL, OLD_DESTINATION, *([LATE] if reached else [])]
-        assert_that(_versions(root)).contains(*expected)
+        assert_that(file_versions(root)).contains(*expected)
         if reached:
             assert_that(path.read_bytes()).is_equal_to(LATE)
         else:
@@ -522,7 +450,7 @@ def test_rollback_works_without_hard_links(
     """A filesystem without hard links restores and preserves the same way."""
     source, destination = pair
     destination.write_bytes(OLD_DESTINATION)
-    before = _tree(tmp_path)
+    before = describe_tree(tmp_path)
 
     def unsupported(*args: object, **kwargs: object) -> None:
         """Reject hard links as exFAT does."""
@@ -537,8 +465,8 @@ def test_rollback_works_without_hard_links(
     )
 
     if recreated:
-        assert_that(_versions(tmp_path)).is_length(3)
-        assert_that(_versions(tmp_path)).contains(
+        assert_that(file_versions(tmp_path)).is_length(3)
+        assert_that(file_versions(tmp_path)).contains(
             ORIGINAL,
             OLD_DESTINATION,
             NEW_SOURCE,
@@ -546,7 +474,7 @@ def test_rollback_works_without_hard_links(
         assert_that(transaction.rollback_errors).is_length(1)
     else:
         assert_that(transaction.rollback_errors).is_empty()
-        assert_that(_tree(tmp_path)).is_equal_to(before)
+        assert_that(describe_tree(tmp_path)).is_equal_to(before)
 
 
 @pytest.mark.parametrize("payload", [LATE, b""], ids=["with-data", "empty"])
@@ -605,8 +533,8 @@ def test_earlier_step_keeps_a_directory_holding_the_original(
             source.write_bytes(NEW_SOURCE)
             raise RuntimeError("abort")
 
-    assert_that(_versions(tmp_path)).contains(ORIGINAL, NEW_SOURCE)
-    assert_that(_versions(tmp_path).count(OLD_DESTINATION)).is_equal_to(3)
+    assert_that(file_versions(tmp_path)).contains(ORIGINAL, NEW_SOURCE)
+    assert_that(file_versions(tmp_path).count(OLD_DESTINATION)).is_equal_to(3)
     assert_that(transaction.rollback_errors).is_length(2)
     assert_that(first.status).is_equal_to(OperationStatus.APPLIED)
     assert_that(first.retained_paths).is_length(2)
@@ -661,7 +589,7 @@ def test_failed_move_protects_its_data_from_earlier_steps(
         with pytest.raises(FileSystemRollbackError) as rollback_failure:
             txn.rollback_or_raise()
 
-    assert_that(_versions(tmp_path)).contains(ORIGINAL, NEW_SOURCE)
+    assert_that(file_versions(tmp_path)).contains(ORIGINAL, NEW_SOURCE)
     assert_that(transaction.rollback_errors[0]).is_same_as(failure.value)
     assert_that(transaction.rollback_errors).is_length(2)
     assert_that(rollback_failure.value.context.details["retained_paths"]).contains(
@@ -676,7 +604,7 @@ def test_partial_copy_is_kept_when_its_source_vanished(
 ) -> None:
     """The last remaining fragment of an original is not cleaned up."""
     source, destination = pair
-    _split_devices(monkeypatch)
+    split_devices(monkeypatch)
 
     def interrupted_copy(*, source: Path, destination: Path) -> None:
         """Copy the content, lose the source, then fail."""
@@ -689,7 +617,7 @@ def test_partial_copy_is_kept_when_its_source_vanished(
     with pytest.raises(FileSystemRecoveryError) as failure:
         atomic_move(source, destination, backup=False)
 
-    assert_that(_versions(tmp_path)).is_equal_to([ORIGINAL])
+    assert_that(file_versions(tmp_path)).is_equal_to([ORIGINAL])
     assert_that(failure.value.retained_paths).is_length(1)
     assert_that(failure.value.retained_paths[0].read_bytes()).is_equal_to(ORIGINAL)
 
@@ -729,7 +657,7 @@ def test_chained_moves_over_one_path_roll_back_cleanly(
     second = first.with_name("second.jpg")
     second.write_bytes(NEW_SOURCE)
     destination.write_bytes(OLD_DESTINATION)
-    before = _tree(tmp_path)
+    before = describe_tree(tmp_path)
 
     transaction = FileSystemTransaction(backup=False)
     with pytest.raises(RuntimeError, match="abort"):
@@ -739,7 +667,7 @@ def test_chained_moves_over_one_path_roll_back_cleanly(
             raise RuntimeError("abort")
 
     assert_that(transaction.rollback_errors).is_empty()
-    assert_that(_tree(tmp_path)).is_equal_to(before)
+    assert_that(describe_tree(tmp_path)).is_equal_to(before)
 
 
 def test_stuck_original_does_not_stand_in_for_the_prior_destination(
@@ -761,7 +689,7 @@ def test_stuck_original_does_not_stand_in_for_the_prior_destination(
         interfere=lambda: monkeypatch.setattr(Path, "replace", refuse),
     )
 
-    assert_that(_versions(tmp_path)).is_equal_to([ORIGINAL, ORIGINAL])
+    assert_that(file_versions(tmp_path)).is_equal_to([ORIGINAL, ORIGINAL])
     assert_that(log.retained_paths).is_length(2)
     assert_that(transaction.rollback_errors).is_length(1)
 
@@ -774,7 +702,7 @@ def test_claim_entry_does_not_touch_an_unexpected_entry(
     path = tmp_path / "a.jpg"
     path.write_bytes(LATE)
     mutations: list[int] = []
-    _before_mutation(monkeypatch, mutations.append)
+    before_mutation(monkeypatch, mutations.append)
     report = recovery_module.RecoveryReport()
 
     held = recovery_module.claim_entry(path, matches=lambda _: False, report=report)
@@ -782,3 +710,468 @@ def test_claim_entry_does_not_touch_an_unexpected_entry(
     assert_that(held).is_none()
     assert_that(mutations).is_empty()
     assert_that(report.retained).is_equal_to([path])
+
+
+@devices
+def test_rewritten_source_survives_the_undo_of_its_copy(
+    tmp_path: Path,
+    pair: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    cross_device: bool,
+) -> None:
+    """A source rewritten after a move is named, so undoing its copy keeps it."""
+    template, destination = pair
+    source = tmp_path / "staged.jpg"
+    destination.write_bytes(OLD_DESTINATION)
+    if cross_device:
+        split_devices(monkeypatch)
+
+    transaction = FileSystemTransaction(backup=False)
+    with pytest.raises(RuntimeError, match="abort"):
+        with transaction as txn:
+            copied = txn.copy(template, source)
+            moved = txn.move(source, destination)
+            source.write_bytes(NEW_SOURCE)
+            destination.write_bytes(LATE)
+            raise RuntimeError("abort")
+
+    assert_that(file_versions(tmp_path)).contains(
+        ORIGINAL,
+        OLD_DESTINATION,
+        NEW_SOURCE,
+        LATE,
+    )
+    assert_that(moved.retained_paths).contains(source, destination)
+    assert_that(copied.status).is_equal_to(OperationStatus.APPLIED)
+
+
+def test_failed_move_names_a_source_it_never_set_aside(
+    tmp_path: Path,
+    pair: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A copied move that fails before staging its source still protects it."""
+    template, destination = pair
+    source = tmp_path / "staged.jpg"
+    split_devices(monkeypatch)
+    split_replace = Path.replace
+
+    def fail_to_stage_source(self: Path, target: str | Path) -> Path:
+        """Rewrite both paths, then refuse to set the source aside."""
+        if self == source and Path(target).parent == source.parent:
+            source.write_bytes(NEW_SOURCE)
+            destination.write_bytes(LATE)
+            raise OSError(errno.EIO, "injected")
+        return split_replace(self, target)
+
+    transaction = FileSystemTransaction(backup=False)
+    with pytest.raises(FileSystemRecoveryError) as failure:
+        with transaction as txn:
+            txn.copy(template, source)
+            monkeypatch.setattr(Path, "replace", fail_to_stage_source)
+            txn.move(source, destination)
+
+    assert_that(failure.value.retained_paths).contains(source, destination)
+    assert_that(file_versions(tmp_path)).contains(ORIGINAL, NEW_SOURCE, LATE)
+
+
+@devices
+def test_unmovable_original_names_every_version(
+    pair: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    cross_device: bool,
+) -> None:
+    """A full disk while vacating the destination still names the new source."""
+    source, destination = pair
+    destination.write_bytes(OLD_DESTINATION)
+    if cross_device:
+        split_devices(monkeypatch)
+    working_replace = Path.replace
+
+    def refuse_destination(self: Path, target: str | Path) -> Path:
+        """Refuse to move the destination aside."""
+        if self == destination:
+            raise OSError(errno.ENOSPC, "injected")
+        return working_replace(self, target)
+
+    def interfere() -> None:
+        """Recreate the source and fill the disk."""
+        source.write_bytes(NEW_SOURCE)
+        monkeypatch.setattr(Path, "replace", refuse_destination)
+
+    transaction, log = _roll_back_move(source, destination, interfere=interfere)
+
+    assert_that(log.retained_paths).contains(source, destination)
+    assert_that(_retained_versions(transaction)).contains(
+        ORIGINAL,
+        NEW_SOURCE,
+        OLD_DESTINATION,
+    )
+
+
+@backup_modes
+def test_retained_path_outlives_the_undo_of_an_earlier_move(
+    tmp_path: Path,
+    pair: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    backup: bool,
+) -> None:
+    """A path named as retained stays even if it equals the original."""
+    first, middle = pair
+    last = middle.with_name("c.jpg")
+    split_devices(monkeypatch)
+
+    transaction = FileSystemTransaction(backup=backup)
+    with pytest.raises(RuntimeError, match="abort"):
+        with transaction as txn:
+            txn.move(first, middle)
+            txn.move(middle, last)
+            middle.write_bytes(ORIGINAL)
+            raise RuntimeError("abort")
+
+    assert_that(first.read_bytes()).is_equal_to(ORIGINAL)
+    assert_that(transaction.logs[1].retained_paths).is_equal_to((middle, last))
+    for log in transaction.logs:
+        assert_that(log.status).is_equal_to(OperationStatus.APPLIED)
+        for path in log.retained_paths:
+            assert_that(path.exists()).described_as(str(path)).is_true()
+
+
+@devices
+@pytest.mark.parametrize("later", ["copy", "move", "delete", "delete-folder"])
+def test_abort_restores_a_moved_folder_whose_files_were_backed_up(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cross_device: bool,
+    later: str,
+) -> None:
+    """Backups made inside a moved folder do not count as a change to it."""
+    album, moved = tmp_path / "inbox" / "album", tmp_path / "library" / "album"
+    (album / "raw").mkdir(parents=True)
+    moved.parent.mkdir()
+    (album / "p.jpg").write_bytes(ORIGINAL)
+    (album / "raw" / "p.dng").write_bytes(OLD_DESTINATION)
+    replacement = tmp_path / "library" / "new.jpg"
+    replacement.write_bytes(NEW_SOURCE)
+    before = describe_tree(tmp_path)
+    if cross_device:
+        split_devices(monkeypatch)
+
+    transaction = FileSystemTransaction(backup=True)
+    with pytest.raises(RuntimeError, match="abort"):
+        with transaction as txn:
+            txn.move(album, moved)
+            if later == "delete-folder":
+                log = txn.delete(moved / "raw")
+            elif later == "delete":
+                log = txn.delete(moved / "p.jpg")
+            else:
+                log = getattr(txn, later)(replacement, moved / "p.jpg")
+            raise RuntimeError("abort")
+
+    assert_that(transaction.rollback_errors).is_empty()
+    assert_that(describe_tree(tmp_path)).is_equal_to(before)
+    assert_that(log.backups).is_length(1)
+    assert_that(log.backups[0].parent).is_equal_to(album / ".winnow-backups")
+    assert_that(log.backups[0].exists()).is_true()
+
+
+@devices
+def test_foreign_file_beside_a_backup_still_counts_as_a_change(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cross_device: bool,
+) -> None:
+    """Only this transaction's own backups are ignored in a moved folder."""
+    album, moved = tmp_path / "inbox" / "album", tmp_path / "library" / "album"
+    album.mkdir(parents=True)
+    moved.parent.mkdir()
+    (album / "p.jpg").write_bytes(ORIGINAL)
+    if cross_device:
+        split_devices(monkeypatch)
+
+    transaction = FileSystemTransaction(backup=True)
+    with pytest.raises(RuntimeError, match="abort"):
+        with transaction as txn:
+            txn.move(album, moved)
+            log = txn.delete(moved / "p.jpg")
+            (log.backups[0].parent / "late.jpg").write_bytes(LATE)
+            raise RuntimeError("abort")
+
+    assert_that((moved / ".winnow-backups" / "late.jpg").read_bytes()).is_equal_to(
+        LATE,
+    )
+    assert_that(transaction.logs[0].retained_paths).contains(moved)
+
+
+@devices
+def test_changed_link_target_is_a_changed_destination(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cross_device: bool,
+) -> None:
+    """A link that gained or lost a trailing slash is not the moved link."""
+    source, destination = tmp_path / "inbox" / "a", tmp_path / "library" / "b"
+    source.parent.mkdir()
+    destination.parent.mkdir()
+    os.symlink("photo/", source)
+    if cross_device:
+        split_devices(monkeypatch)
+
+    def relink() -> None:
+        """Point the destination at the same name without its slash."""
+        destination.unlink()
+        os.symlink("photo", destination)
+
+    transaction, log = _roll_back_move(source, destination, interfere=relink)
+
+    assert_that(os.readlink(destination)).is_equal_to("photo")
+    assert_that(log.retained_paths).contains(destination)
+    assert_that(transaction.rollback_errors).is_length(1)
+
+
+@pytest.mark.parametrize("edited", ["copy", "original"])
+def test_edit_after_the_comparison_keeps_the_copy(
+    tmp_path: Path,
+    pair: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    edited: str,
+) -> None:
+    """A write between the comparison and the delete keeps the copy."""
+    copy, original = tmp_path / "copy.jpg", pair[0]
+    shutil.copy2(original, copy)
+    written = copy if edited == "copy" else original
+
+    def compare_then_edit(left: Path, right: Path) -> bool:
+        """Compare, then write as a program with the file open would."""
+        result = same_content(left, right)
+        info = written.stat()
+        written.write_bytes(LATE[: len(ORIGINAL)].ljust(len(ORIGINAL)))
+        os.utime(written, ns=(info.st_atime_ns, info.st_mtime_ns))
+        return result
+
+    monkeypatch.setattr(recovery_module, "same_content", compare_then_edit)
+    report = recovery_module.RecoveryReport()
+
+    deleted = recovery_module.discard_duplicate(copy, of=original, report=report)
+
+    assert_that(deleted).is_false()
+    assert_that(copy.exists()).is_true()
+    assert_that(report.retained).is_equal_to([copy, original])
+
+
+@pytest.mark.parametrize("alias", ["same-path", "linked-parent", "other-case"])
+def test_discard_duplicate_refuses_the_same_entry(
+    tmp_path: Path,
+    pair: tuple[Path, Path],
+    alias: str,
+) -> None:
+    """Two names for one directory entry are never taken for two copies."""
+    original, _ = pair
+    linked = tmp_path / "linked"
+    linked.symlink_to(original.parent)
+    path = {
+        "same-path": original,
+        "linked-parent": linked / original.name,
+        "other-case": original.with_name(original.name.upper()),
+    }[alias]
+    report = recovery_module.RecoveryReport()
+
+    deleted = recovery_module.discard_duplicate(path, of=original, report=report)
+
+    assert_that(deleted).is_false()
+    assert_that(original.read_bytes()).is_equal_to(ORIGINAL)
+    assert_that(report.problems).is_length(1)
+
+
+def test_discard_duplicate_removes_one_of_two_hard_links(
+    pair: tuple[Path, Path],
+) -> None:
+    """A hard link is a second entry, so dropping one name loses nothing."""
+    original, _ = pair
+    second = original.with_name("second.jpg")
+    os.link(original, second)
+    report = recovery_module.RecoveryReport()
+
+    deleted = recovery_module.discard_duplicate(second, of=original, report=report)
+
+    assert_that(deleted).is_true()
+    assert_that(second.exists()).is_false()
+    assert_that(original.read_bytes()).is_equal_to(ORIGINAL)
+
+
+def test_undoing_a_mkdir_keeps_a_retained_empty_folder(tmp_path: Path) -> None:
+    """An empty folder that a conflict named is not removed as our own."""
+    source, destination = tmp_path / "inbox", tmp_path / "library"
+
+    transaction = FileSystemTransaction(backup=False)
+    with pytest.raises(RuntimeError, match="abort"):
+        with transaction as txn:
+            made = txn.mkdir(source)
+            moved = txn.move(source, destination)
+            source.mkdir()
+            raise RuntimeError("abort")
+
+    assert_that(moved.retained_paths).is_equal_to((source, destination))
+    assert_that(source.is_dir()).is_true()
+    assert_that(made.status).is_equal_to(OperationStatus.APPLIED)
+
+
+def test_undoing_a_copy_keeps_a_file_inside_a_retained_folder(
+    tmp_path: Path,
+    pair: tuple[Path, Path],
+) -> None:
+    """Naming a recreated folder also protects the files inside it."""
+    template, _ = pair
+    album, moved = tmp_path / "album", tmp_path / "moved"
+    album.mkdir()
+
+    transaction = FileSystemTransaction(backup=False)
+    with pytest.raises(RuntimeError, match="abort"):
+        with transaction as txn:
+            txn.copy(template, album / "p.jpg")
+            txn.move(album, moved)
+            album.mkdir()
+            (album / "p.jpg").write_bytes(NEW_SOURCE)
+            raise RuntimeError("abort")
+
+    assert_that((album / "p.jpg").read_bytes()).is_equal_to(NEW_SOURCE)
+
+
+def test_staged_content_of_a_failed_undo_is_named_and_kept(
+    tmp_path: Path,
+    pair: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A copy that cannot restore what it replaced protects its staged file."""
+    source, _ = pair
+    template, album = tmp_path / "template", tmp_path / "album"
+    template.mkdir()
+    replacement = tmp_path / "new.jpg"
+    replacement.write_bytes(NEW_SOURCE)
+    destination = album / "b.jpg"
+    working_replace = Path.replace
+    failures = count()
+
+    def refuse_restore(self: Path, target: str | Path) -> Path:
+        """Fail the first rename onto the destination."""
+        if Path(target) == destination and next(failures) == 0:
+            raise OSError(errno.EIO, "injected")
+        return working_replace(self, target)
+
+    transaction = FileSystemTransaction(backup=False)
+    with pytest.raises(RuntimeError, match="abort"):
+        with transaction as txn:
+            txn.copy(template, album)
+            txn.move(source, destination)
+            overwritten = txn.copy(replacement, destination)
+            monkeypatch.setattr(Path, "replace", refuse_restore)
+            raise RuntimeError("abort")
+
+    assert_that(file_versions(tmp_path)).contains(ORIGINAL)
+    assert_that([path.read_bytes() for path in overwritten.retained_paths]).contains(
+        ORIGINAL,
+    )
+
+
+def test_failed_copy_names_a_folder_it_could_not_put_back(
+    tmp_path: Path,
+    pair: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A folder stuck under its staging name is reported, not just left there."""
+    source, _ = pair
+    album = tmp_path / "album"
+    album.mkdir()
+    (album / "p.jpg").write_bytes(OLD_DESTINATION)
+    working_replace = Path.replace
+
+    def refuse_album(self: Path, target: str | Path) -> Path:
+        """Refuse every rename onto the folder's own name."""
+        if Path(target) == album:
+            raise OSError(errno.EIO, "injected")
+        return working_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", refuse_album)
+
+    transaction = FileSystemTransaction(backup=False)
+    with pytest.raises(FileSystemRecoveryError) as failure:
+        with transaction as txn:
+            txn.copy(source, album)
+
+    (kept,) = failure.value.retained_paths
+    assert_that((kept / "p.jpg").read_bytes()).is_equal_to(OLD_DESTINATION)
+    assert_that(transaction.rollback_errors).is_equal_to((failure.value,))
+
+
+@devices
+@pytest.mark.parametrize("failing", ["backup", "publish"])
+@pytest.mark.parametrize("later", ["copy", "move", "delete"])
+def test_failed_step_inside_a_moved_folder_restores_the_folder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cross_device: bool,
+    failing: str,
+    later: str,
+) -> None:
+    """The step whose failure aborts everything leaves no trace in the folder."""
+    album, moved = tmp_path / "inbox" / "album", tmp_path / "library" / "album"
+    album.mkdir(parents=True)
+    moved.parent.mkdir()
+    (album / "p.jpg").write_bytes(ORIGINAL)
+    replacement = moved.parent / "new.jpg"
+    replacement.write_bytes(NEW_SOURCE)
+    before = describe_tree(tmp_path)
+    if cross_device:
+        split_devices(monkeypatch)
+    working_replace = Path.replace
+    failures = count()
+
+    def fail_once(self: Path, target: str | Path) -> Path:
+        """Fail the first rename that stores the backup or uses the file."""
+        storing = Path(target).suffix == ".bak"
+        using = moved / "p.jpg" in (self, Path(target))
+        if (storing if failing == "backup" else using) and next(failures) == 0:
+            raise OSError(errno.ENOSPC, "injected")
+        return working_replace(self, target)
+
+    transaction = FileSystemTransaction(backup=True)
+    with pytest.raises(FileSystemOperationError):
+        with transaction as txn:
+            txn.move(album, moved)
+            monkeypatch.setattr(Path, "replace", fail_once)
+            if later == "delete":
+                txn.delete(moved / "p.jpg")
+            else:
+                getattr(txn, later)(replacement, moved / "p.jpg")
+
+    assert_that(transaction.rollback_errors).is_empty()
+    assert_that(describe_tree(tmp_path)).is_equal_to(before)
+    assert_that(list(tmp_path.rglob(".winnow-backups"))).is_empty()
+
+
+def test_abort_restores_a_folder_that_returned_to_its_backup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A backup that both copies of the folder hold is not a conflict."""
+    album, moved = tmp_path / "inbox" / "album", tmp_path / "library" / "album"
+    last = tmp_path / "archive" / "album"
+    album.mkdir(parents=True)
+    moved.parent.mkdir()
+    last.parent.mkdir()
+    (album / "p.jpg").write_bytes(ORIGINAL)
+    before = describe_tree(tmp_path)
+    split_devices(monkeypatch)
+
+    transaction = FileSystemTransaction(backup=True)
+    with pytest.raises(RuntimeError, match="abort"):
+        with transaction as txn:
+            txn.move(album, moved)
+            txn.delete(moved / "p.jpg")
+            txn.move(moved, last)
+            txn.move(last, moved)
+            raise RuntimeError("abort")
+
+    assert_that(transaction.rollback_errors).is_empty()
+    assert_that(describe_tree(tmp_path)).is_equal_to(before)

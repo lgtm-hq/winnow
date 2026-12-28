@@ -8,23 +8,38 @@ same rules:
 - An entry leaves a contested path by an atomic rename to a private name, and is
   checked again under that name, so the check and its effect cannot be split.
 - An entry is deleted only while its bytes are proven to exist elsewhere.
+- An entry that the shared :class:`~winnow.fs._ledger.RecoveryLedger` holds is
+  neither moved nor deleted.
 - Whatever cannot be finished stays on disk and is named in a
   :class:`RecoveryReport`, which becomes a
   :class:`~winnow.fs.errors.FileSystemRecoveryError`.
+
+One gap remains. Undoing a move between two devices deletes the moved copy, so a
+program that still has that copy open can lose an edit it writes after the last
+check, right before or after the delete. An edit made before that check keeps the
+copy. Undoing a move on one device renames the file and has no such gap.
+
+A program that replaces the original once it is back at its public path has made a
+normal write after the undo, which this module does not guard against.
 """
 
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import os
 import shutil
-import stat
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
 
+from winnow.fs._compare import (
+    entry_present,
+    same_content,
+    same_entry,
+    take_snapshot,
+)
+from winnow.fs._ledger import RecoveryLedger
 from winnow.fs._path_ops import remove_path
 from winnow.fs.errors import FileSystemRecoveryError
 
@@ -33,20 +48,43 @@ EntryCheck = Callable[[Path], bool]
 # No longer than the ".tmp" staging suffix, so a file name that could be staged
 # can always be moved aside as well.
 _RECOVERY_SUFFIX = ".rec"
-_COMPARE_CHUNK_BYTES = 1024 * 1024
 
 
 @dataclass(slots=True)
 class RecoveryReport:
     """Problems met during a rollback and the paths that still hold data.
 
+    A path is watched from the moment a rollback starts until its content is
+    known to be what it should be. Watched paths are named along with the
+    problems, so a conflict anywhere reports every version it leaves behind.
+
     Attributes:
         problems: Human-readable description of each unfinished step.
         retained: Existing paths involved in those steps, without duplicates.
+        watched: Paths whose content is not accounted for yet.
+        ledger: Paths that earlier undone steps already had to keep.
     """
 
     problems: list[str] = field(default_factory=list)
     retained: list[Path] = field(default_factory=list)
+    watched: list[Path] = field(default_factory=list)
+    ledger: RecoveryLedger = field(default_factory=RecoveryLedger)
+
+    def watch(self, *paths: Path | None) -> None:
+        """Name paths in any conflict unless they are settled first.
+
+        Args:
+            *paths: Paths that may hold data; ``None`` entries are skipped.
+        """
+        self.watched.extend(path for path in paths if path is not None)
+
+    def settle(self, path: Path) -> None:
+        """Stop watching a path whose content is accounted for.
+
+        Args:
+            path: Path that holds exactly what it should.
+        """
+        self.watched = [watched for watched in self.watched if watched != path]
 
     def add(
         self,
@@ -91,8 +129,9 @@ class RecoveryReport:
             details: Additional structured metadata.
 
         Returns:
-            Error naming every problem and retained path.
+            Error naming every problem, and every retained or watched path.
         """
+        self.retain(*self.watched)
         return FileSystemRecoveryError(
             message,
             operation=operation,
@@ -100,86 +139,6 @@ class RecoveryReport:
             retained_paths=self.retained,
             details={**(details or {}), "problems": list(self.problems)},
         )
-
-
-def entry_present(path: Path) -> bool:
-    """Return whether a path may hold an entry, broken symlinks included.
-
-    Args:
-        path: Path to inspect.
-
-    Returns:
-        ``False`` only when the path is known to be vacant. A path that cannot
-        be inspected counts as present.
-    """
-    try:
-        path.lstat()
-    except (FileNotFoundError, NotADirectoryError):
-        return False
-    except OSError:
-        return True
-    return True
-
-
-def metadata_fingerprint(path: Path) -> str | None:
-    """Return a cheap fingerprint of an entry that renames do not change.
-
-    Covers entry kinds, names, symlink targets, and file sizes and modification
-    times. File contents are not read. Inode numbers are left out because an
-    earlier rollback step may have restored the entry from a staged copy.
-
-    Args:
-        path: File, directory, or symlink to describe.
-
-    Returns:
-        Hex digest, or ``None`` when the path itself cannot be inspected.
-    """
-    digest = hashlib.sha256()
-    pending = [(path, "")]
-    while pending:
-        current, relative = pending.pop()
-        try:
-            detail, names = _describe_entry(current)
-        except OSError:
-            if current == path:
-                return None
-            detail, names = "uninspectable", []
-        digest.update(repr((relative, detail)).encode("utf-8", "backslashreplace"))
-        pending.extend((current / name, f"{relative}/{name}") for name in names)
-    return digest.hexdigest()
-
-
-def same_content(left: Path, right: Path) -> bool:
-    """Return whether two entries are proven to hold the same bytes.
-
-    Args:
-        left: First file, directory, or symlink.
-        right: Second file, directory, or symlink.
-
-    Returns:
-        ``True`` only when kinds, names, symlink targets, and file bytes all
-        match. Anything unreadable counts as different.
-    """
-    pending = [(left, right)]
-    try:
-        while pending:
-            first, second = pending.pop()
-            kind = stat.S_IFMT(first.lstat().st_mode)
-            if kind != stat.S_IFMT(second.lstat().st_mode):
-                return False
-            if kind == stat.S_IFDIR:
-                names = sorted(os.listdir(first))
-                if names != sorted(os.listdir(second)):
-                    return False
-                pending.extend((first / name, second / name) for name in names)
-            elif kind == stat.S_IFLNK:
-                if first.readlink() != second.readlink():
-                    return False
-            elif kind != stat.S_IFREG or not _same_bytes(first, second):
-                return False
-    except OSError:
-        return False
-    return True
 
 
 def claim_entry(
@@ -200,6 +159,9 @@ def claim_entry(
         Private path now holding the entry, or ``None`` when ``path`` could not
         be vacated. An unexpected entry is left at, or returned to, ``path``.
     """
+    if report.ledger.holds(path):
+        report.add(f"kept {path} because it holds retained data", path)
+        return None
     if not matches(path):
         report.add(f"left a changed entry in place at {path}", path)
         return None
@@ -241,6 +203,9 @@ def restore_entry(staged: Path, target: Path, *, report: RecoveryReport) -> bool
 def discard_duplicate(path: Path, *, of: Path, report: RecoveryReport) -> bool:
     """Delete a private copy once its bytes are proven to exist elsewhere.
 
+    Both entries are checked for writes made during the comparison right before
+    the delete. See the module documentation for the gap that remains.
+
     Args:
         path: Private copy to delete.
         of: Entry that must hold the same bytes.
@@ -249,8 +214,18 @@ def discard_duplicate(path: Path, *, of: Path, report: RecoveryReport) -> bool:
     Returns:
         Whether the copy was deleted.
     """
+    if same_entry(path, of):
+        report.add(f"kept {path}, which is the same entry as {of}", path)
+        return False
+    if report.ledger.holds(path):
+        report.add(f"kept {path} because it holds retained data", path)
+        return False
+    before = [take_snapshot(entry, strict=True) for entry in (path, of)]
     if not same_content(path, of):
         report.add(f"kept {path}, which differs from {of}", path, of)
+        return False
+    if before != [take_snapshot(entry, strict=True) for entry in (path, of)]:
+        report.add(f"kept {path}, which changed while it was compared", path, of)
         return False
     try:
         remove_path(path)
@@ -258,59 +233,6 @@ def discard_duplicate(path: Path, *, of: Path, report: RecoveryReport) -> bool:
         report.add(f"could not remove duplicate {path}", path, of, error=error)
         return False
     return True
-
-
-def holds_retained_path(target: Path, retained: Iterable[Path]) -> bool:
-    """Return whether clearing a target would remove a retained path.
-
-    Entries are compared by identity, so symlinked parents, relative paths, and
-    case-insensitive names cannot hide an overlap.
-
-    Args:
-        target: Path a rollback step is about to clear.
-        retained: Paths that hold data an earlier step could not restore.
-
-    Returns:
-        Whether the target is, or contains, a retained path.
-    """
-    try:
-        target_stat = target.lstat()
-    except (FileNotFoundError, NotADirectoryError):
-        return False
-    except OSError:
-        return True
-    for path in retained:
-        located = Path(os.path.realpath(path.parent)) / path.name
-        for candidate in (located, *located.parents):
-            with contextlib.suppress(OSError):
-                if os.path.samestat(candidate.lstat(), target_stat):
-                    return True
-    return False
-
-
-def _describe_entry(path: Path) -> tuple[str, list[str]]:
-    """Return fingerprint details and child names for one entry."""
-    info = path.lstat()
-    if stat.S_ISDIR(info.st_mode):
-        try:
-            return "directory", sorted(os.listdir(path))
-        except PermissionError:
-            return "unreadable directory", []
-    if stat.S_ISLNK(info.st_mode):
-        return f"symlink {path.readlink()}", []
-    kind = stat.S_IFMT(info.st_mode)
-    return f"{kind} {info.st_size} {info.st_mtime_ns}", []
-
-
-def _same_bytes(left: Path, right: Path) -> bool:
-    """Return whether two regular files hold the same bytes."""
-    if left.stat().st_size != right.stat().st_size:
-        return False
-    with left.open("rb") as first, right.open("rb") as second:
-        while chunk := first.read(_COMPARE_CHUNK_BYTES):
-            if chunk != second.read(_COMPARE_CHUNK_BYTES):
-                return False
-        return not second.read(1)
 
 
 def _is_real_directory(path: Path) -> bool:

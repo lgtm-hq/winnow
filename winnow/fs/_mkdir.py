@@ -49,7 +49,7 @@ def apply_mkdir(
                 )
                 return AppliedOperation(
                     log=log,
-                    rollback=lambda: None,
+                    rollback=lambda _ledger: None,
                     commit=lambda: None,
                 )
             raise FileExistsError(path)
@@ -73,8 +73,9 @@ def apply_mkdir(
     )
     return AppliedOperation(
         log=log,
-        rollback=lambda: rollback_mkdir(created_paths),
+        rollback=lambda _ledger: rollback_mkdir(created_paths),
         commit=lambda: None,
+        clears=tuple(created_paths),
     )
 
 

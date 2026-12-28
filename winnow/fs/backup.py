@@ -7,8 +7,10 @@ from pathlib import Path
 from uuid import uuid4
 
 from winnow.fs._cleanup import (
+    BACKUP_DIRECTORY_NAME,
     CleanupStep,
     cleanup_path,
+    drop_empty_backup_directory,
     missing_directories,
     restore_tombstone,
     run_cleanups,
@@ -43,7 +45,7 @@ def create_backup(
     if not backup_options.enabled or not path_exists(path):
         return None
 
-    backup_directory = backup_options.directory or path.parent / ".winnow-backups"
+    backup_directory = backup_options.directory or path.parent / BACKUP_DIRECTORY_NAME
     _reject_nested_backup_directory(path=path, backup_directory=backup_directory)
     backup_directory.mkdir(parents=True, exist_ok=True)
     backup_path = _unique_backup_path(
@@ -61,6 +63,7 @@ def create_backup(
             error,
             [lambda: cleanup_path(staging_path, remove=remove_path)],
         )
+        drop_empty_backup_directory(backup_directory)
         raise
     return backup_path
 
