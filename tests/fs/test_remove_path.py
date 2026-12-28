@@ -25,6 +25,11 @@ DECOMPOSED = unicodedata.normalize("NFD", COMPOSED)
 LATE = b"late"
 OUTSIDE = sorted(["a.jpg", "b.jpg", f"{DECOMPOSED}.jpg"])
 
+pytestmark = pytest.mark.skipif(
+    sys.platform.startswith("win"),
+    reason="Windows cannot open a directory descriptor",
+)
+
 
 @pytest.fixture(autouse=True)
 def walk_on_every_system(monkeypatch: pytest.MonkeyPatch) -> None:
