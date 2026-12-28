@@ -31,6 +31,9 @@ make fmt     # uv run lintro fmt
 make test    # pytest with 85% coverage gate
 ```
 
+Tests run in parallel, one process per core. To run one test in a single process, for
+example to use a debugger, add `-n 0`: `uv run pytest -n 0 tests/path/test_file.py`.
+
 ### CI tooling pins
 
 The workflows in `.github/workflows/` call reusables from

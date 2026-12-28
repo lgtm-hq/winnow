@@ -37,7 +37,10 @@ jobs:
       coverage: false
       # Overrides addopts to drop '-m "not integration"': CI runs the full
       # suite; locally integration tests are opt-in (make test-integration).
-      extra-args: '--override-ini=addopts=--strict-markers --strict-config'
+      # The parallel options from addopts are repeated.
+      extra-args: >-
+        --override-ini=addopts=--strict-markers --strict-config
+        -n auto --dist worksteal
       draft-pr-skip: true
       job-name: '🧪 Python Compatibility'
       runner-image: ubuntu-26.04
@@ -105,6 +108,7 @@ jobs:
         run: >-
           uv run --frozen pytest tests
           --override-ini=addopts=--strict-markers --strict-config
+          -n auto --dist worksteal
 
   # Coverage mode: single version with coverage reporting and PR summary
   test-coverage:
@@ -124,7 +128,10 @@ jobs:
       upload-coverage: true
       # Overrides addopts to drop '-m "not integration"': CI runs the full
       # suite; locally integration tests are opt-in (make test-integration).
-      extra-args: '--override-ini=addopts=--strict-markers --strict-config'
+      # The parallel options from addopts are repeated.
+      extra-args: >-
+        --override-ini=addopts=--strict-markers --strict-config
+        -n auto --dist worksteal
       draft-pr-skip: true
       job-name: Python Coverage
       runner-image: ubuntu-26.04

@@ -82,6 +82,7 @@ dev = [
   "pydoclint>=0.12.0",
   "pytest>=9.2.0",
   "pytest-cov>=7.1.0",
+  "pytest-xdist>=3.9.0",
   "pyyaml>=6.0.4",
   "ruff>=0.17.6",
   "types-pyyaml>=6.0.12.20261223",
@@ -93,7 +94,18 @@ packages = ["winnow"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = ["--strict-markers", "--strict-config", "-m", "not integration"]
+# Tests run in parallel, one process per core; `-n 0` runs them in one process.
+# CI replaces addopts, so .github/workflows/test-ci.yml repeats these options.
+addopts = [
+  "--strict-markers",
+  "--strict-config",
+  "-m",
+  "not integration",
+  "-n",
+  "auto",
+  "--dist",
+  "worksteal",
+]
 markers = [
   "integration: slow end-to-end tests (wheel build, external tools); excluded by default locally, always run in CI",
 ]
