@@ -985,16 +985,28 @@ def test_missing_root_does_not_spoil_another(parent_alias: Path) -> None:
     )
 
 
-def test_very_long_chain_of_links_gains_no_trust(tmp_path: Path) -> None:
-    """A chain longer than the limit is refused instead of followed on."""
+@pytest.mark.parametrize("policy", list(SymlinkPolicy))
+def test_more_links_than_a_system_follows_are_refused(
+    tmp_path: Path,
+    policy: SymlinkPolicy,
+) -> None:
+    """Forty links in a row are followed, one more counts as a loop.
+
+    Args:
+        tmp_path: Pytest-provided temporary directory.
+        policy: The symlink policy under test.
+    """
     base = tmp_path.resolve()
     (base / "link0").mkdir()
     for number in range(1, 42):
         (base / f"link{number}").symlink_to(base / f"link{number - 1}")
-    validator = PathValidator([base / "link0", base / "link40"])
+    validator = PathValidator([base / "link0"], symlink_policy=policy)
 
-    assert_that(validator._follows_link_in_root(base / "link40")).is_false()
-    assert_that(validator._follows_link_in_root(base / "link41")).is_true()
+    assert_that(validator.validate_path(base / "link40" / "a.jpg")).is_equal_to(
+        base / "link0" / "a.jpg",
+    )
+    with pytest.raises(SecurityError, match=_LOOP):
+        validator.validate_path(base / "link41" / "a.jpg")
 
 
 def test_loop_is_in_no_root_and_cannot_be_one(tmp_path: Path) -> None:
@@ -1023,25 +1035,52 @@ def test_unreadable_folder_gains_no_trust(
         validator.validate_path(parent_alias / "root" / "a.jpg")
 
 
-@_REFUSING_POLICIES
+@pytest.mark.parametrize("policy", list(SymlinkPolicy))
+@pytest.mark.parametrize(
+    "name",
+    ["loop/../a.jpg", "loop/x/../../a.jpg", "loop/..", "up/a.jpg", "first/a.jpg"],
+)
 def test_loop_left_again_by_dotdot_is_refused(
     parent_alias: Path,
     policy: SymlinkPolicy,
+    name: str,
 ) -> None:
-    """A loop on the way is refused also when the path as a whole has none.
+    """A loop is refused also when ``..`` leads out of it again.
 
     Args:
         parent_alias: Symlink to the parent of the allowed root.
-        policy: The non-FOLLOW symlink policy under test.
+        policy: The symlink policy under test.
+        name: Path below the root that runs into a loop.
     """
     allowed = parent_alias.parent / "real_parent" / "root"
     (allowed / "loop").symlink_to(allowed / "loop")
+    (allowed / "up").symlink_to("up/..")
+    (allowed / "first").symlink_to("second/..")
+    (allowed / "second").symlink_to("first")
     validator = PathValidator([allowed], symlink_policy=policy)
 
-    for candidate in (
-        allowed / "loop" / ".." / "a.jpg",
-        allowed / "loop" / "x" / ".." / ".." / "a.jpg",
-        allowed / "loop" / "..",
-    ):
-        with pytest.raises(SecurityError, match=f"{_LOOP}|{_LINK_REFUSED}"):
-            validator.validate_path(candidate)
+    with pytest.raises(SecurityError, match=_LOOP):
+        validator.validate_path(allowed / name)
+    assert_that(validator.is_within_roots(allowed / name)).is_false()
+    with pytest.raises(SecurityError, match=_LOOP):
+        PathValidator([allowed / name])
+    with pytest.raises(SecurityError, match=_LOOP):
+        PathValidator([allowed], base_dir=allowed / name)
+
+
+@pytest.mark.parametrize("policy", list(SymlinkPolicy))
+def test_path_no_system_accepts_is_a_security_error(
+    root: Path,
+    policy: SymlinkPolicy,
+) -> None:
+    """A NUL character is refused like any other path that cannot be used.
+
+    Args:
+        root: The allowed root.
+        policy: The symlink policy under test.
+    """
+    validator = PathValidator([root], symlink_policy=policy)
+
+    with pytest.raises(SecurityError, match="cannot be resolved"):
+        validator.validate_path(root / "a\0b")
+    assert_that(validator.is_within_roots(root / "a\0b")).is_false()

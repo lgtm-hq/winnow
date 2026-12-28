@@ -9,13 +9,13 @@ handle path safety failures uniformly.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from pathlib import Path, PurePath
 
 from winnow.exceptions import SecurityError
 from winnow.models.enums import SymlinkPolicy
 
-# As many as Linux follows. A longer chain is treated as a loop.
+# As many as Linux follows for one path; macOS stops earlier. More are a loop.
 _MAX_LINKS = 40
 
 
@@ -62,8 +62,8 @@ class PathValidator:
             to the current working directory when omitted.
 
     Raises:
-        SecurityError: If no allowed roots are provided, or one of them runs
-            into a symlink loop.
+        SecurityError: If no allowed roots are provided, or if a root or the
+            base directory cannot be resolved, as with a symlink loop.
     """
 
     def __init__(
@@ -87,7 +87,13 @@ class PathValidator:
         self._configured_routes = tuple(zip(configured, roots, strict=True))
         self._symlink_policy = symlink_policy
         self._base_dir = (
-            Path(base_dir).resolve() if base_dir is not None else Path.cwd()
+            self._resolve(
+                Path(base_dir).absolute(),
+                original=base_dir,
+                operation="configure_path_validator",
+            )
+            if base_dir is not None
+            else Path.cwd()
         )
 
     @property
@@ -119,7 +125,7 @@ class PathValidator:
 
         Returns:
             True if the resolved path is inside an allowed root. False for a
-            path that runs into a symlink loop.
+            path that cannot be resolved, as with a symlink loop.
         """
         try:
             resolved = self._resolve(
@@ -159,7 +165,8 @@ class PathValidator:
 
         Raises:
             SecurityError: If the path escapes the allowed roots, violates
-                the configured symlink policy, or runs into a symlink loop.
+                the configured symlink policy, or cannot be resolved, as with
+                a symlink loop.
         """
         absolute = self._to_absolute(path)
         resolved = self._resolve(absolute, original=path, operation=operation)
@@ -187,7 +194,10 @@ class PathValidator:
         original: Path | str,
         operation: str,
     ) -> Path:
-        """Resolve a path and refuse a symlink loop on every Python version.
+        """Resolve a path, and refuse one that runs into a symlink loop.
+
+        ``Path.resolve`` answers a loop differently in each Python version, and
+        none of them reports a loop that is left again by ``..``.
 
         Args:
             absolute: Absolute path to resolve; it need not exist.
@@ -198,28 +208,54 @@ class PathValidator:
             The resolved path, which contains no symlink.
 
         Raises:
-            SecurityError: If the path runs into a symlink loop.
+            SecurityError: If the path runs into a symlink loop, or cannot be
+                inspected at all.
         """
-        details: dict[str, str] = {}
-        cause: RuntimeError | None = None
         try:
-            resolved = absolute.resolve()
-        except RuntimeError as error:  # A loop, before Python 3.13.
-            cause = error
-        else:
-            # Newer versions return a loop as it is, link included. The link
-            # could lead anywhere by the time the caller uses the path.
-            if not any(
-                prefix.is_symlink() for prefix in self._ancestor_prefixes(resolved)
-            ):
-                return resolved
-            details["resolved"] = str(resolved)
+            links = sum(1 for _ in self._followed_links(absolute))
+            if links <= _MAX_LINKS:
+                return absolute.resolve()
+        except (OSError, RuntimeError, ValueError) as error:
+            raise SecurityError(
+                "path cannot be resolved",
+                operation=operation,
+                file_path=original,
+            ) from error
         raise SecurityError(
             "path runs into a symlink loop",
             operation=operation,
             file_path=original,
-            details=details,
-        ) from cause
+        )
+
+    @staticmethod
+    def _followed_links(path: Path) -> Iterator[Path]:
+        """Yield the folder of every symlink followed to resolve ``path``.
+
+        The path is resolved one name at a time, so a symlink that is only
+        passed inside the target of another one is found too.
+
+        Args:
+            path: Absolute path to follow.
+
+        Yields:
+            The resolved folder of each symlink, in the order they are
+            followed. Ends after one more than the limit, as for a loop.
+        """
+        current = Path(path.anchor)
+        todo = list(reversed(path.parts))
+        links = 0
+        while todo and links <= _MAX_LINKS:
+            name = todo.pop()
+            if name == "..":
+                current = current.parent
+                continue
+            entry = current / name  # An anchor replaces ``current``.
+            if not entry.is_symlink():
+                current = entry
+                continue
+            links += 1
+            yield current
+            todo.extend(reversed(entry.readlink().parts))
 
     def _to_absolute(self, path: Path | str) -> Path:
         """Return an absolute path without resolving symlinks.
@@ -270,20 +306,13 @@ class PathValidator:
             operation: Operation name recorded on any raised error.
 
         Raises:
-            SecurityError: If an untrusted symlink or a symlink loop is found
-                and the policy is not ``FOLLOW``.
+            SecurityError: If an untrusted symlink is found and the policy
+                is not ``FOLLOW``.
         """
         if self._symlink_policy is SymlinkPolicy.FOLLOW:
             return
 
-        try:
-            symlinks = self._untrusted_symlinks(absolute)
-        except RuntimeError as error:  # A loop, before Python 3.13.
-            raise SecurityError(
-                "path runs into a symlink loop",
-                operation=operation,
-                file_path=original,
-            ) from error
+        symlinks = self._untrusted_symlinks(absolute)
         if not symlinks:
             return
 
@@ -363,33 +392,15 @@ class PathValidator:
     def _follows_link_in_root(self, path: Path) -> bool:
         """Return whether resolving ``path`` follows a symlink inside a root.
 
-        The path is resolved one name at a time, so a symlink that is only
-        passed inside the target of another one counts too.
-
         Args:
             path: Absolute path to follow.
 
         Returns:
-            True if a symlink that lies inside a root is followed, or if there
-            are too many symlinks to tell.
+            True if a symlink that lies inside a root is followed.
         """
-        current = Path(path.anchor)
-        todo = list(reversed(path.parts))
-        links = 0
-        while todo:
-            name = todo.pop()
-            if name == "..":
-                current = current.parent
-                continue
-            entry = current / name  # An anchor replaces ``current``.
-            if not entry.is_symlink():
-                current = entry
-                continue
-            links += 1
-            if links > _MAX_LINKS or self._is_folder_in_root(current):
-                return True
-            todo.extend(reversed(entry.readlink().parts))
-        return False
+        return any(
+            self._is_folder_in_root(folder) for folder in self._followed_links(path)
+        )
 
     def _is_folder_in_root(self, folder: Path) -> bool:
         """Return whether a folder is a root or lies beneath one.
