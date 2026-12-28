@@ -741,6 +741,23 @@ def test_run_command_captures_text(tmp_path: Path) -> None:
     assert_that((completed.returncode, completed.stdout)).is_equal_to((2, "out\n"))
 
 
+def test_run_command_lets_ffprobe_write_no_report(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The video runner drops ``FFREPORT``, which makes ffprobe write a file."""
+    monkeypatch.setenv("FFREPORT", f"file={tmp_path / 'leak.log'}")
+
+    completed = run_command(
+        argv=_python("import os; print(os.environ.get('FFREPORT'))"),
+        timeout=30,
+        operation="probe",
+        path=tmp_path,
+    )
+
+    assert_that(completed.stdout).is_equal_to("None\n")
+
+
 def test_run_command_times_out(tmp_path: Path) -> None:
     """A time-out kills the child and raises MediaError."""
     started = time.monotonic()
