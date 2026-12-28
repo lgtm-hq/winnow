@@ -81,6 +81,8 @@ def _hash_job(job: _Job) -> HashedMedia | HashFailure:
         media=job.media,
         perceptual_hash=perceptual_hash,
         from_cache=False,
+        hash_profile_id=job.hasher.hash_profile_id,
+        hash_profile_version=job.hasher.hash_profile_version,
     )
 
 
@@ -101,7 +103,11 @@ def _from_cache(job: _Job, digest: str) -> HashedMedia | None:
         logger.debug("discarding malformed cache row for {}: {}", job.media.path, exc)
         return None
     return HashedMedia(
-        media=job.media, perceptual_hash=perceptual_hash, from_cache=True
+        media=job.media,
+        perceptual_hash=perceptual_hash,
+        from_cache=True,
+        hash_profile_id=job.hasher.hash_profile_id,
+        hash_profile_version=job.hasher.hash_profile_version,
     )
 
 

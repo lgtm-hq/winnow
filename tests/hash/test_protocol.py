@@ -5,7 +5,13 @@ from __future__ import annotations
 import pytest
 from assertpy import assert_that
 
-from winnow.hash import DEFAULT_HASH_SIZE, ImageHasher, PerceptualHasher
+from winnow.hash import (
+    DEFAULT_HASH_SIZE,
+    HASH_PROFILE_ID,
+    HASH_PROFILE_VERSION,
+    ImageHasher,
+    PerceptualHasher,
+)
 from winnow.models.enums import HashAlgorithm
 
 
@@ -21,8 +27,16 @@ def test_non_hasher_does_not_satisfy_protocol() -> None:
 
 
 def test_default_image_hasher_cache_algorithm() -> None:
-    """The default hasher identity encodes both algorithm and hash size."""
-    assert_that(ImageHasher().cache_algorithm).is_equal_to("phash:8")
+    """The default hasher identity encodes algorithm, hash size and hash profile."""
+    assert_that(ImageHasher().cache_algorithm).is_equal_to("phash:8:orientation-v1")
+
+
+def test_image_hasher_declares_the_shared_hash_profile() -> None:
+    """The hasher's profile properties are the two shared constants."""
+    hasher = ImageHasher()
+
+    assert_that(hasher.hash_profile_id).is_equal_to(HASH_PROFILE_ID)
+    assert_that(hasher.hash_profile_version).is_equal_to(HASH_PROFILE_VERSION)
 
 
 @pytest.mark.parametrize(
@@ -49,8 +63,9 @@ def test_cache_algorithm_is_distinct_per_parameters(
 
 
 def test_cache_algorithm_uses_configured_values() -> None:
-    """The identity string is built from the hasher's own fields."""
+    """The identity string is built from the hasher's fields and its profile."""
     hasher = ImageHasher(algorithm=HashAlgorithm.AHASH, hash_size=DEFAULT_HASH_SIZE)
     assert_that(hasher.cache_algorithm).is_equal_to(
-        f"{HashAlgorithm.AHASH.value}:{DEFAULT_HASH_SIZE}",
+        f"{HashAlgorithm.AHASH.value}:{DEFAULT_HASH_SIZE}:"
+        f"{HASH_PROFILE_ID}-v{HASH_PROFILE_VERSION}",
     )

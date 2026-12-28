@@ -11,6 +11,8 @@ from PIL import Image
 
 from winnow.exceptions import CacheError, HashError
 from winnow.hash import (
+    HASH_PROFILE_ID,
+    HASH_PROFILE_VERSION,
     BatchHashResult,
     CacheKey,
     HashCache,
@@ -39,6 +41,24 @@ class _CountingHasher:
             Identity string distinct from the real image hasher.
         """
         return "fake:8"
+
+    @property
+    def hash_profile_id(self) -> str | None:
+        """Declare no hash profile.
+
+        Returns:
+            ``None``.
+        """
+        return None
+
+    @property
+    def hash_profile_version(self) -> int | None:
+        """Declare no hash profile version.
+
+        Returns:
+            ``None``.
+        """
+        return None
 
     def hash_file(self, path: Path) -> PerceptualHash:
         """Return a digest derived from the file name and count the call.
@@ -282,3 +302,63 @@ def test_valid_seeded_digest_short_circuits_hasher(
     assert_that(result.hashed).is_length(1)
     assert_that(result.hashed[0].from_cache).is_true()
     assert_that(result.hashed[0].perceptual_hash).is_equal_to(seeded)
+
+
+def test_hash_from_before_the_profile_is_recomputed(
+    image_files: list[MediaFile],
+    tmp_path: Path,
+) -> None:
+    """A row stored under the old ``phash:8`` identity is never served."""
+    stale = PerceptualHash(algorithm=HashAlgorithm.PHASH, hash_size=8, digest="f" * 16)
+    hasher = ImageHasher()
+    with HashCache(db_path=tmp_path / "cache.db") as cache:
+        cache.set(CacheKey.from_file(image_files[0].path, "phash:8"), stale.serialize())
+
+        result = hash_media_files(
+            image_files[:1],
+            hashers={MediaType.IMAGE: hasher},
+            cache=cache,
+        )
+        row = cache.get(
+            CacheKey.from_file(image_files[0].path, hasher.cache_algorithm),
+        )
+
+    fresh = hasher.hash_file(image_files[0].path)
+    assert_that(fresh).is_not_equal_to(stale)
+    assert_that(result.hashed[0].from_cache).is_false()
+    assert_that(result.hashed[0].perceptual_hash).is_equal_to(fresh)
+    assert_that(row).is_equal_to(fresh.serialize())
+
+
+def test_result_carries_the_hash_profile_fresh_and_cached(
+    image_files: list[MediaFile],
+    tmp_path: Path,
+) -> None:
+    """The hasher's profile is recorded for a fresh hash and for a cache hit."""
+    with HashCache(db_path=tmp_path / "cache.db") as cache:
+        runs = [
+            hash_media_files(
+                image_files[:1],
+                hashers={MediaType.IMAGE: ImageHasher()},
+                cache=cache,
+            ).hashed[0]
+            for _ in range(2)
+        ]
+
+    assert_that([run.from_cache for run in runs]).is_equal_to([False, True])
+    assert_that(
+        [(run.hash_profile_id, run.hash_profile_version) for run in runs],
+    ).is_equal_to([(HASH_PROFILE_ID, HASH_PROFILE_VERSION)] * 2)
+
+
+def test_result_of_a_hasher_without_a_profile_declares_none(
+    image_files: list[MediaFile],
+) -> None:
+    """A hasher that declares no profile leaves both profile fields empty."""
+    result = hash_media_files(
+        image_files[:1],
+        hashers={MediaType.IMAGE: _CountingHasher()},
+    )
+
+    assert_that(result.hashed[0].hash_profile_id).is_none()
+    assert_that(result.hashed[0].hash_profile_version).is_none()
