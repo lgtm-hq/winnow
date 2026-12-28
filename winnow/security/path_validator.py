@@ -47,11 +47,11 @@ class PathValidator:
             is resolved during construction. At least one root is required.
             Symlinks on the way to a root are trusted for paths spelled
             exactly as the root was configured, while that route still leads
-            to the same directory. A symlink outside every root that leads to
-            a root is accepted even when it was not configured. Neither holds
-            when a symlink inside a root is followed on the way, be it only
-            as the target of another symlink, or when a configured route
-            contains ``..``.
+            to the same directory; a route containing ``..`` gains no such
+            trust. A symlink outside every root that leads to a root is
+            accepted even when it was not configured. Neither holds when a
+            symlink inside a root is followed on the way, be it only as the
+            target of another symlink.
         symlink_policy: How to treat symlinks encountered along a path.
             ``FOLLOW`` resolves them and validates the target; ``SKIP`` and
             ``ERROR`` both refuse to traverse any untrusted symlink by

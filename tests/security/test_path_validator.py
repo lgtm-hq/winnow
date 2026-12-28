@@ -1084,3 +1084,27 @@ def test_path_no_system_accepts_is_a_security_error(
     with pytest.raises(SecurityError, match="cannot be resolved"):
         validator.validate_path(root / "a\0b")
     assert_that(validator.is_within_roots(root / "a\0b")).is_false()
+
+
+@pytest.mark.parametrize("policy", list(SymlinkPolicy))
+def test_path_that_cannot_be_inspected_is_a_security_error(
+    root: Path,
+    policy: SymlinkPolicy,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An operating system error on the way does not reach the caller.
+
+    Args:
+        root: The allowed root.
+        policy: The symlink policy under test.
+        monkeypatch: Pytest fixture that makes the inspection fail.
+    """
+    validator = PathValidator([root], symlink_policy=policy)
+
+    def fail(self: Path) -> bool:
+        raise PermissionError(self)
+
+    monkeypatch.setattr(Path, "is_symlink", fail)
+    with pytest.raises(SecurityError, match="cannot be resolved"):
+        validator.validate_path(root / "a.jpg")
+    assert_that(validator.is_within_roots(root / "a.jpg")).is_false()
