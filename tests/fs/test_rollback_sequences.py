@@ -77,7 +77,6 @@ class _Scenario:
         returns: Whether steps often pass a whole folder on, change a file in it,
             and bring it back to where an earlier step worked.
         folder: Folder that the latest such step put in place.
-        whole: Whether to skip steps on a folder in which a file is set aside.
     """
 
     root: Path
@@ -91,7 +90,6 @@ class _Scenario:
     respell: bool = False
     returns: bool = False
     folder: str = "in/album"
-    whole: bool = False
 
     def write(self, path: Path) -> None:
         """Write a file the way another program would."""
@@ -128,8 +126,6 @@ class _Scenario:
                 others = [name for name in FOLDERS if name != self.folder]
                 self.folder = self.draws.pick(others)
                 destination = self.root / self.folder
-        if self.whole and any(map(set_aside_files, (source, destination))):
-            return
         if self.respell:
             source, destination = (
                 other_spelling(path) if self.draws.chance(50) else path
@@ -258,7 +254,6 @@ def _run_undisturbed(
     monkeypatch: pytest.MonkeyPatch,
     *,
     seed: int,
-    whole: bool,
 ) -> tuple[FileSystemTransaction, tuple[dict[str, bytes | str], dict[str, int]]]:
     """Run random steps without another program and leave the transaction open.
 
@@ -272,7 +267,6 @@ def _run_undisturbed(
         paths=SPELLED_PATHS,
         respell=draws.chance(70),
         returns=draws.chance(70),
-        whole=whole,
     )
     for name in SPELLED_FILES:
         path = root / name
@@ -299,12 +293,7 @@ def test_random_sequence_without_interference_is_undone_in_silence(
     seed: int,
 ) -> None:
     """An ordinary abort restores everything, however the steps spell a name."""
-    transaction, before = _run_undisturbed(
-        tmp_path,
-        monkeypatch,
-        seed=seed,
-        whole=False,
-    )
+    transaction, before = _run_undisturbed(tmp_path, monkeypatch, seed=seed)
 
     errors = transaction.rollback()
 
@@ -321,12 +310,8 @@ def test_random_sequence_without_interference_is_committed_in_silence(
     monkeypatch: pytest.MonkeyPatch,
     seed: int,
 ) -> None:
-    """A commit changes nothing but removes every file that was set aside.
-
-    It does not find one in a folder that a later step moved or copied, so those
-    steps are left out.
-    """
-    transaction, _ = _run_undisturbed(tmp_path, monkeypatch, seed=seed, whole=True)
+    """A commit changes nothing but removes every file that was set aside."""
+    transaction, _ = _run_undisturbed(tmp_path, monkeypatch, seed=seed)
     applied = _state(tmp_path)
 
     transaction.commit()

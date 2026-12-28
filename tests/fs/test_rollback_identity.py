@@ -10,6 +10,7 @@ import unicodedata
 from collections.abc import Callable
 from pathlib import Path
 from types import FrameType
+from typing import Any
 
 import pytest
 from assertpy import assert_that
@@ -300,10 +301,10 @@ def test_folder_is_not_staged_inside_itself(
     split_devices(monkeypatch)
     copied: list[Path] = []
 
-    def note_copy(*, source: Path, destination: Path) -> None:
+    def note_copy(*, source: Path, destination: Path, **options: Any) -> None:
         """Copy as usual and note what was copied."""
         copied.append(source)
-        path_ops_module.copy_path(source=source, destination=destination)
+        path_ops_module.copy_path(source=source, destination=destination, **options)
 
     monkeypatch.setattr("winnow.fs.transaction.copy_path", note_copy)
 

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import stat
+import unicodedata
 from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePath
@@ -27,6 +28,8 @@ Identity = tuple[int, int, int]
 Level = tuple[Path, Identity | None]
 # Picks, from entries beneath a root that were not expected there, those that are fine.
 Additions = Callable[[Path, Iterable[PurePath]], Iterable[PurePath]]
+# Picks, from names in a folder, those that a copy of the folder leaves out.
+LeaveOut = Callable[[str, Iterable[str]], set[str]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,7 +231,7 @@ def take_snapshot(
             detail, names = _describe_entry(
                 path / relative,
                 strict=strict,
-                companion=relative != _ROOT and _is_companion(path / relative),
+                companion=relative != _ROOT and is_companion(path / relative),
             )
         except OSError:
             if relative == _ROOT:
@@ -271,6 +274,7 @@ def same_content(
     right: Path,
     *,
     additions: Additions | None = None,
+    omitted: LeaveOut | None = None,
     contained: bool = False,
 ) -> bool:
     """Return whether two entries are proven to hold the same bytes.
@@ -279,6 +283,7 @@ def same_content(
         left: First file, directory, or symlink.
         right: Second file, directory, or symlink.
         additions: Picks the entries that only ``left`` may hold.
+        omitted: Picks the entries that only ``right`` may hold.
         contained: Accept anything that only ``right`` holds, because it is
             enough to know that no file in ``left`` is unique. Attributes in
             companion files are not compared, as on a volume that stores them.
@@ -301,8 +306,11 @@ def same_content(
                 names, expected = set(os.listdir(first)), set(os.listdir(second))
                 names = set(_spelled_as(expected, names, first))
                 expected = set(_spelled_as(names, expected, second))
+                missing = expected - names
+                if omitted is not None and missing:
+                    missing -= omitted(os.fspath(second), missing)
                 if not contained and not all(
-                    _is_companion(second / name) for name in expected - names
+                    is_companion(second / name) for name in missing
                 ):
                     return False
                 pending.extend(relative / name for name in expected & names)
@@ -310,7 +318,7 @@ def same_content(
                     extra = take_snapshot(first / name) or {_ROOT: ""}
                     added.update(relative / name / child for child in extra)
             elif not _same_leaf(first, second, kind=kind) and not (
-                contained and _is_companion(first) and _is_companion(second)
+                contained and is_companion(first) and is_companion(second)
             ):
                 return False
     except OSError:
@@ -333,7 +341,7 @@ def _all_added(
         relative in allowed
         or relative in parents
         or not allowed.isdisjoint(relative.parents)
-        or _is_companion(root / relative)
+        or is_companion(root / relative)
         for relative in extra
     )
 
@@ -360,17 +368,31 @@ def _spelled_as(known: set[str], listed: Iterable[str], folder: Path) -> list[st
     return names
 
 
-def _is_companion(path: Path) -> bool:
+def owner_of_companion(path: Path) -> Path | None:
+    """Return the entry that a path names a companion file of, if it names one."""
+    name = path.name.removeprefix(_COMPANION_PREFIX)
+    return None if name in ("", ".", "..", path.name) else path.parent / name
+
+
+def lookup_name(name: str) -> str:
+    """Return a name in the one form used to look it up.
+
+    A volume may list an accented name in another Unicode form than it was given.
+    """
+    return unicodedata.normalize("NFC", name)
+
+
+def is_companion(path: Path) -> bool:
     """Return whether an entry is a companion file that macOS keeps.
 
     Its name alone is not enough: the entry it belongs to has to exist beside it,
     and it has to be a regular file in the AppleDouble format.
     """
-    name = path.name.removeprefix(_COMPANION_PREFIX)
-    if name in ("", ".", "..", path.name):
+    owner = owner_of_companion(path)
+    if owner is None:
         return False
     try:
-        (path.parent / name).lstat()
+        owner.lstat()
         if not stat.S_ISREG(path.lstat().st_mode):
             return False
         with path.open("rb") as file:

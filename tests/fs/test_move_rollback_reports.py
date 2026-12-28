@@ -384,7 +384,7 @@ def test_copy_that_still_holds_a_backup_is_named_and_kept(
         if failing == "copy":
             monkeypatch.setattr(
                 "winnow.fs.transaction.copy_path",
-                lambda *, source, destination: refuse(destination),
+                lambda *, source, destination, **_: refuse(destination),
             )
 
     transaction = FileSystemTransaction(backup=True)

@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import os
 import stat
-import unicodedata
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath
@@ -26,9 +25,11 @@ from winnow.fs._compare import (
     entry_present,
     is_empty_file,
     locate_entry,
+    lookup_name,
     matches_snapshot,
     take_snapshot,
 )
+from winnow.fs._set_aside import SetAsideEntries
 from winnow.fs.operation_log import OperationLog
 
 _Marks = set[Path | Identity]
@@ -67,12 +68,14 @@ class RecoveryLedger:
             restored for. Earlier steps recorded that file, not the copy.
         remade: Identity of each folder that the rollback made again, because
             nothing was left where an entry had to return to.
+        set_aside: What the steps have set aside, and where that is.
     """
 
     logs: list[OperationLog] = field(default_factory=list)
     retained: dict[Path, None] = field(default_factory=dict)
     stand_ins: dict[Identity, Identity] = field(default_factory=dict)
     remade: set[Identity | None] = field(default_factory=set)
+    set_aside: SetAsideEntries = field(default_factory=SetAsideEntries)
     _backup_records: dict[str, _BackupRecord] = field(default_factory=dict)
     _retained_marks: _Marks = field(default_factory=set)
     _enclosing_marks: _Marks = field(default_factory=set)
@@ -183,7 +186,7 @@ class RecoveryLedger:
             backup: Path of the backup.
         """
         snapshot = take_snapshot(backup)
-        self._backup_records[_lookup_name(backup.name)] = _BackupRecord(
+        self._backup_records[lookup_name(backup.name)] = _BackupRecord(
             folder=entry_identity(backup.parent),
             snapshot=snapshot,
             identities={
@@ -253,12 +256,12 @@ class RecoveryLedger:
             root: Directory that holds the backups now.
         """
         for path in self.backups_in(root):
-            name = _lookup_name(path.name)
+            name = lookup_name(path.name)
             log = self._backup_index()[name]
             log.backups = tuple(
                 (
                     path.with_name(backup.name)
-                    if _lookup_name(backup.name) == name
+                    if lookup_name(backup.name) == name
                     else backup
                 )
                 for backup in log.backups
@@ -266,7 +269,7 @@ class RecoveryLedger:
 
     def _backup_record(self, path: Path) -> _BackupRecord | None:
         """Return the record of a logged backup if a path leads to that backup."""
-        name = _lookup_name(path.name)
+        name = lookup_name(path.name)
         record = self._backup_records.get(name)
         if record is None or name not in self._backup_index():
             return None
@@ -276,19 +279,11 @@ class RecoveryLedger:
         """Return the log of each backup by the name of the backup."""
         if self._logs_by_backup_name is None:
             self._logs_by_backup_name = {
-                _lookup_name(backup.name): log
+                lookup_name(backup.name): log
                 for log in self.logs
                 for backup in log.backups
             }
         return self._logs_by_backup_name
-
-
-def _lookup_name(name: str) -> str:
-    """Return a name in the one form used to look it up.
-
-    A volume may list an accented name in another Unicode form than it was given.
-    """
-    return unicodedata.normalize("NFC", name)
 
 
 def _marks(lineage: Iterable[Level]) -> _Marks:

@@ -15,6 +15,7 @@ import stat
 from pathlib import Path
 from uuid import uuid4
 
+from winnow.fs._compare import LeaveOut
 from winnow.fs._tree_removal import remove_tree
 
 
@@ -22,14 +23,20 @@ def copy_path(
     *,
     source: Path,
     destination: Path,
+    leave_out: LeaveOut | None = None,
 ) -> None:
     """Copy a file, directory, or symlink preserving metadata.
 
     Mode and timestamps are preserved via ``copy2``/``copytree``; file
     ownership is not.
+
+    Args:
+        source: Entry to copy.
+        destination: Path of the copy.
+        leave_out: Picks the entries beneath a directory that are not copied.
     """
     if source.is_dir() and not source.is_symlink():
-        shutil.copytree(source, destination, symlinks=True)
+        shutil.copytree(source, destination, symlinks=True, ignore=leave_out)
         return
     shutil.copy2(source, destination, follow_symlinks=False)
 

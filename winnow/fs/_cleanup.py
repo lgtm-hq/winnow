@@ -16,6 +16,7 @@ from pathlib import Path
 from winnow.fs._compare import entry_folder, locate_entry
 from winnow.fs._path_ops import path_exists, remove_path
 from winnow.fs._recovery import RecoveryReport, restore_entry
+from winnow.fs._set_aside import SetAsideEntries
 from winnow.fs.errors import FileSystemOperationError
 
 CleanupStep = Callable[[], object]
@@ -87,15 +88,36 @@ def drop_empty_directories(directories: Iterable[Path]) -> None:
             directory.rmdir()
 
 
-def commit_tombstones(*tombstones: Path | None) -> None:
-    """Delete staging tombstones after a successful commit.
+def commit_tombstones(
+    set_aside: SetAsideEntries,
+    *tombstones: Path | None,
+) -> None:
+    """Delete staging tombstones after a successful commit, wherever they are now.
 
     Args:
+        set_aside: Index that knows where each tombstone is.
         *tombstones: Tombstone paths to discard; ``None`` entries are skipped.
+
+    Raises:
+        OSError: When any of them could not be removed. Every one is attempted, and
+            the message names each that is left.
     """
+    problems: list[str] = []
     for tombstone in tombstones:
-        if tombstone is not None and path_exists(tombstone):
-            remove_path(tombstone)
+        if tombstone is None:
+            continue
+        try:
+            current = set_aside.locate(tombstone)
+        except OSError as error:
+            problems.append(str(error))
+            continue
+        try:
+            if current is not None:
+                remove_path(current)
+        except (OSError, shutil.Error) as error:
+            problems.append(f"could not remove {current}, which was set aside: {error}")
+    if problems:
+        raise OSError("; ".join(problems))
 
 
 def restore_tombstone(

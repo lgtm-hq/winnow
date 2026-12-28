@@ -41,7 +41,8 @@ def apply_delete(
     Args:
         path: Existing file, directory, or symlink to delete.
         backup_options: Backup configuration for the deleted path.
-        ledger: Record shared by all steps, which receives the backup.
+        ledger: Record shared by all steps, which receives the backup
+            and what is set aside.
 
     Returns:
         Applied operation with its log entry and lifecycle hooks.
@@ -68,6 +69,7 @@ def apply_delete(
             path,
             options=backup_options,
             created_directories=backup_directories,
+            leave_out=ledger.set_aside.leave_out,
         )
         if backup_path is not None:
             backups.append(backup_path)
@@ -89,6 +91,7 @@ def apply_delete(
         drop_empty_directories(backup_directories)
         raise failure from error
 
+    ledger.set_aside.add(tombstone)
     log = OperationLog(
         operation=FileOperation.DELETE,
         source=given,
@@ -103,7 +106,7 @@ def apply_delete(
             backups=backups,
             ledger=ledger,
         ),
-        commit=lambda: _txn._commit_tombstones(tombstone),
+        commit=lambda: _txn._commit_tombstones(ledger.set_aside, tombstone),
     )
 
 

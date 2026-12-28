@@ -13,7 +13,7 @@ from winnow.fs._cleanup import (
     restore_tombstone,
     run_cleanups,
 )
-from winnow.fs._compare import locate_entry
+from winnow.fs._compare import LeaveOut, locate_entry
 from winnow.fs._path_ops import (
     copy_path,
     missing_directories,
@@ -31,6 +31,7 @@ def create_backup(
     *,
     options: BackupOptions | None = None,
     created_directories: list[Path] | None = None,
+    leave_out: LeaveOut | None = None,
 ) -> Path | None:
     """Create a persistent backup of an existing filesystem path.
 
@@ -39,6 +40,7 @@ def create_backup(
         options: Backup behavior configuration.
         created_directories: Receives the default backup directory if this call
             creates it, so a caller that fails later can remove it again.
+        leave_out: Picks the entries beneath a directory that are not backed up.
 
     Returns:
         Path to the backup with parent links resolved, or ``None`` when backups
@@ -59,7 +61,7 @@ def create_backup(
     )
     staging_path = backup_directory / f".{backup_path.name}.{uuid4().hex}.partial"
     try:
-        copy_path(source=path, destination=staging_path)
+        copy_path(source=path, destination=staging_path, leave_out=leave_out)
         sync_path(staging_path)
         staging_path.replace(backup_path)
     except (OSError, shutil.Error) as error:
