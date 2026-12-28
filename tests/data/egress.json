@@ -1,6 +1,6 @@
 {
   "generated_by": "scripts/ci/egress_reference.py",
-  "commit": "0264c52ec2482138b16cc3238d5f42d280cb3b65",
+  "commit": "78ec905389d93b8f0140e724b392b1362bf1f535",
   "hosts": {
     "github-minimal": [
       "github.com:443",
