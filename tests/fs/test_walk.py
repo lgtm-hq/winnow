@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -15,6 +16,7 @@ from winnow.fs.walk import (
     WalkEvent,
     WalkEventKind,
     WalkPolicy,
+    WalkScope,
     is_always_skipped,
     is_excluded,
     walk_files,
@@ -142,7 +144,7 @@ def test_walk_files_follow_admits_links_and_visits_a_directory_once(
 
     yielded, events = _walk(tmp_path, WalkPolicy(symlink_policy=SymlinkPolicy.FOLLOW))
 
-    assert_that(yielded).is_equal_to(["file_link.txt", "d/f.txt"])
+    assert_that(yielded).is_equal_to(["d/f.txt", "file_link.txt"])
     assert_that(events).is_empty()
 
 
@@ -386,16 +388,20 @@ def test_walk_files_survives_a_link_to_an_ancestor(
 
 def test_walk_files_reports_a_queued_directory_that_stops_resolving(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A directory that loops after it was listed is unreadable; the walk goes on."""
     _touch(tmp_path / "a.txt")
     broken = tmp_path / "m"
-    _touch(broken / "inside.txt")
+    broken.mkdir()
     _touch(tmp_path / "z" / "after.txt")
-    _loop_on(monkeypatch, broken)
+    events: list[WalkEvent] = []
+    yielded: list[str] = []
 
-    yielded, events = _walk(tmp_path)
+    for entry in walk_files(tmp_path, policy=WalkPolicy(), on_event=events.append):
+        yielded.append(Path(entry.path).relative_to(tmp_path).as_posix())
+        if entry.name == "a.txt":
+            broken.rmdir()
+            broken.symlink_to(broken)
 
     assert_that(yielded).is_equal_to(["a.txt", "z/after.txt"])
     assert_that(events).is_length(1)
@@ -484,16 +490,16 @@ def test_walk_files_follow_judges_the_target_of_a_link(
 def test_walk_files_follow_judges_entries_below_a_linked_directory(
     tmp_path: Path,
 ) -> None:
-    """A pattern on the real path also applies when a link leads there."""
-    _touch(tmp_path / "z" / "private" / "x.jpg")
-    _touch(tmp_path / "z" / "keep.jpg")
-    (tmp_path / "a_link").symlink_to(tmp_path / "z")
+    """A pattern on the real path also applies when only a link leads there."""
+    _touch(tmp_path / ".z" / "private" / "x.jpg")
+    _touch(tmp_path / ".z" / "keep.jpg")
+    (tmp_path / "a_link").symlink_to(tmp_path / ".z")
 
-    yielded, events = _walk(tmp_path, _follow(exclude_patterns=("z/private",)))
+    yielded, events = _walk(tmp_path, _follow(exclude_patterns=(".z/private",)))
 
     assert_that(yielded).is_equal_to(["a_link/keep.jpg"])
     assert_that([(event.kind, event.path.name) for event in events]).is_equal_to(
-        [(WalkEventKind.EXCLUDED, "private")],
+        [(WalkEventKind.HIDDEN, ".z"), (WalkEventKind.EXCLUDED, "private")],
     )
 
 
@@ -583,8 +589,8 @@ def test_walk_files_recovers_when_the_type_check_of_an_alias_fails(
 ) -> None:
     """A failed ``is_dir`` loses nothing while ``stat`` still answers."""
     _touch(tmp_path / "real" / "f.txt")
-    _touch(tmp_path / "real" / "sub" / "g.txt")
-    (tmp_path / "a_dir").symlink_to(tmp_path / "real" / "sub")
+    _touch(tmp_path / ".sub" / "g.txt")
+    (tmp_path / "a_dir").symlink_to(tmp_path / ".sub")
     (tmp_path / "a_file").symlink_to(tmp_path / "real" / "f.txt")
     real_scandir = os.scandir
 
@@ -599,8 +605,8 @@ def test_walk_files_recovers_when_the_type_check_of_an_alias_fails(
 
     yielded, events = _walk(tmp_path, _follow())
 
-    assert_that(yielded).is_equal_to(["a_file", "a_dir/g.txt", "real/f.txt"])
-    assert_that(events).is_empty()
+    assert_that(yielded).is_equal_to(["real/f.txt", "a_dir/g.txt", "a_file"])
+    assert_that([event.path.name for event in events]).is_equal_to([".sub"])
 
 
 def test_walk_files_reports_an_unlistable_directory_once(
@@ -626,5 +632,144 @@ def test_walk_files_reports_an_unlistable_directory_once(
 
     assert_that(yielded).is_empty()
     assert_that([(event.kind, event.path) for event in events]).is_equal_to(
-        [(WalkEventKind.UNREADABLE_DIRECTORY, link)],
+        [(WalkEventKind.UNREADABLE_DIRECTORY, locked)],
     )
+
+
+# --- Real folders before links (#557) -----------------------------------------
+
+
+def test_walk_files_follow_visits_links_after_everything_real(tmp_path: Path) -> None:
+    """Links come last, in the order of their paths."""
+    _touch(tmp_path / "m" / "real.txt")
+    _touch(tmp_path / ".hidden" / "z.txt")
+    _touch(tmp_path / ".other" / "o.txt")
+    (tmp_path / "a_dir").symlink_to(tmp_path / ".hidden")
+    (tmp_path / "b_file").symlink_to(tmp_path / "m" / "real.txt")
+    (tmp_path / "c_dir").symlink_to(tmp_path / "m")
+    (tmp_path / ".hidden" / "a_nested").symlink_to(tmp_path / ".other")
+
+    yielded, _ = _walk(tmp_path, _follow())
+
+    assert_that(yielded).is_equal_to(
+        ["m/real.txt", "a_dir/z.txt", "a_dir/a_nested/o.txt", "b_file"],
+    )
+
+
+def test_walk_files_follow_passes_a_link_on_once_when_a_directory_is_reentered(
+    tmp_path: Path,
+) -> None:
+    """A link found again from closer to the root only leads further down."""
+    _touch(tmp_path / "real.txt")
+    _touch(tmp_path / ".far" / "f.txt")
+    deep = tmp_path / "m" / "n"
+    deep.mkdir(parents=True)
+    (deep / "file_link").symlink_to(tmp_path / "real.txt")
+    (deep / "dir_link").symlink_to(tmp_path / ".far")
+    (tmp_path / "z_link").symlink_to(deep)
+
+    yielded, _ = _walk(tmp_path, _follow(max_depth=2))
+
+    assert_that(yielded).is_equal_to(
+        ["real.txt", "m/n/file_link", "z_link/dir_link/f.txt"],
+    )
+
+
+def test_walk_scope_does_not_trust_a_folder_replaced_by_a_link(tmp_path: Path) -> None:
+    """A folder checked for one name is checked again for the next."""
+    root = tmp_path / "root"
+    folder = root / "sub"
+    _touch(folder / "a.txt")
+    _touch(tmp_path / "outside" / "b.txt")
+    scope = WalkScope(root, policy=WalkPolicy())
+    before = scope.locate(folder / "a.txt")
+    (folder / "a.txt").unlink()
+    folder.rmdir()
+    folder.symlink_to(tmp_path / "outside")
+
+    after = scope.locate(folder / "b.txt")
+
+    assert_that(before.refusal).is_none()
+    assert_that(after.linked).is_true()
+    assert_that(after.refusal).is_not_none()
+
+
+def test_walk_scope_locates_names_below_a_relative_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``winnow stats .`` judges names as an absolute root does."""
+    _touch(tmp_path / "sub" / "a.txt")
+    _touch(tmp_path / "b.txt")
+    (tmp_path / "link").symlink_to(tmp_path / "sub")
+    monkeypatch.chdir(tmp_path)
+    scope = WalkScope(Path(), policy=_follow())
+    base = tmp_path.resolve()
+
+    found = [
+        scope.locate(Path(name))
+        for name in ("b.txt", "b.txt", "sub/a.txt", "link/a.txt", ".")
+    ]
+
+    assert_that([(item.path, item.linked) for item in found]).is_equal_to(
+        [
+            (base / "b.txt", False),
+            (base / "b.txt", False),
+            (base / "sub" / "a.txt", False),
+            (base / "sub" / "a.txt", True),
+            (base, False),
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    ("root", "path"),
+    [("root", "other/a.txt"), ("root", "root/../other/a.txt"), (None, "other/a.txt")],
+    ids=["sibling", "parent-reference", "relative-root"],
+)
+def test_scope_refuses_a_path_not_built_from_its_root(
+    tmp_path: Path,
+    *,
+    root: str | None,
+    path: str,
+) -> None:
+    """A path that was not built from the root is a mistake of the caller."""
+    _touch(tmp_path / "root" / "a.txt")
+    _touch(tmp_path / "other" / "a.txt")
+    given = Path() if root is None else tmp_path / root
+    scope = WalkScope(given, policy=WalkPolicy())
+
+    with pytest.raises(ValueError, match="is not below"):
+        scope.locate(tmp_path / path)
+
+
+@pytest.mark.parametrize("junction", ["sub", "sub/deep"])
+def test_scope_resolves_names_below_a_windows_junction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    junction: str,
+) -> None:
+    """A junction is no symlink to Windows, but it redirects like one."""
+    name = _touch(tmp_path / "sub" / "deep" / "a.txt")
+    scope = WalkScope(tmp_path, policy=WalkPolicy())
+    real_lstat = os.lstat
+    resolved: list[Path] = []
+
+    def lstat(path: str | Path, **kwargs: Any) -> Any:
+        status = real_lstat(path, **kwargs)
+        if Path(path) != tmp_path / junction:
+            return status
+        return SimpleNamespace(st_mode=status.st_mode, st_reparse_tag=0xA0000003)
+
+    def resolve(path: Path, *, strict: bool = False) -> Path:
+        resolved.append(path)
+        return path
+
+    monkeypatch.setattr(os, "lstat", lstat)
+    monkeypatch.setattr(Path, "resolve", resolve)
+
+    scope.locate(tmp_path / "b.txt")
+    assert_that(resolved).is_empty()
+    scope.locate(name)
+    assert_that(resolved).contains(name)

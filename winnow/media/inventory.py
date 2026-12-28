@@ -210,6 +210,8 @@ class DirectoryStats:
             :data:`MAX_UNREADABLE_EXAMPLES` of those paths, the first in
             sorted order.
         skipped_by_reason: Entries the walk policy skipped, per reason.
+        refused_link_count: Those of them that are symlinks refused by
+            ``symlink_policy: error``; ``0`` under any other policy.
     """
 
     total_files: int
@@ -227,15 +229,21 @@ class DirectoryStats:
     unreadable_directory_count: int = 0
     unreadable_directory_examples: tuple[Path, ...] = ()
     skipped_by_reason: Mapping[WalkEventKind, int] = field(default_factory=dict)
+    refused_link_count: int = 0
 
     @property
     def complete(self) -> bool:
         """Whether every admitted entry was read.
 
         Returns:
-            ``False`` when any file or directory could not be read.
+            ``False`` when any file or directory could not be read, or a
+            symlink was refused as an error.
         """
-        return self.unreadable_count == 0 and self.unreadable_directory_count == 0
+        return not (
+            self.unreadable_count
+            or self.unreadable_directory_count
+            or self.refused_link_count
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -276,7 +284,8 @@ class InventoryEntry:
         modified: Its modification time (UTC).
         media_type: Media type, or ``None`` when unknown.
         detection: The content detection result; ``None`` when classified by
-            extension only.
+            extension only, and under ``FOLLOW`` for a file without a type,
+            which is held until the walk ends.
     """
 
     path: Path
@@ -621,32 +630,45 @@ def _classify(
 
 
 @dataclass(slots=True)
+class _Counted:
+    """The name a file is counted or held under, kept until the walk ends.
+
+    Args:
+        path: The name.
+        opened: State of the file when it was read.
+        reported: Whether a change of the file has been reported.
+    """
+
+    path: Path
+    opened: _FileState
+    reported: bool = False
+
+
+@dataclass(slots=True)
 class _Pending:
     """An untyped file held until the walk ends.
 
     Args:
         first: The first name's entry, the one counted if no name types it.
-        opened: State of the file when that entry was read.
         others: Later untyped names for the same file.
     """
 
     first: InventoryEntry
-    opened: _FileState
     others: list[Path] = field(default_factory=list)
 
 
 class _FollowClaims:
     """Pick one name per file under ``FOLLOW``, by Discovery's rule.
 
-    A file is keyed on its location, as in Discovery, so two hard links are
-    two files. A name whose type is known claims its file; every later name
-    for the file is a duplicate. A name with no type never claims: the first
-    untyped name of a file is held until the walk ends and counted only when
-    no name for the file gave a type. The other names are duplicates, unless
-    the file changed since it was read: such a name is reported unreadable, so
-    totals taken from the old file are never called complete. A name counted
-    through a link is checked once more when the walk ends, because no later
-    name need lead to its file by then.
+    A file is keyed on its location, as in Discovery, so two hard links are two files. A
+    name whose type is known claims its file; every later name for the file is a
+    duplicate. A name with no type never claims: the first untyped name of a file is
+    held until the walk ends and counted only when no name for the file gave a type. The
+    other names are duplicates, unless the file changed since it was read: such a name
+    is reported unreadable, so totals taken from the old file are never called complete.
+    When the walk ends every counted name is checked once more: it must still lead to
+    its file, and the file must be as it was. Until then a path and a state are kept per
+    file, never a detection result.
 
     Args:
         reader: Judges where a name leads.
@@ -656,11 +678,9 @@ class _FollowClaims:
     def __init__(self, reader: _Reader, report: Callable[[WalkEvent], None]) -> None:
         self._reader = reader
         self._report = report
-        self._claimed: dict[Path, _FileState] = {}
+        self._counted: dict[Path, _Counted] = {}
+        # The files of those that no name gave a type so far.
         self._pending: dict[Path, _Pending] = {}
-        # The counted or held name of each file read through a link, until a
-        # change of that file has been reported.
-        self._linked: dict[Path, _Classified] = {}
 
     def already_claimed(self, path: Path, location: Location) -> bool:
         """Report, and skip, a name whose target is already counted.
@@ -677,15 +697,16 @@ class _FollowClaims:
         Returns:
             ``True`` when the name was reported and must not be read.
         """
-        counted = self._claimed.get(location.path)
-        if counted is None:
+        counted = self._counted.get(location.path)
+        if counted is None or location.path in self._pending:
             return False
         try:
             current = _FileState.from_stat(os.stat(location.path))
         except OSError as exc:
-            self._changed(path, location.path, _error_text(exc))
+            self._changed(path, counted, _error_text(exc))
             return True
-        self._repeated(path, location.path, unchanged=current == counted)
+        if self._still_as(counted, path, current):
+            self._duplicate(path)
         return True
 
     def offer(self, classified: _Classified) -> Iterator[InventoryEntry]:
@@ -699,28 +720,22 @@ class _FollowClaims:
         """
         entry = classified.entry
         target = classified.location.path
-        counted = self._claimed.get(target)
-        if counted is not None:
-            self._repeated(
-                entry.path,
-                target,
-                unchanged=classified.opened == counted,
-            )
-            return
+        counted = self._counted.get(target)
         held = self._pending.get(target)
-        if entry.media_type is None and held is not None:
-            if classified.opened == held.opened:
-                held.others.append(entry.path)
-            else:
-                self._changed(entry.path, target, FILE_CHANGED)
+        if counted is not None and (held is None or entry.media_type is None):
+            if self._still_as(counted, entry.path, classified.opened):
+                if held is None:
+                    self._duplicate(entry.path)
+                else:
+                    held.others.append(entry.path)
             return
-        self._linked.pop(target, None)
-        if classified.location.linked:
-            self._linked[target] = classified
+        self._counted[target] = _Counted(
+            path=entry.path,
+            opened=classified.opened,
+        )
         if entry.media_type is None:
-            self._pending[target] = _Pending(entry, opened=classified.opened)
+            self._pending[target] = _Pending(replace(entry, detection=None))
             return
-        self._claimed[target] = classified.opened
         if held is not None:
             del self._pending[target]
             for loser in (held.first.path, *held.others):
@@ -728,7 +743,7 @@ class _FollowClaims:
         yield entry
 
     def finish(self) -> Iterator[InventoryEntry]:
-        """Yield one untyped name per unclaimed file, then recheck linked names.
+        """Yield one untyped name per unclaimed file, then recheck every name.
 
         Yields:
             The first untyped name of each file no typed name claimed, in walk
@@ -739,30 +754,31 @@ class _FollowClaims:
                 self._duplicate(loser)
             yield held.first
         self._pending.clear()
-        for target, counted in self._linked.items():
-            self._recheck(target, counted)
-        self._linked.clear()
+        for target, counted in self._counted.items():
+            if not counted.reported:
+                self._recheck(target, counted)
+        self._counted.clear()
 
-    def _recheck(self, target: Path, counted: _Classified) -> None:
+    def _recheck(self, target: Path, counted: _Counted) -> None:
         """Report a counted name that no longer leads to the file it counted.
 
         Args:
             target: Location of the file.
-            counted: The name's result.
+            counted: The name, and the file's state when it was read.
         """
-        path = counted.entry.path
-        location = self._reader.locate(path)
+        location = self._reader.locate(counted.path)
         if location is None:
             return
-        try:
-            current = _FileState.from_stat(os.stat(location.path))
-        except OSError as exc:
-            self._unreadable(path, _error_text(exc))
-            return
         if location.path != target:
-            self._unreadable(path, LINK_CHANGED)
-        elif current != counted.opened:
-            self._unreadable(path, FILE_CHANGED)
+            self._unreadable(counted.path, LINK_CHANGED)
+            return
+        try:
+            current = _FileState.from_stat(os.stat(target))
+        except OSError as exc:
+            self._unreadable(counted.path, _error_text(exc))
+            return
+        if current != counted.opened:
+            self._unreadable(counted.path, FILE_CHANGED)
 
     def _unreadable(self, path: Path, message: str) -> None:
         """Report a name whose file is not the one counted.
@@ -773,29 +789,32 @@ class _FollowClaims:
         """
         self._report(_event(WalkEventKind.UNREADABLE_ENTRY, path, message))
 
-    def _changed(self, path: Path, target: Path, message: str) -> None:
+    def _changed(self, path: Path, counted: _Counted, message: str) -> None:
         """Report a change of a counted or held file, once.
 
         Args:
             path: The name that showed it.
-            target: Location of the file; its final check is dropped.
+            counted: The file's record; its final check is dropped.
             message: Why.
         """
-        self._linked.pop(target, None)
+        counted.reported = True
         self._unreadable(path, message)
 
-    def _repeated(self, path: Path, target: Path, *, unchanged: bool) -> None:
-        """Report another name for a counted file.
+    def _still_as(self, counted: _Counted, path: Path, state: _FileState) -> bool:
+        """Compare a file with its record when another name leads to it.
 
         Args:
-            path: The name.
-            target: Location of the file.
-            unchanged: Whether the file is as it was when it was counted.
+            counted: The file's record.
+            path: The other name; reported when the file changed.
+            state: The file's state now.
+
+        Returns:
+            Whether the file is as it was when it was counted or held.
         """
-        if unchanged:
-            self._duplicate(path)
-        else:
-            self._changed(path, target, FILE_CHANGED)
+        if state == counted.opened:
+            return True
+        self._changed(path, counted, FILE_CHANGED)
+        return False
 
     def _duplicate(self, path: Path) -> None:
         """Report a name that does not count.
@@ -825,14 +844,13 @@ def iter_inventory(
     So is a file that changes during both attempts to read it, and a name that
     leads out of the root, or to another file, once it has been read.
 
-    Under ``FOLLOW``, a file (one resolved path) reached under several names
-    counts once, under the first name that gives it a media type (Discovery's
-    rule); a name whose target is already counted is not read again. A name
-    whose file changed after it was read under an earlier name is reported
-    unreadable. So is, after the walk, a counted name that was reached through
-    a link and no longer leads to the file it counted; its entry was yielded
-    already. Files with no type under any name are yielded after the walk, in
-    walk order.
+    Under ``FOLLOW``, a file (one resolved path) reached under several names counts
+    once, under the first name that gives it a media type (Discovery's rule); a name
+    whose target is already counted is not read again. A name whose file changed after
+    it was read under an earlier name is reported unreadable. So is, after the walk, a
+    counted name that no longer leads to the file it counted, or whose file changed; its
+    entry was yielded already. Files with no type under any name are yielded after the
+    walk, in walk order.
 
     Args:
         directory: Directory to walk.
@@ -902,9 +920,14 @@ class _Examples:
 
 
 class _Tally:
-    """Running totals for :func:`collect_directory_stats`."""
+    """Running totals for :func:`collect_directory_stats`.
 
-    def __init__(self) -> None:
+    Args:
+        links_are_errors: Whether a refused symlink is an error, not a skip.
+    """
+
+    def __init__(self, *, links_are_errors: bool = False) -> None:
+        self._links_are_errors = links_are_errors
         self.counts: dict[MediaType, int] = defaultdict(int)
         self.by_name: dict[MediaType, int] = defaultdict(int)
         self.total_files = 0
@@ -983,6 +1006,11 @@ class _Tally:
             unreadable_directory_count=self.unreadable_directories.count,
             unreadable_directory_examples=tuple(self.unreadable_directories.paths),
             skipped_by_reason=dict(self.skipped),
+            refused_link_count=(
+                self.skipped.get(WalkEventKind.SYMLINK, 0)
+                if self._links_are_errors
+                else 0
+            ),
         )
 
 
@@ -1010,7 +1038,11 @@ def collect_directory_stats(
         Aggregate counts, total size, modification-time span, extension
         checks, skips and read errors. Timestamps are expressed in UTC.
     """
-    tally = _Tally()
+    tally = _Tally(
+        links_are_errors=(
+            policy is not None and policy.symlink_policy is SymlinkPolicy.ERROR
+        ),
+    )
     for entry in iter_inventory(
         directory,
         recursive=recursive,

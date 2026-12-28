@@ -103,9 +103,12 @@ def _skipped(directory_stats: DirectoryStats) -> str:
     total = sum(by_reason.values())
     if total == 0:
         return "0"
+    labels = dict(_SKIP_LABELS)
+    if directory_stats.refused_link_count:
+        labels[WalkEventKind.SYMLINK] = "symlink refused by symlink_policy: error"
     parts = [
         f"{by_reason[kind]} {label}"
-        for kind, label in _SKIP_LABELS.items()
+        for kind, label in labels.items()
         if by_reason.get(kind)
     ]
     return f"{total} ({', '.join(parts)})"
@@ -122,10 +125,15 @@ def _coverage(directory_stats: DirectoryStats) -> str:
     """
     if directory_stats.complete:
         return "complete"
-    return (
-        "incomplete: contents of unreadable directories are not counted, "
-        "unreadable files are not in the totals"
-    )
+    reasons: list[str] = []
+    if directory_stats.unreadable_count or directory_stats.unreadable_directory_count:
+        reasons.append(
+            "contents of unreadable directories are not counted, "
+            "unreadable files are not in the totals",
+        )
+    if directory_stats.refused_link_count:
+        reasons.append("what refused symlinks lead to was not checked")
+    return f"incomplete: {'; '.join(reasons)}"
 
 
 def build_stats_table(directory: Path, directory_stats: DirectoryStats) -> Table:

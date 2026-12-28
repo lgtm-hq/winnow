@@ -131,7 +131,7 @@ class _Walk:
             if not stat.S_ISREG(st.st_mode):
                 return
             media = _build_media_file(path, st=st, scope=self._scope)
-            if media is None or self._already_seen(entry=entry, resolved=media.path):
+            if media is None or self._already_seen(path=path, resolved=media.path):
                 return
         except OSError as exc:
             self._issue(message=exc.strerror or str(exc), path=path)
@@ -143,18 +143,17 @@ class _Walk:
         if self._accepted % _PROGRESS_INTERVAL == 0:
             self._progress()
 
-    def _already_seen(self, *, entry: os.DirEntry[str], resolved: Path) -> bool:
-        """Report whether ``entry`` resolves to a file inventoried earlier.
+    def _already_seen(self, *, path: Path, resolved: Path) -> bool:
+        """Report whether ``path`` resolves to a file inventoried earlier.
 
         Only meaningful under ``FOLLOW``; other policies never pass a symlink
         to :meth:`_collect`, so resolved paths are not tracked for them. Two
-        entries can only share a resolved path through a symlink, so the issue
-        is recorded against whichever of the two entries is the link: the walk
-        visits files in name order and a link may sort before its target.
+        names can only share a resolved path through a symlink, and the walk
+        visits links last, so the issue is recorded against the later name.
 
         Args:
-            entry: Directory entry under consideration.
-            resolved: Resolved path of ``entry``.
+            path: Name under consideration.
+            resolved: Where it leads.
 
         Returns:
             ``True`` when the file was already inventoried and an issue has
@@ -165,11 +164,9 @@ class _Walk:
         existing = self._seen.get(resolved)
         if existing is None:
             return False
-        path = Path(entry.path)
-        link, target = (path, existing) if entry.is_symlink() else (existing, path)
         self._issue(
-            message=f"symlink target already inventoried as {target}",
-            path=link,
+            message=f"symlink target already inventoried as {existing}",
+            path=path,
         )
         return True
 
