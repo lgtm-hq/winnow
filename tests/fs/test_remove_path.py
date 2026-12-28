@@ -426,32 +426,78 @@ def test_replaced_inner_folder_is_kept_and_reported(
     assert_that((album / "sub").is_dir()).is_true()
 
 
+def test_file_in_the_place_of_a_listed_folder_is_kept(
+    album: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A file that takes the name of a listed folder was not listed itself."""
+    original = os.lstat
+
+    def replace_then_lstat(
+        path: str | Path,
+        *,
+        dir_fd: int | None = None,
+    ) -> os.stat_result:
+        """Put a file in the place of the inner folder before it is inspected."""
+        if os.path.basename(path) == "sub" and (album / "sub").is_dir():
+            (album / "sub").rename(album.with_name("moved"))
+            (album / "sub").write_bytes(LATE)
+        return original(path, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "lstat", replace_then_lstat)
+    with pytest.raises(NotADirectoryError):
+        remove_path(album)
+    monkeypatch.undo()
+
+    assert_that((album / "sub").read_bytes()).is_equal_to(LATE)
+
+
+def test_folder_in_the_place_of_a_listed_file_is_kept(
+    album: Path,
+    outside: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A folder that takes the name of a listed file is not entered."""
+    original = os.unlink
+
+    def replace_then_unlink(entry: str, *, dir_fd: int | None = None) -> None:
+        """Put a folder in the place of a file before that is deleted."""
+        if os.path.basename(entry) == "a.jpg" and outside.exists():
+            (album / "a.jpg").rename(album.with_name("moved"))
+            outside.rename(album / "a.jpg")
+        original(entry, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "unlink", replace_then_unlink)
+    with pytest.raises(OSError):
+        remove_by_descriptor(album)
+
+    assert_that(_names(album / "a.jpg")).is_equal_to(OUTSIDE)
+
+
 @pytest.mark.parametrize("moment", ["listed", "inspected"])
-def test_entries_that_vanish_are_passed_over(
+def test_folder_that_vanishes_is_passed_over(
     album: Path,
     monkeypatch: pytest.MonkeyPatch,
     moment: str,
 ) -> None:
-    """A file and a folder that go away before they are deleted are no error.
+    """A listed folder that goes away before it is entered is no error.
 
     Args:
         album: Folder to remove.
         monkeypatch: Pytest patching fixture.
-        moment: What was last done with an entry when it goes away.
+        moment: What was last done with the folder when it goes away.
     """
     original = os.lstat
 
     def lstat(path: str, *, dir_fd: int | None = None) -> os.stat_result:
-        """Delete each entry of the outer folder around its inspection."""
+        """Delete the inner folder around its inspection."""
         entry = album / path
         info = original(path, dir_fd=dir_fd) if moment == "inspected" else None
-        if entry.parent == album:
-            shutil.rmtree(entry) if entry.is_dir() else entry.unlink()
+        if entry == album / "sub" and entry.exists():
+            _remove_small_folder(entry)
         return info or original(path, dir_fd=dir_fd)
 
     monkeypatch.setattr(os, "lstat", lstat)
-    # The standard removal looks entries up as well, and must not call the stand-in.
-    monkeypatch.setattr(shutil, "rmtree", _remove_small_folder)
     remove_path(album)
     monkeypatch.undo()
 
