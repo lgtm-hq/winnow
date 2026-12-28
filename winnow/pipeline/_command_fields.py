@@ -72,9 +72,12 @@ def decode_str(value: object) -> str:
 
 
 def decode_path(value: object) -> Path:
-    """Return the path named by a non-empty JSON string.
+    """Return the path named by a JSON string.
 
     A relative path stays relative, as it was recorded; it is not resolved.
+    Records hold paths as :class:`~pathlib.Path` spells them. Any other
+    spelling is refused, because reading it could name another file:
+    ``Path("photo.jpg/.")`` is ``photo.jpg``.
 
     Args:
         value: Decoded JSON value.
@@ -83,12 +86,16 @@ def decode_path(value: object) -> Path:
         The path.
 
     Raises:
-        ValueError: When the value is not a string or cannot name a file.
+        ValueError: When the value is not a string, cannot name a file, or is
+            not spelled as a recorded path.
     """
     text = _decode_filename_text(value)
     if not text:
         raise ValueError("expected a non-empty path")
-    return Path(text)
+    path = Path(text)
+    if str(path) != text:
+        raise ValueError(f"expected a path spelled '{path}'")
+    return path
 
 
 def decode_backup(value: object) -> bool | BackupOptions:
@@ -158,14 +165,6 @@ def _decode_directory(value: object) -> Path | None:
     return None if value is None else decode_path(value)
 
 
-def _decode_suffix(value: object) -> str:
-    """Return a backup suffix, which must stay within one file name."""
-    text = _decode_filename_text(value)
-    if os.sep in text or (os.altsep and os.altsep in text):
-        raise ValueError("expected a suffix without path separators")
-    return text
-
-
 def _decode_filename_text(value: object) -> str:
     """Return a string that the operating system accepts in a file name."""
     text = decode_str(value)
@@ -185,7 +184,7 @@ def _expected(wanted: str, value: object) -> str:
 _BACKUP_DECODERS: Mapping[str, Decoder] = {
     "enabled": decode_bool,
     "directory": _decode_directory,
-    "suffix": _decode_suffix,
+    "suffix": _decode_filename_text,
 }
 
 

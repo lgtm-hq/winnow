@@ -140,7 +140,7 @@ class Command(ABC):
         return payload
 
     @staticmethod
-    def from_dict(data: dict[str, object]) -> Command:
+    def from_dict(data: Mapping[str, object]) -> Command:
         """Reconstruct a command from its serialized representation.
 
         Decoding is strict and touches no files. Two forms are readable, both
@@ -173,8 +173,9 @@ class Command(ABC):
             )
         name = data.get("command")
         if not isinstance(name, str):
+            problem = "has an invalid" if "command" in data else "is missing a"
             raise PipelineError(
-                "serialized command is missing a 'command' type",
+                f"serialized command {problem} 'command' type",
                 operation="pipeline.command.from_dict",
                 details={"data": dict(data)},
             )

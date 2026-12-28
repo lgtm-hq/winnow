@@ -346,6 +346,14 @@ def test_from_dict_missing_command_type_raises() -> None:
     assert_that(str(excinfo.value)).contains("missing a 'command' type")
 
 
+def test_from_dict_names_an_invalid_command_type() -> None:
+    """A command type that is not text is reported as such, not as missing."""
+    with pytest.raises(PipelineError) as excinfo:
+        Command.from_dict({"command": False})
+
+    assert_that(str(excinfo.value)).contains("invalid 'command' type")
+
+
 def test_from_dict_unknown_command_type_raises() -> None:
     """Deserializing an unknown command type raises PipelineError."""
     with pytest.raises(PipelineError) as excinfo:
@@ -393,12 +401,17 @@ def test_from_dict_missing_required_field_raises() -> None:
             ),
         ),
         (
+            '{"backup": {"directory": null, "enabled": true, "suffix": ".bak/"}, '
+            '"command": "delete_file", "path": "../a", "schema": 1}',
+            DeleteFile(path=Path("../a"), backup=BackupOptions(suffix=".bak/")),
+        ),
+        (
             '{"command": "create_directory", "exist_ok": true, "parents": false, '
             '"path": "/out/d", "schema": 1}',
             CreateDirectory(path=Path("/out/d"), parents=False, exist_ok=True),
         ),
     ],
-    ids=["move", "copy", "delete", "create_directory"],
+    ids=["move", "copy", "delete", "suffix_with_separator", "create_directory"],
 )
 def test_from_dict_reads_records_written_by_released_versions(
     logged: str,
@@ -428,7 +441,20 @@ _VALID_FIELDS: dict[str, dict[str, object]] = {
     "create_directory": {"path": "d", "parents": True, "exist_ok": False},
 }
 _NOT_BOOLEANS: tuple[object, ...] = ("false", "true", "", 0, 1, 1.0, None, [], {})
-_NOT_PATHS: tuple[object, ...] = ("", "a\0b", "\ud800", 1, True, None, ["a"], {})
+_NOT_PATHS: tuple[object, ...] = (
+    "",
+    "a/.",
+    "a/",
+    "./a",
+    "a//b",
+    "a\0b",
+    "\ud800",
+    1,
+    True,
+    None,
+    ["a"],
+    {},
+)
 _NOT_BACKUPS: tuple[object, ...] = (
     "false",
     0,
@@ -444,7 +470,7 @@ _NOT_BACKUPS: tuple[object, ...] = (
     {"suffix": None},
     {"suffix": 5},
     {"suffix": "\0"},
-    {"suffix": "/../a"},
+    {"directory": "bak/."},
     {"enabled": True, "dir": "bak"},
 )
 _MALFORMED_FIELDS = [
