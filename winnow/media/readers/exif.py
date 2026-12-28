@@ -382,6 +382,8 @@ class _Tags:
     ) -> list[object]:
         """Return a tag's values, equal copies once.
 
+        Text that only looks like a stored number is a different value.
+
         Args:
             tag: The tag.
             block: Only the copies in this block; all when ``None``.
@@ -390,10 +392,11 @@ class _Tags:
         Returns:
             The different values, in file order; more than one conflict.
         """
-        found: dict[str, object] = {}
+        found: dict[tuple[bool, str], object] = {}
         for copy in self.copies(tag):
             if block in (None, copy.block) and directory in (None, copy.directory):
-                found.setdefault(_raw(copy.value), copy.value)
+                key = isinstance(copy.value, str), _raw(copy.value)
+                found.setdefault(key, copy.value)
         return list(found.values())
 
     def companion(self, date: _Tag, copy: _Copy, tag: _Tag) -> object | None:

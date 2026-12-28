@@ -867,6 +867,45 @@ def test_scan_chunks_bounds_compressed_profiles() -> None:
     assert_that(problems[0]).contains("exceeds the read budget")
 
 
+@pytest.mark.parametrize("missing", [1, 4])
+def test_scan_chunks_reports_a_profile_cut_inside_its_stream(missing: int) -> None:
+    """A compressed profile without its final check is damage, not a value."""
+    text = b"\nexif\n%8d\n%s\n" % (len(_EXIF), _EXIF.hex().encode())
+    whole, cut = (
+        _png((b"zTXt", _PROFILE_KEY + b"\0" + stream), (b"IEND", b""))
+        for stream in (zlib.compress(text), zlib.compress(text)[:-missing])
+    )
+
+    assert_that(scan_chunks(io.BytesIO(whole))).is_equal_to(((_EXIF,), ()))
+    found, problems = scan_chunks(io.BytesIO(cut))
+
+    assert_that(found).is_empty()
+    assert_that(problems).is_length(1)
+    assert_that(problems[0]).contains("ends before its compressed data does")
+
+
+def test_scan_chunks_reads_a_keyword_inside_its_own_chunk() -> None:
+    """A short text chunk is no profile, whatever the bytes after it say."""
+    data = _png((b"tEXt", b"Raw "), (b"IEND", b""))
+    at = data.index(b"Raw ") + 4
+    data = data[:at] + _PROFILE_KEY[4:] + data[at:]
+
+    _, problems = scan_chunks(io.BytesIO(data))
+
+    assert_that([p for p in problems if "profile" in p]).is_empty()
+
+
+def test_scan_chunks_charges_a_rejected_profile() -> None:
+    """Inflating a profile that is then refused still uses up the budget."""
+    bomb = _PROFILE_KEY + b"\0" + zlib.compress(b"\n" * (SCAN_BUDGET + 1))
+    data = _png((b"zTXt", bomb), (b"eXIf", _EXIF), (b"IEND", b""))
+
+    found, problems = scan_chunks(io.BytesIO(data))
+
+    assert_that(found).is_empty()
+    assert_that(problems[-1]).contains(f"stopped after {SCAN_BUDGET} bytes")
+
+
 def test_scan_chunks_says_when_the_byte_budget_ends() -> None:
     """EXIF chunks past the byte budget are reported, not read as absent."""
     large = (b"eXIf", b"x" * (SCAN_BUDGET - 1000))
@@ -904,8 +943,23 @@ def test_scan_jpeg_read_ahead_does_not_exceed_the_budget() -> None:
             (_EXIF.ljust(65533, b"a"), _EXIF + b"b"),
             (_EXIF.ljust(65533, b"a"), _EXIF + b"b"),
         ),
+        (
+            (_EXIF.ljust(65533, b"a"), b"Exif\0\0" + _EXIF),
+            (_EXIF.ljust(65533, b"a"), b"Exif\0\0" + _EXIF),
+        ),
+        (
+            (_EXIF.ljust(65532, b"a"), b"Exif\0\0aII*\0rest"),
+            (_EXIF.ljust(65533, b"a") + b"II*\0rest",),
+        ),
     ],
-    ids=["two_blocks", "continued", "not_full", "full_then_new"],
+    ids=[
+        "two_blocks",
+        "continued",
+        "not_full",
+        "full_then_new",
+        "full_then_doubled_header",
+        "one_byte_short",
+    ],
 )
 def test_join_exif_continues_only_a_full_segment(
     segments: tuple[bytes, ...],

@@ -68,6 +68,7 @@ _EOI: Final[int] = 0xD9
 _STANDALONE: Final[frozenset[int]] = frozenset({0x01, *range(0xD0, 0xD8)})
 _EXIF_HEADER: Final[bytes] = b"Exif\x00\x00"
 _FULL_SEGMENT: Final[int] = 0xFFFF - 2
+_TRAILER_BYTES: Final[int] = 4096
 _TIFF_HEADERS: Final[tuple[bytes, bytes]] = (b"II*\x00", b"MM\x00*")
 _PHOTOSHOP_HEADER: Final[bytes] = b"Photoshop 3.0\x00"
 _RESOURCE_SIGNATURE: Final[bytes] = b"8BIM"
@@ -415,8 +416,9 @@ class _JpegScan:
 def join_exif(segments: Sequence[bytes]) -> tuple[bytes, ...]:
     """Turn a JPEG's EXIF ``APP1`` payloads into EXIF blocks.
 
-    A block too long for one segment fills it and goes on in the next, which
-    then has no TIFF header of its own. Any other segment is its own block.
+    A block too long for one segment fills it, or all but its last byte as
+    ExifTool may, and goes on in the next, which then has no header of its own.
+    Any other segment is its own block.
 
     Args:
         segments: The payloads, ``Exif\\0\\0`` header included, in file order.
@@ -428,11 +430,11 @@ def join_exif(segments: Sequence[bytes]) -> tuple[bytes, ...]:
     full = False
     for segment in segments:
         body = segment[len(_EXIF_HEADER) :]
-        if full and not body.startswith(_TIFF_HEADERS):
+        if full and not body.startswith((_EXIF_HEADER, *_TIFF_HEADERS)):
             blocks[-1].append(body)
         else:
             blocks.append([segment])
-        full = len(segment) == _FULL_SEGMENT
+        full = len(segment) >= _FULL_SEGMENT - 1
     return tuple(b"".join(block) for block in blocks)
 
 
@@ -738,7 +740,7 @@ class _ChunkScan:
             )
         elif self.offset < declared:
             self.problems.append("the last chunk does not fit the RIFF length")
-        elif self.reader.read_at(declared + (declared & 1), 8).strip(b"\0"):
+        elif self.reader.read_at(declared, _TRAILER_BYTES).strip(b"\0"):
             self.problems.append("data after the declared RIFF length was not read")
 
     def _held(self, skip: int) -> int:
@@ -762,7 +764,7 @@ class _ChunkScan:
         Returns:
             Whether it holds EXIF.
         """
-        profile = self.png and kind in _PNG_TEXT and self._is_profile()
+        profile = self.png and kind in _PNG_TEXT and self._is_profile(size)
         if not profile and kind != (b"eXIf" if self.png else b"EXIF"):
             return False
         name = "EXIF profile text" if profile else "EXIF chunk"
@@ -780,13 +782,16 @@ class _ChunkScan:
             self._add_profile(kind, data[len(_PROFILE_KEY) :])
         return True
 
-    def _is_profile(self) -> bool:
+    def _is_profile(self, size: int) -> bool:
         """Tell whether the current text chunk is an EXIF profile.
+
+        Args:
+            size: Its declared size.
 
         Returns:
             Whether its keyword says so.
         """
-        size = min(len(_PROFILE_KEY), self._held(8))
+        size = min(len(_PROFILE_KEY), size, self._held(8))
         return self.reader.read_at(self.offset + 8, size) == _PROFILE_KEY
 
     def _is_intact(self, kind: bytes, data: bytes, name: str) -> bool:
@@ -832,8 +837,8 @@ class _ChunkScan:
             The text.
 
         Raises:
-            ValueError: If the chunk's fields are cut short or its text is
-                longer than the budget.
+            ValueError: If the chunk's fields or compressed data are cut short,
+                or its text is longer than the budget.
         """
         compressed = kind == b"zTXt"
         if kind == b"iTXt":
@@ -845,10 +850,14 @@ class _ChunkScan:
             data = data[1:]
         if not compressed:
             return data
-        text = zlib.decompressobj().decompress(data, self.reader.left + 1)
+        stream = zlib.decompressobj()
+        text = stream.decompress(data, self.reader.left + 1)
         if len(text) > self.reader.left:
+            self.reader.left = 0
             raise ValueError("its text exceeds the read budget")
         self.reader.left -= len(text)
+        if not stream.eof:
+            raise ValueError("it ends before its compressed data does")
         return text
 
 

@@ -1730,6 +1730,32 @@ def test_exif_reader_keeps_conflicting_copies_of_a_tag(
         assert_that(messages[0]).contains("DateTimeOriginal has 2 different values")
 
 
+def test_exif_reader_text_and_numbers_that_look_alike_conflict(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A GPS time and a text copy that prints the same are different values."""
+    text = "9/1 10/1 11/1"
+    path = _write_tiff(
+        tmp_path / "a.tiff",
+        _exif(
+            gps={
+                0x0007: tuple(_rational(part, 1) for part in (9, 10, 11)),
+                0x0008: text,
+                0x001D: "2019:07:04",
+            },
+        ),
+    )
+    _retagged(path, 0x0008, 0x0007, len(text) + 1)
+
+    for evidence in _both_paths(path, monkeypatch):
+        combined = _at(_own(evidence), "GPS:GPSDateStamp+GPSTimeStamp#0")
+        assert_that(combined.status).is_not_equal_to(ParseStatus.OK)
+        messages = [i.message for i in evidence.issues if i.reader == "exif"]
+        assert_that(messages).is_length(1)
+        assert_that(messages[0]).contains("GPSTimeStamp has 2 different values")
+
+
 def test_exif_reader_applies_no_conflicting_offset(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1914,7 +1940,8 @@ def _dated_block(text: str = "2019:07:04 10:10:10") -> bytes:
     Returns:
         The structure, without an ``Exif`` header.
     """
-    return _exif(exif_ifd={0x9003: text}).tobytes()[6:]
+    block: bytes = _exif(exif_ifd={0x9003: text}).tobytes()[6:]
+    return block
 
 
 def _read_quietly(path: Path) -> tuple[list[tuple[str, str | None]], list[str]]:
@@ -2140,13 +2167,17 @@ def test_exif_reader_reports_a_webp_cut_near_its_exif(
     assert_that(_issues(evidence)).contains("Image chunks")
 
 
-def test_exif_reader_ignores_webp_data_after_the_riff_length(tmp_path: Path) -> None:
+@pytest.mark.parametrize("padding", [0, 8, 1000])
+def test_exif_reader_ignores_webp_data_after_the_riff_length(
+    tmp_path: Path,
+    padding: int,
+) -> None:
     """An EXIF chunk after the declared RIFF length is no evidence, reported."""
     path = tmp_path / "a.webp"
     Image.new("RGB", (8, 8)).save(path, format="WEBP")
     block = _dated_block()
     late = b"EXIF" + struct.pack("<I", len(block)) + block
-    path.write_bytes(path.read_bytes() + late)
+    path.write_bytes(path.read_bytes() + bytes(padding) + late)
 
     found, messages = _read_quietly(path)
 
