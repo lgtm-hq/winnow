@@ -5,6 +5,7 @@ from __future__ import annotations
 import random
 from itertools import combinations, permutations
 from pathlib import Path
+from typing import Any
 
 import pytest
 from assertpy import assert_that
@@ -17,7 +18,7 @@ from winnow.dedup.finder import (
     find_duplicates,
 )
 from winnow.exceptions import DuplicateError, HashError
-from winnow.hash import PerceptualHash
+from winnow.hash import PerceptualHash, decode_digest
 from winnow.models.config import WinnowConfig
 from winnow.models.duplicates import DuplicateGroup
 from winnow.models.enums import HashAlgorithm
@@ -377,6 +378,18 @@ def test_find_duplicates_forwards_assume_algorithm() -> None:
         [_image("a", f"phash:8:{_ONES}"), _image("b", _ONES)],
         threshold=0,
         assume_algorithm=HashAlgorithm.PHASH,
+    )
+
+    assert_that(_grouped_names(groups)).is_equal_to([["a", "b"]])
+
+
+def test_assume_algorithm_accepts_the_name_of_a_decoded_digest() -> None:
+    """The plain name in ``DecodedDigest.algorithm`` works like the enum member."""
+    name: Any = decode_digest(f"phash:8:{_ONES}").algorithm
+
+    groups = find_duplicates(
+        [_image("a", f"phash:8:{_ONES}"), _image("b", _ONES)],
+        assume_algorithm=name,
     )
 
     assert_that(_grouped_names(groups)).is_equal_to([["a", "b"]])

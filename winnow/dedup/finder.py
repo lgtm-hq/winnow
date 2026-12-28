@@ -206,7 +206,7 @@ class DuplicateFinder:
                     file_path=item.path,
                 ) from error
             if digest.algorithm is None and assume_algorithm is not None:
-                digest = replace(digest, algorithm=assume_algorithm.value)
+                digest = replace(digest, algorithm=str(assume_algorithm))
             decoded.append(digest)
         return decoded
 
