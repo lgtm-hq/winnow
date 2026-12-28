@@ -89,7 +89,8 @@ def find_exif(handle: BinaryIO) -> tuple[list[BinaryIO], list[str]]:
 
     Returns:
         At most :data:`~winnow.media.readers._segments.MAX_COPIES` TIFF
-        structures in file order, and the damage seen on the way to them. The
+        structures in file order, a PNG's own EXIF chunks before those in its
+        text, and the damage seen on the way to them. The
         file itself when it is a TIFF; nothing for a container winnow cannot
         search. A damaged JPEG, PNG or WebP in which no EXIF was found gives no
         damage: nothing says it had any.
@@ -105,7 +106,11 @@ def find_exif(handle: BinaryIO) -> tuple[list[BinaryIO], list[str]]:
         metadata = scan_jpeg(handle, iptc=False)
         found, problems = metadata.exif, metadata.problems
     elif head.startswith(_PNG_HEAD) or (head[:4], head[8:]) == (b"RIFF", b"WEBP"):
-        found, problems = scan_chunks(handle, keep_changed=True)
+        found, problems = scan_chunks(
+            handle,
+            keep_changed=True,
+            standard_first=True,
+        )
     damage = list(problems) if found or is_bmff(head) else []
     if len(found) > MAX_COPIES:
         damage.append(f"{len(found)} EXIF blocks, {MAX_COPIES} read")
@@ -150,13 +155,17 @@ def named_tags(structure: BinaryIO) -> tuple[dict[str, str], list[str]]:
     directories = copy.pages(first)
     exif = walk.pointers("ExifIFD", directories[0][1].get(_EXIF_POINTER, ()))
     if exif:
-        directories.append(("EXIF", walk.entries("ExifIFD", exif[-1])))
-    for name, entries in directories:
+        directories.insert(1, ("EXIF", walk.entries("ExifIFD", exif[-1])))
+    # The first image's own tags come first: the pages after it may use up the work.
+    primary = 2 if exif else 1
+    for name, entries in directories[:primary]:
         copy.render(name, entries)
     for name, tag in _LINKED:
         links = [link for _, entries in directories for link in entries.get(tag, ())]
         for offset in walk.pointers(name, links):
             copy.render(name, walk.entries(name, offset))
+    for name, entries in directories[primary:]:
+        copy.render(name, entries)
     return copy.tags, [detail for _, detail in walk.problems]
 
 

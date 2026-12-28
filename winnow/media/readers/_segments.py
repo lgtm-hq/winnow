@@ -665,6 +665,7 @@ def scan_chunks(
     handle: BinaryIO,
     *,
     keep_changed: bool = False,
+    standard_first: bool = False,
 ) -> tuple[tuple[bytes, ...], tuple[str, ...]]:
     """Find every EXIF block of a PNG or a WebP.
 
@@ -676,9 +677,11 @@ def scan_chunks(
         handle: The file, which starts with a PNG or RIFF WebP header.
         keep_changed: Whether to return a PNG chunk whose checksum is wrong.
             It is damage either way.
+        standard_first: Whether to return a PNG's ``eXIf`` chunks before its
+            profile texts.
 
     Returns:
-        The blocks in file order, and the damage seen. A chunk cut short is
+        The blocks, in file order otherwise, and the damage seen. A chunk cut short is
         returned as far as it goes; one whose checksum is wrong is not
         returned unless asked for. A PNG that ends inside another chunk is
         damage only when no EXIF came before it.
@@ -691,6 +694,7 @@ def scan_chunks(
             offset=8,
             end=reader.size,
             keep_changed=keep_changed,
+            standard_first=standard_first,
         )
         scan.walk()
     else:
@@ -714,6 +718,8 @@ class _ChunkScan:
         offset: Offset of the current chunk.
         end: Where the chunks end: the file's end, or a WebP's RIFF length.
         keep_changed: Whether to keep a PNG chunk whose checksum is wrong.
+        standard_first: Whether EXIF chunks go before profile texts.
+        chunks: How many EXIF chunks were found.
         exif: The EXIF blocks found.
         problems: The damage seen.
     """
@@ -723,6 +729,8 @@ class _ChunkScan:
     offset: int
     end: int
     keep_changed: bool = False
+    standard_first: bool = False
+    chunks: int = 0
     exif: list[bytes] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
 
@@ -803,7 +811,9 @@ class _ChunkScan:
         elif self.png and not self._is_intact(kind, data, name):
             return True
         if not profile:
-            self.exif.append(data)
+            place = self.chunks if self.standard_first else len(self.exif)
+            self.exif.insert(place, data)
+            self.chunks += 1
         elif not cut:
             self._add_profile(kind, data[len(_PROFILE_KEY) :])
         return True

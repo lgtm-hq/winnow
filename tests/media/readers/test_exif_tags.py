@@ -216,6 +216,31 @@ def test_the_numbers_exifread_decodes_are_limited(
     )
 
 
+def test_later_images_do_not_use_up_the_work_of_the_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The capture date and place are read before the tags of other pages."""
+    monkeypatch.setattr(_exif_tags, "MAX_WORK", 1000)
+    page = [(0x0140, _SHORT, b"\1\0" * 768)]
+    data = _structure(
+        "<",
+        [*page, (0x8769, _LONG, "@4"), (0x8825, _LONG, "@5")],
+        *[page] * 3,
+        [(0x9003, _TEXT, b"2020:03:01 12:34:56\0")],
+        [(0x0001, _TEXT, b"N\0")],
+        pages=4,
+    )
+
+    tags, problems = named_tags(io.BytesIO(data))
+
+    assert_that(tags["EXIF DateTimeOriginal"]).is_equal_to("2020:03:01 12:34:56")
+    assert_that(tags["GPS GPSLatitudeRef"]).is_equal_to("N")
+    assert_that(problems).is_equal_to(
+        ["TIFF: IFD 2: only 1000 tags and numbers were read"]
+        + ["TIFF: IFD 3: only 1000 tags and numbers were read"],
+    )
+
+
 @pytest.mark.parametrize("data", [b"", b"II", b"hello world, no image", b"MM\0*"])
 def test_a_file_without_exif_gives_nothing(data: bytes) -> None:
     """What is not an image winnow can search has no structure or no tags."""
@@ -223,10 +248,8 @@ def test_a_file_without_exif_gives_nothing(data: bytes) -> None:
 
     assert_that(problems).is_empty()
     assert_that(
-        [named_tags(found)[0] for found in structures if data]
-    ).does_not_contain(
-        {"Image Make": "Winnow"},
-    )
+        [tags for found in structures for tags in named_tags(found)[0]]
+    ).is_empty()
 
 
 def _png(*blocks: bytes, checksum: int = 0) -> bytes:
@@ -247,6 +270,28 @@ def _png(*blocks: bytes, checksum: int = 0) -> bytes:
         for block in blocks
     )
     return b"\x89PNG\r\n\x1a\n" + chunks + b"\0\0\0\0IEND\xaeB`\x82"
+
+
+@pytest.mark.parametrize("profile_first", [True, False])
+def test_find_exif_puts_the_png_chunk_before_a_profile_text(
+    profile_first: bool,
+) -> None:
+    """A partial profile text written first does not hide the real EXIF."""
+    partial = _structure("<", [(0x010F, _TEXT, b"Other\0")])
+    text = b"Raw profile type exif\0\nexif\n%8d\n" % len(partial)
+    body = b"tEXt" + text + partial.hex().encode()
+    chunk = (
+        struct.pack(">I", len(body) - 4) + body + struct.pack(">I", zlib.crc32(body))
+    )
+    png = _png(_camera("<"))
+    at = 8 if profile_first else len(png) - 12
+
+    structures, problems = find_exif(io.BytesIO(png[:at] + chunk + png[at:]))
+
+    assert_that(problems).is_empty()
+    assert_that([named_tags(found)[0] for found in structures]).is_equal_to(
+        [_exifread(_camera("<")), {"Image Make": "Other"}],
+    )
 
 
 def test_find_exif_keeps_a_png_chunk_with_a_wrong_checksum() -> None:
