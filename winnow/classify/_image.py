@@ -130,7 +130,7 @@ def extract_exif(image: Image.Image) -> Mapping[str, str]:
     try:
         sub_ifd = raw_exif.get_ifd(ExifTags.IFD.Exif)
     except EXIF_READ_ERRORS as error:
-        report_damaged_exif(image, error)
+        report_damaged_exif(image, error, from_pointer=True)
         return tags
     for name, value in _named_tags(image, sub_ifd):
         tags.setdefault(name, value)

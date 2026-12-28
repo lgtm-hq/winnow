@@ -475,6 +475,27 @@ def test_disk_error_in_a_tiff_is_not_taken_for_damage(
             classify(path)
 
 
+def test_invalid_seek_to_the_start_of_the_exif_is_not_taken_for_damage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only a pointer can be damaged so that seeking to it is invalid."""
+
+    def _refuse(*_: object) -> None:
+        """Stand in for a seek that the system refuses.
+
+        Raises:
+            OSError: Always.
+        """
+        raise OSError(errno.EINVAL, "invalid seek")
+
+    path = _write_tiff(tmp_path / "image.tiff", changes={_ORIENTATION: _TURNED})
+    monkeypatch.setattr(Image.Exif, "load_from_fp", _refuse)
+
+    with pytest.raises(HashError):
+        ImageHasher().hash_file(path)
+
+
 @pytest.mark.parametrize("reader", ["load", "get_ifd", "__getitem__"])
 def test_disk_error_is_not_taken_for_damaged_exif(
     tmp_path: Path,

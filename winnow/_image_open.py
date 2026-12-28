@@ -170,21 +170,28 @@ def read_exif(image: Image.Image) -> Image.Exif:
         return Image.Exif()
 
 
-def report_damaged_exif(image: Image.Image, error: Exception) -> None:
+def report_damaged_exif(
+    image: Image.Image,
+    error: Exception,
+    *,
+    from_pointer: bool = False,
+) -> None:
     """Log that part of an image's EXIF is left out, unless the disk is to blame.
 
     An ``OSError`` that Pillow raises itself has no ``errno``. One from the system
-    has, and says nothing about the EXIF. The exception is ``EINVAL``: that is what
-    seeking to a damaged, negative offset gives.
+    has, and says nothing about the EXIF. The exception is ``EINVAL`` while following
+    a pointer: that is what seeking to a damaged, impossible offset gives.
 
     Args:
         image: The image. Its file is named, or its format if it has none.
         error: One of :data:`EXIF_READ_ERRORS`, raised while reading the EXIF.
+        from_pointer: The error came from reading the block a pointer names.
 
     Raises:
         OSError: The error itself, if reading the file failed.
     """
-    if isinstance(error, OSError) and error.errno not in (None, errno.EINVAL):
+    damage = (None, errno.EINVAL) if from_pointer else (None,)
+    if isinstance(error, OSError) and error.errno not in damage:
         raise error
     logger.debug("ignoring damaged EXIF in {}: {!r}", _source_name(image), error)
 
@@ -228,5 +235,5 @@ def _settle_tiff_metadata(image: Image.Image) -> None:
         try:
             exif.get_ifd(pointer)
         except EXIF_READ_ERRORS as error:
-            report_damaged_exif(image, error)
+            report_damaged_exif(image, error, from_pointer=True)
             del exif[pointer]
