@@ -152,7 +152,8 @@ def _capture(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess[
     """Run a command to completion and capture its text output.
 
     Behaves like ``subprocess.run(argv, capture_output=True, text=True,
-    check=False, timeout=timeout)``: on a time-out the process is killed and
+    check=False, timeout=timeout)`` in the :func:`probe_environment`, so
+    ``FFREPORT`` writes no file: on a time-out the process is killed and
     reaped and :class:`subprocess.TimeoutExpired` is raised. Any other
     exception, an interrupt included, also kills and reaps it first.
 
@@ -166,7 +167,7 @@ def _capture(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess[
     Raises:
         subprocess.TimeoutExpired: If the time-out expires.
     """
-    with _spawn(argv, stdin=None, text=True) as process:
+    with _spawn(argv, stdin=None, text=True, env=probe_environment()) as process:
         try:
             stdout, stderr = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:

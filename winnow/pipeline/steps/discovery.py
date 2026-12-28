@@ -21,7 +21,13 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from winnow.fs.walk import WalkEvent, WalkPolicy, walk_files
+from winnow.fs.walk import (
+    LINK_CHANGED,
+    WalkEvent,
+    WalkPolicy,
+    WalkScope,
+    walk_files,
+)
 from winnow.media.registry import detect_media_type
 from winnow.models.config import WinnowConfig
 from winnow.models.enums import SymlinkPolicy
@@ -34,21 +40,34 @@ from winnow.pipeline.state import RunState
 _PROGRESS_INTERVAL = 100
 
 
-def _build_media_file(path: Path, *, st: os.stat_result) -> MediaFile | None:
+def _build_media_file(
+    path: Path,
+    *,
+    st: os.stat_result,
+    scope: WalkScope,
+) -> MediaFile | None:
     """Build a MediaFile for ``path`` when it is a recognised media file.
 
     Args:
         path: Candidate file path as encountered during the walk.
         st: Result of a following ``stat`` on ``path``.
+        scope: Judges where ``path`` leads once it has been read.
 
     Returns:
         The populated model, or ``None`` when the file is not media.
+
+    Raises:
+        OSError: When ``path`` no longer resolves, or leads somewhere the
+            walk may not go.
     """
     media_type = detect_media_type(path)
     if media_type is None:
         return None
+    location = scope.locate(path)
+    if location.refusal is not None:
+        raise OSError(LINK_CHANGED)
     return MediaFile(
-        path=path.resolve(),
+        path=location.path,
         media_type=media_type,
         extension=path.suffix.lower(),
         size_bytes=st.st_size,
@@ -68,6 +87,7 @@ class _Walk:
         self._state = state
         self._root = state.source
         self._policy = WalkPolicy.from_config(config)
+        self._scope = WalkScope(self._root, policy=self._policy)
         # Resolved path of every inventoried file mapped to the entry that
         # inventoried it, used under FOLLOW so that a symlink resolving to an
         # already-collected file is reported instead of duplicated. Keyed on
@@ -110,7 +130,7 @@ class _Walk:
             st = entry.stat()
             if not stat.S_ISREG(st.st_mode):
                 return
-            media = _build_media_file(path, st=st)
+            media = _build_media_file(path, st=st, scope=self._scope)
             if media is None or self._already_seen(entry=entry, resolved=media.path):
                 return
         except OSError as exc:
@@ -179,9 +199,8 @@ class DiscoveryStep:
     The walk is iterative (explicit stack), visits entries sorted by name with
     files before subdirectories, honours ``config.organize.max_depth`` and
     ``config.paths.exclude_patterns``, and applies ``config.symlink_policy``
-    through a :class:`~winnow.security.path_validator.PathValidator` built once
-    per run. Dot-prefixed entries and winnow's own working folders are always
-    skipped.
+    through a :class:`~winnow.fs.walk.WalkScope` built once per run.
+    Dot-prefixed entries and winnow's own working folders are always skipped.
     """
 
     @property

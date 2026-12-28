@@ -8,6 +8,11 @@ honoured, and entries are visited sorted by name with a directory's files
 before its subdirectories. Nothing is opened or read; problems are reported to
 a callback as :class:`WalkEvent` values and never abort the walk.
 
+:class:`WalkScope` holds the one judgement about where a name leads: the file
+it resolves to, spelled as on disk, and whether the policy lets the scan go
+there. The walk asks it about links and queued directories, and callers ask it
+again once they have read a file, because a name can change in between.
+
 Discovery (:mod:`winnow.pipeline.steps.discovery`) and ``winnow stats``
 (:func:`winnow.media.inventory.collect_directory_stats`) both walk through
 this module, so the two see the same files (#366).
@@ -15,7 +20,10 @@ this module, so the two see the same files (#366).
 
 from __future__ import annotations
 
+import errno
 import os
+import stat
+import unicodedata
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from enum import StrEnum, auto
@@ -23,20 +31,23 @@ from fnmatch import fnmatch
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
-from winnow.exceptions import SecurityError
 from winnow.models.enums import SymlinkPolicy
-from winnow.security.path_validator import PathValidator
 
 if TYPE_CHECKING:
     from winnow.models.config import WinnowConfig
 
 __all__ = [
     "ALWAYS_SKIPPED",
+    "DIRECTORY_CHANGED",
+    "LINK_CHANGED",
     "SKIP_KINDS",
     "SYMLINK_LOOP",
+    "Location",
+    "Refusal",
     "WalkEvent",
     "WalkEventKind",
     "WalkPolicy",
+    "WalkScope",
     "is_always_skipped",
     "is_excluded",
     "walk_files",
@@ -44,6 +55,12 @@ __all__ = [
 
 SYMLINK_LOOP: Final[str] = "symlink loop"
 """Event message for a symlink whose resolution loops."""
+
+DIRECTORY_CHANGED: Final[str] = "directory was replaced before it was listed"
+"""Event message for a directory that is no longer the one the walk queued."""
+
+LINK_CHANGED: Final[str] = "link changed while it was read"
+"""Event message for a name that no longer leads to the file it was read as."""
 
 ALWAYS_SKIPPED: Final[frozenset[str]] = frozenset(
     {".winnow-backups", ".winnow-staging"},
@@ -181,6 +198,231 @@ def is_always_skipped(name: str) -> bool:
     return name.startswith(".") or name in ALWAYS_SKIPPED
 
 
+@dataclass(frozen=True, slots=True)
+class Refusal:
+    """Why a scan may not go where a name leads.
+
+    Args:
+        kind: The skip reason.
+        message: Human-readable detail.
+    """
+
+    kind: WalkEventKind
+    message: str
+
+
+@dataclass(frozen=True, slots=True)
+class Location:
+    """Where a name leads.
+
+    Args:
+        path: The resolved path. Inside the root it is spelled as on disk, so
+            two names lead to one file exactly when their locations are equal;
+            hard links have different locations.
+        linked: Whether a symlink below the root was followed to get there.
+        refusal: Why the policy keeps the scan away from it, if it does.
+    """
+
+    path: Path
+    linked: bool = False
+    refusal: Refusal | None = None
+
+
+class WalkScope:
+    """Decide where names below one scan root lead and whether that is allowed.
+
+    Args:
+        root: Directory being scanned, as given to the walk.
+        policy: Inclusion rules.
+    """
+
+    def __init__(self, root: Path, *, policy: WalkPolicy) -> None:
+        self._given = root
+        self._policy = policy
+        try:
+            self._root = _resolve(root)
+        except OSError:
+            # A root that cannot be resolved is reported when it is walked.
+            self._root = root.absolute()
+        self._names: dict[Path, frozenset[str]] = {}
+
+    def locate(self, path: Path) -> Location:
+        """Resolve a name the walk reached and judge where it leads.
+
+        A name that no symlink redirects was judged by the walk already. For
+        any other name the target is judged as its own name would be: it must
+        be inside the root, and neither it nor a folder above it may be one of
+        winnow's own or match an exclude pattern. Links are only followed
+        under ``FOLLOW``.
+
+        Args:
+            path: The root or a path below it, built from the root as given.
+
+        Returns:
+            The location.
+
+        Raises:
+            OSError: When the path cannot be resolved, for a loop included.
+        """
+        resolved = _resolve(path)
+        if resolved == self.unlinked(path):
+            return Location(resolved)
+        relative = self._below_root(resolved)
+        if relative is None:
+            refusal = Refusal(WalkEventKind.SYMLINK, "path escapes the allowed roots")
+            return Location(resolved, linked=True, refusal=refusal)
+        if self._policy.symlink_policy is not SymlinkPolicy.FOLLOW:
+            refusal = Refusal(
+                WalkEventKind.SYMLINK,
+                "symlink traversal is not permitted",
+            )
+            return Location(resolved, linked=True, refusal=refusal)
+        target = self._root
+        for name in relative.parts:
+            target /= self._on_disk_name(target, name)
+        return Location(target, linked=True, refusal=self._excluded(target))
+
+    def unlinked(self, path: Path) -> Path:
+        """Return where a name leads when no symlink below the root redirects it.
+
+        Args:
+            path: The root or a path below it, built from the root as given.
+
+        Returns:
+            The path below the resolved root.
+        """
+        return self._root / path.relative_to(self._given)
+
+    def _below_root(self, resolved: Path) -> Path | None:
+        """Express a resolved path relative to the root.
+
+        The root may be spelled differently in the path on a case-insensitive
+        disk, so an ancestor that is the same directory counts as the root.
+
+        Args:
+            resolved: A resolved path.
+
+        Returns:
+            The relative path, or ``None`` when it is outside the root.
+        """
+        if resolved.is_relative_to(self._root):
+            return resolved.relative_to(self._root)
+        for ancestor in (resolved, *resolved.parents):
+            if _is_same(ancestor, self._root):
+                return resolved.relative_to(ancestor)
+        return None
+
+    def _on_disk_name(self, directory: Path, name: str) -> str:
+        """Return a name as its directory lists it.
+
+        A case-insensitive or normalizing disk opens a file under spellings it
+        does not list. The listed name is used only when it is the same file.
+
+        Args:
+            directory: The directory, spelled as on disk.
+            name: A name in it, in any spelling the disk accepts.
+
+        Returns:
+            The listed name, or ``name`` when there is none.
+        """
+        names = self._names.get(directory)
+        if names is None:
+            try:
+                names = frozenset(os.listdir(directory))
+            except OSError:
+                names = frozenset()
+            self._names[directory] = names
+        if name in names:
+            return name
+        folded = _fold(name)
+        for listed in names:
+            if _fold(listed) == folded and _is_same(
+                directory / listed,
+                directory / name,
+            ):
+                return listed
+        return name
+
+    def _excluded(self, target: Path) -> Refusal | None:
+        """Judge a link's target, and every folder above it, by name.
+
+        Other dot-prefixed targets are allowed: a link is how a user brings
+        one into view (#263).
+
+        Args:
+            target: A path inside the root, spelled as on disk.
+
+        Returns:
+            The refusal, or ``None`` when no rule keeps the scan away.
+        """
+        relative = target.relative_to(self._root)
+        for part in (relative, *relative.parents):
+            if part.name in ALWAYS_SKIPPED:
+                return Refusal(WalkEventKind.HIDDEN, "leads to a winnow folder")
+            if part.name and is_excluded(
+                name=part.name,
+                relative=part.as_posix(),
+                patterns=self._policy.exclude_patterns,
+            ):
+                return Refusal(
+                    WalkEventKind.EXCLUDED,
+                    "leads to a match of an exclude pattern",
+                )
+        return None
+
+
+def _resolve(path: Path) -> Path:
+    """Resolve a path, failing on a symlink loop on every Python version.
+
+    ``Path.resolve`` raises ``RuntimeError`` for a loop on Python 3.11 and
+    3.12; later versions return the link itself, which no resolved path is.
+
+    Args:
+        path: The path; it need not exist.
+
+    Returns:
+        The resolved path.
+
+    Raises:
+        OSError: When the path cannot be resolved or loops.
+    """
+    try:
+        resolved = path.resolve()
+    except RuntimeError as exc:
+        raise OSError(errno.ELOOP, SYMLINK_LOOP, str(path)) from exc
+    if resolved.is_symlink():
+        raise OSError(errno.ELOOP, SYMLINK_LOOP, str(path))
+    return resolved
+
+
+def _fold(name: str) -> str:
+    """Reduce a file name to a form equal for every spelling of it.
+
+    Args:
+        name: The name.
+
+    Returns:
+        The name without case and Unicode-normalization differences.
+    """
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", name).casefold())
+
+
+def _is_same(first: Path, second: Path) -> bool:
+    """Report whether two paths are one directory entry's file.
+
+    Args:
+        first: A path.
+        second: Another path.
+
+    Returns:
+        ``True`` when both exist and have the same device and inode.
+    """
+    try:
+        return os.path.samestat(os.lstat(first), os.lstat(second))
+    except OSError:
+        return False
+
+
 def walk_files(
     root: Path,
     *,
@@ -191,7 +433,9 @@ def walk_files(
 
     The walk is iterative, visits entries sorted by name, yields a
     directory's files before descending into its subdirectories, and never
-    visits a resolved directory twice. An admitted entry may be a symlink
+    yields a resolved directory's files twice. A directory that a link reached
+    near the depth limit is entered again when it is reached closer to the
+    root, only to descend further. An admitted entry may be a symlink
     (under ``FOLLOW``) or a non-regular file; callers ``stat`` it.
 
     Args:
@@ -224,13 +468,9 @@ class _Walker:
         self._root = root
         self._policy = policy
         self._on_event = on_event
-        # SKIP and ERROR both make the validator refuse symlinks; the policy
-        # only decides whether the refusal is reported as an issue below.
-        self._validator = PathValidator(
-            [root],
-            symlink_policy=policy.symlink_policy,
-        )
-        self._visited: set[Path] = set()
+        self._scope = WalkScope(root, policy=policy)
+        # Location of every directory listed, with the depth it was listed at.
+        self._visited: dict[Path, int] = {}
 
     def run(self) -> Iterator[os.DirEntry[str]]:
         """Walk the root, files before subdirectories, entries sorted by name.
@@ -238,37 +478,88 @@ class _Walker:
         Yields:
             Admitted non-directory entries.
         """
-        stack: list[tuple[Path, int]] = [(self._root, 0)]
+        try:
+            root = self._scope.locate(self._root).path
+        except OSError as exc:
+            self._report(WalkEventKind.UNREADABLE_DIRECTORY, self._root, exc)
+            return
+        stack: list[tuple[Path, Path, int]] = [(self._root, root, 0)]
         while stack:
-            directory, depth = stack.pop()
-            try:
-                resolved = directory.resolve()
-            except (OSError, RuntimeError) as exc:
-                # The directory became unresolvable after it was listed, for
-                # example replaced by a symlink loop (RuntimeError on Python
-                # 3.11 and 3.12, OSError later).
-                self._report(WalkEventKind.UNREADABLE_DIRECTORY, directory, exc)
+            directory, location, depth = stack.pop()
+            listed_at = self._visited.get(location)
+            if listed_at is not None and not self._reaches_further(depth, listed_at):
                 continue
-            if resolved in self._visited:
+            if not self._still_at(directory, location):
                 continue
-            self._visited.add(resolved)
-            subdirs: list[Path] = []
-            yield from self._visit(directory=directory, depth=depth, subdirs=subdirs)
-            stack.extend((subdir, depth + 1) for subdir in reversed(subdirs))
+            self._visited[location] = depth
+            subdirs: list[tuple[Path, Path]] = []
+            yield from self._visit(
+                directory=directory,
+                location=location,
+                depth=depth,
+                subdirs=subdirs,
+                again=listed_at is not None,
+            )
+            stack.extend((*subdir, depth + 1) for subdir in reversed(subdirs))
+
+    def _reaches_further(self, depth: int, listed_at: int) -> bool:
+        """Report whether entering a listed directory again can find more.
+
+        Args:
+            depth: Depth the directory is reached at now.
+            listed_at: Depth it was last listed at.
+
+        Returns:
+            ``True`` when the depth limit cut the earlier visit shorter.
+        """
+        return self._policy.max_depth is not None and depth < listed_at
+
+    def _still_at(self, directory: Path, location: Path) -> bool:
+        """Check a queued directory still is where it was when it was queued.
+
+        Args:
+            directory: The directory, as reached by the walk.
+            location: Where it led when its parent was listed.
+
+        Returns:
+            ``True`` when it may be listed; otherwise it has been reported.
+        """
+        try:
+            current = self._scope.locate(directory)
+        except OSError as exc:
+            self._report(WalkEventKind.UNREADABLE_DIRECTORY, directory, exc)
+            return False
+        if current.path == location:
+            return True
+        self._on_event(
+            WalkEvent(
+                kind=WalkEventKind.UNREADABLE_DIRECTORY,
+                path=directory,
+                message=DIRECTORY_CHANGED,
+                is_issue=True,
+            ),
+        )
+        return False
 
     def _visit(
         self,
         *,
         directory: Path,
+        location: Path,
         depth: int,
-        subdirs: list[Path],
+        subdirs: list[tuple[Path, Path]],
+        again: bool,
     ) -> Iterator[os.DirEntry[str]]:
         """Yield one directory's admitted files and collect its subdirectories.
 
         Args:
             directory: Directory to scan.
+            location: Where it leads.
             depth: Depth of ``directory`` below the root (root is 0).
-            subdirs: Receives the subdirectories to descend into, in order.
+            subdirs: Receives the subdirectories to descend into, in order,
+                each with its location.
+            again: Whether its entries were passed on by an earlier visit;
+                then only ``subdirs`` is filled.
 
         Yields:
             Admitted non-directory entries of ``directory``.
@@ -277,155 +568,163 @@ class _Walker:
             with os.scandir(directory) as handle:
                 entries = sorted(handle, key=lambda entry: entry.name)
         except OSError as exc:
+            # Reported once: no later path to it is close enough to try again.
+            self._visited[location] = 0
             self._report(WalkEventKind.UNREADABLE_DIRECTORY, directory, exc)
             return
         max_depth = self._policy.max_depth
         descend = max_depth is None or depth < max_depth
+        linked = location != self._scope.unlinked(directory)
         for entry in entries:
-            if self._skipped(entry) or not self._admit_symlink(entry):
-                continue
-            is_dir = self._is_dir(entry)
-            if is_dir is None:
-                continue
-            if is_dir:
+            judged = self._judge(entry, parent=location, linked=linked)
+            if isinstance(judged, Path):
                 if descend:
-                    subdirs.append(Path(entry.path))
-            else:
+                    subdirs.append((Path(entry.path), judged))
+            elif again:
+                continue
+            elif judged is None:
                 yield entry
+            else:
+                self._on_event(judged)
 
-    def _skipped(self, entry: os.DirEntry[str]) -> bool:
-        """Report, and skip, an entry excluded by name or pattern.
-
-        Args:
-            entry: Directory entry under consideration.
-
-        Returns:
-            ``True`` when the entry must not be processed.
-        """
-        if is_always_skipped(entry.name):
-            self._skip(WalkEventKind.HIDDEN, entry, "hidden or winnow folder")
-            return True
-        patterns = self._policy.exclude_patterns
-        if not patterns:
-            return False
-        relative = Path(entry.path).relative_to(self._root).as_posix()
-        if is_excluded(name=entry.name, relative=relative, patterns=patterns):
-            self._skip(WalkEventKind.EXCLUDED, entry, "matches an exclude pattern")
-            return True
-        return False
-
-    def _admit_symlink(self, entry: os.DirEntry[str]) -> bool:
-        """Apply the symlink policy to an entry.
-
-        Regular entries are always admitted. Symlinks pass through the
-        :class:`PathValidator`; a refusal is a silent skip under ``SKIP`` and
-        an issue under ``FOLLOW`` (escaping target) or ``ERROR``.
-
-        A symlink loop makes ``Path.resolve`` raise ``RuntimeError`` on
-        Python 3.11 and 3.12, where later versions resolve without raising.
-        Under ``SKIP`` and ``ERROR`` the link is refused as any symlink is;
-        under ``FOLLOW`` it is unreadable, as it is on later versions once its
-        target is inspected. Either way the walk continues.
+    def _judge(
+        self,
+        entry: os.DirEntry[str],
+        *,
+        parent: Path,
+        linked: bool,
+    ) -> WalkEvent | Path | None:
+        """Decide what the walk does with an entry.
 
         Args:
             entry: Directory entry under consideration.
+            parent: Location of the directory listing it.
+            linked: Whether that directory was reached through a symlink, so
+                that the entry's real path is not the one walked.
 
         Returns:
-            ``True`` when the walk may treat the entry as its target.
+            The event when the entry is not passed on, its location when it is
+            a directory, and ``None`` when it is to be yielded.
         """
         path = Path(entry.path)
-        try:
-            if not entry.is_symlink():
-                return True
-            self._validator.validate_path(entry.path, operation="discovery")
-        except SecurityError as exc:
-            self._on_event(
-                WalkEvent(
-                    kind=WalkEventKind.SYMLINK,
-                    path=path,
-                    message=exc.message,
-                    is_issue=self._policy.symlink_policy is not SymlinkPolicy.SKIP,
-                ),
+        if is_always_skipped(entry.name):
+            return self._skipped(WalkEventKind.HIDDEN, path, "hidden or winnow folder")
+        patterns = self._policy.exclude_patterns
+        if patterns and is_excluded(
+            name=entry.name,
+            relative=path.relative_to(self._root).as_posix(),
+            patterns=patterns,
+        ):
+            return self._skipped(
+                WalkEventKind.EXCLUDED,
+                path,
+                "matches an exclude pattern",
             )
-            return False
+        location = Location(parent / entry.name)
+        try:
+            is_link = entry.is_symlink()
+            if is_link and self._policy.symlink_policy is not SymlinkPolicy.FOLLOW:
+                return self._refused_link(path)
+            if is_link or linked:
+                location = self._scope.locate(path)
+            if location.refusal is not None:
+                return self._skipped(
+                    location.refusal.kind,
+                    path,
+                    location.refusal.message,
+                )
+            return location.path if _is_dir(entry) else None
         except OSError as exc:
-            self._report(WalkEventKind.UNREADABLE_ENTRY, path, exc)
-            return False
-        except RuntimeError:
-            self._symlink_loop(path)
-            return False
-        return True
+            return _read_error(WalkEventKind.UNREADABLE_ENTRY, path, exc)
 
-    def _symlink_loop(self, path: Path) -> None:
-        """Report a symlink whose resolution loops.
+    def _refused_link(self, path: Path) -> WalkEvent:
+        """Build the event for a link under ``SKIP`` or ``ERROR``.
+
+        Neither policy follows a link, wherever it leads; the location only
+        supplies the message.
 
         Args:
-            path: The symlink.
-        """
-        policy = self._policy.symlink_policy
-        follow = policy is SymlinkPolicy.FOLLOW
-        self._on_event(
-            WalkEvent(
-                kind=(
-                    WalkEventKind.UNREADABLE_ENTRY if follow else WalkEventKind.SYMLINK
-                ),
-                path=path,
-                message=SYMLINK_LOOP,
-                is_issue=policy is not SymlinkPolicy.SKIP,
-            ),
-        )
-
-    def _is_dir(self, entry: os.DirEntry[str]) -> bool | None:
-        """Report whether an admitted entry is a directory.
-
-        Args:
-            entry: Directory entry that passed the symlink policy.
+            path: The link.
 
         Returns:
-            ``True`` for directories (following admitted symlinks), ``False``
-            otherwise, and ``None`` when the entry could not be inspected.
+            The event.
         """
         try:
-            return entry.is_dir()
+            refusal = self._scope.locate(path).refusal
         except OSError as exc:
-            self._report(WalkEventKind.UNREADABLE_ENTRY, Path(entry.path), exc)
-            return None
+            message = exc.strerror or str(exc)
+        else:
+            message = refusal.message if refusal is not None else LINK_CHANGED
+        return self._skipped(WalkEventKind.SYMLINK, path, message)
 
-    def _skip(
-        self,
-        kind: WalkEventKind,
-        entry: os.DirEntry[str],
-        message: str,
-    ) -> None:
-        """Report a silent skip.
+    def _skipped(self, kind: WalkEventKind, path: Path, message: str) -> WalkEvent:
+        """Build the event for a deliberate skip.
 
         Args:
             kind: The reason.
-            entry: The skipped entry.
+            path: The skipped entry.
             message: Human-readable detail.
+
+        Returns:
+            The event; only a refused symlink is an issue, and not under
+            ``SKIP``.
         """
-        self._on_event(
-            WalkEvent(
-                kind=kind, path=Path(entry.path), message=message, is_issue=False
+        return WalkEvent(
+            kind=kind,
+            path=path,
+            message=message,
+            is_issue=(
+                kind is WalkEventKind.SYMLINK
+                and self._policy.symlink_policy is not SymlinkPolicy.SKIP
             ),
         )
 
-    def _report(
-        self,
-        kind: WalkEventKind,
-        path: Path,
-        exc: OSError | RuntimeError,
-    ) -> None:
+    def _report(self, kind: WalkEventKind, path: Path, exc: OSError) -> None:
         """Report a read error as an issue.
 
         Args:
             kind: Whether a directory or an entry failed.
             path: The path that failed.
-            exc: The error; a ``RuntimeError`` is a symlink loop.
+            exc: The error.
         """
-        message = (
-            (exc.strerror or str(exc)) if isinstance(exc, OSError) else SYMLINK_LOOP
-        )
-        self._on_event(
-            WalkEvent(kind=kind, path=path, message=message, is_issue=True),
-        )
+        self._on_event(_read_error(kind, path, exc))
+
+
+def _is_dir(entry: os.DirEntry[str]) -> bool:
+    """Report whether an admitted entry is a directory.
+
+    Args:
+        entry: Directory entry that passed the policy.
+
+    Returns:
+        ``True`` for directories, following admitted symlinks.
+
+    Raises:
+        OSError: The entry's own error, when ``stat`` cannot answer either.
+    """
+    try:
+        return entry.is_dir()
+    except OSError as exc:
+        try:
+            return stat.S_ISDIR(os.stat(entry.path).st_mode)
+        except OSError:
+            raise exc from None
+
+
+def _read_error(kind: WalkEventKind, path: Path, exc: OSError) -> WalkEvent:
+    """Build the event for a path that could not be read.
+
+    Args:
+        kind: Whether a directory or an entry failed.
+        path: The path that failed.
+        exc: The error.
+
+    Returns:
+        The event, always an issue.
+    """
+    return WalkEvent(
+        kind=kind,
+        path=path,
+        message=exc.strerror or str(exc),
+        is_issue=True,
+    )

@@ -14,14 +14,34 @@ from PIL import Image
 
 from winnow.cli import main
 from winnow.cli.stats import build_stats_table
+from winnow.config import load_config
+from winnow.config.defaults import CONFIG_DIR_ENVVAR
 from winnow.media import inventory
 from winnow.media.inventory import collect_directory_stats
+from winnow.models.config import WinnowConfig
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
 _EARLY = datetime(2020, 1, 1, 0, 0, 0, tzinfo=UTC).timestamp()
 _LATE = datetime(2023, 12, 31, 23, 59, 59, tzinfo=UTC).timestamp()
+
+
+@pytest.fixture(autouse=True)
+def _no_user_configuration(
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep the developer's own configuration out of every test here.
+
+    ``stats`` looks for a configuration file in the working directory and the
+    user configuration directory, and applies ``WINNOW_*`` variables.
+    """
+    empty = tmp_path_factory.mktemp("no-configuration")
+    for name in [name for name in os.environ if name.startswith("WINNOW_")]:
+        monkeypatch.delenv(name)
+    monkeypatch.setenv(CONFIG_DIR_ENVVAR, str(empty))
+    monkeypatch.chdir(empty)
 
 
 def _populate(root: Path) -> None:
@@ -46,6 +66,11 @@ def _populate(root: Path) -> None:
     os.utime(video, (_LATE, _LATE))
     os.utime(audio, (_EARLY, _EARLY))
     os.utime(unknown, (_EARLY, _EARLY))
+
+
+def test_stats_tests_start_from_the_default_configuration() -> None:
+    """No file or variable of the machine changes what ``stats`` loads here."""
+    assert_that(load_config()).is_equal_to(WinnowConfig())
 
 
 def test_build_stats_table_shows_na_for_empty(tmp_path: Path) -> None:

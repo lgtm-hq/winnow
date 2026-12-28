@@ -89,15 +89,26 @@ configuration, and under the default `symlink_policy: skip` symlinks are not fol
 Directories below `organize.max_depth`, and directories already visited through another
 path, are not entered and are not counted as skipped entries. A symlink loop (a link to
 itself) is a skipped symlink, or an unreadable file under `symlink_policy: follow`.
-Under `follow`, a file reached under several names (its resolved path) is counted once,
-under the first name that gives it a media type, as discovery does; its other names are
-skipped duplicates, and are not read once it is counted. If the file is replaced or
-changed between two of its names, the later name is counted as an unreadable file and
-`Coverage` is `incomplete`, because the totals may describe the older file. Two hard
-links are two files, as in discovery. A name whose link changes while it is read no
-longer names the file that was read: it is counted as an unreadable file
-(`link changed while it was read`), and the files it pointed to are counted under their
-own names.
+
+Under `follow`, a link is judged by its target as well as its name. A link that leads
+out of DIRECTORY is a skipped symlink, and one that leads into `.winnow-backups`,
+`.winnow-staging` or anything `paths.exclude_patterns` matches is skipped for that
+reason. A file reached under several names (its resolved path, spelled as on disk) is
+counted once, under the first name that gives it a media type, as discovery does; its
+other names are skipped duplicates, and are not read once it is counted. Two hard links
+are two files, as in discovery.
+
+If a file is replaced or changed between two of its names, what happens depends on the
+types the names give:
+
+- The first name gave it a type, or neither does: the later name is counted as an
+  unreadable file and `Coverage` is `incomplete`, because the totals may describe the
+  older file.
+- The first name gave it no type and the later one does: only the later state is
+  counted, the first name is a skipped duplicate, and `Coverage` stays `complete`.
+
+A name that was counted through a link is checked again at the end of the scan. If it no
+longer leads to the file as it was counted, it is also counted as an unreadable file.
 
 Each file is identified the way discovery identifies it: by its content, so a JPEG named
 `IMG_0001.bin` is an image and a text file named `clip.mp4` is unknown. When no content
@@ -111,8 +122,13 @@ An extension is what follows the last dot, leading dots aside. A file named `jpg
 `a.` has none: only its content can give it a type, so with `--fast` it is unknown.
 `info` follows the same rule and shows `(none)` as the `Extension`.
 
-Sizes and times come from the file that was opened, so a file replaced during the scan
-is counted as the file that was read.
+Sizes and times come from the file that was opened, so a file replaced before it is read
+is counted as the file that was read. A file that changes while it is read is read again
+once; if it changes again it is unreadable (`file changed while it was read`). A name
+that leads out of DIRECTORY, or to another file, by the time it was read is unreadable
+too (`link changed while it was read`); the files it pointed to are counted under their
+own names. A directory replaced by a link before it is listed is an unreadable
+directory.
 
 The table has one row per metric, in this order:
 

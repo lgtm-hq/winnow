@@ -402,3 +402,229 @@ def test_walk_files_reports_a_queued_directory_that_stops_resolving(
     assert_that(events[0].kind).is_equal_to(WalkEventKind.UNREADABLE_DIRECTORY)
     assert_that(events[0].path).is_equal_to(broken)
     assert_that(events[0].message).is_equal_to(SYMLINK_LOOP)
+
+
+# --- One judgement per name (#366, PR 490) ------------------------------------
+
+
+def _follow(**kwargs: Any) -> WalkPolicy:
+    """Return a walk policy that follows symlinks.
+
+    Args:
+        kwargs: Further :class:`WalkPolicy` fields.
+
+    Returns:
+        The policy.
+    """
+    return WalkPolicy(symlink_policy=SymlinkPolicy.FOLLOW, **kwargs)
+
+
+@pytest.mark.parametrize(
+    ("link", "target", "deep"),
+    [("a/link", "z", "z/sub/x.jpg"), ("z_link", "m/n", "z_link/sub/x.jpg")],
+    ids=["link-deeper-than-target", "target-deeper-than-link"],
+)
+def test_walk_files_follow_keeps_a_subtree_first_reached_deeper(
+    tmp_path: Path,
+    *,
+    link: str,
+    target: str,
+    deep: str,
+) -> None:
+    """A directory first visited at the depth limit is entered again from above."""
+    _touch(tmp_path / target / "top.jpg")
+    _touch(tmp_path / target / "sub" / "x.jpg")
+    _touch(tmp_path / target / ".hidden")
+    (tmp_path / link).parent.mkdir(exist_ok=True)
+    (tmp_path / link).symlink_to(tmp_path / target)
+
+    yielded, events = _walk(tmp_path, _follow(max_depth=2))
+
+    assert_that(yielded).contains(deep)
+    names = [Path(name).name for name in yielded]
+    assert_that(sorted(names)).is_equal_to(["top.jpg", "x.jpg"])
+    assert_that([event.kind for event in events]).is_equal_to([WalkEventKind.HIDDEN])
+
+
+@pytest.mark.parametrize(
+    ("target", "kind"),
+    [
+        (".winnow-backups", WalkEventKind.HIDDEN),
+        (".winnow-staging/x.jpg", WalkEventKind.HIDDEN),
+        ("private", WalkEventKind.EXCLUDED),
+        ("private/x.jpg", WalkEventKind.EXCLUDED),
+        ("trips/raw", WalkEventKind.EXCLUDED),
+        ("trips/raw/x.jpg", WalkEventKind.EXCLUDED),
+    ],
+)
+def test_walk_files_follow_judges_the_target_of_a_link(
+    tmp_path: Path,
+    *,
+    target: str,
+    kind: WalkEventKind,
+) -> None:
+    """A link does not lead past an exclusion that applies to its target."""
+    directory = target.removesuffix("/x.jpg")
+    _touch(tmp_path / directory / "x.jpg")
+    _touch(tmp_path / "keep.jpg")
+    (tmp_path / "alias").symlink_to(tmp_path / target)
+
+    yielded, events = _walk(
+        tmp_path,
+        _follow(exclude_patterns=("private", "trips/raw")),
+    )
+
+    assert_that(yielded).is_equal_to(["keep.jpg"])
+    alias = [event for event in events if event.path.name == "alias"]
+    assert_that([(event.kind, event.is_issue) for event in alias]).is_equal_to(
+        [(kind, False)],
+    )
+
+
+def test_walk_files_follow_judges_entries_below_a_linked_directory(
+    tmp_path: Path,
+) -> None:
+    """A pattern on the real path also applies when a link leads there."""
+    _touch(tmp_path / "z" / "private" / "x.jpg")
+    _touch(tmp_path / "z" / "keep.jpg")
+    (tmp_path / "a_link").symlink_to(tmp_path / "z")
+
+    yielded, events = _walk(tmp_path, _follow(exclude_patterns=("z/private",)))
+
+    assert_that(yielded).is_equal_to(["a_link/keep.jpg"])
+    assert_that([(event.kind, event.path.name) for event in events]).is_equal_to(
+        [(WalkEventKind.EXCLUDED, "private")],
+    )
+
+
+@pytest.mark.parametrize("policy", list(SymlinkPolicy))
+def test_walk_files_does_not_list_a_queued_directory_that_became_a_link(
+    tmp_path: Path,
+    *,
+    policy: SymlinkPolicy,
+) -> None:
+    """A directory replaced by a link out of the root is reported, not listed."""
+    root = tmp_path / "root"
+    _touch(root / "a.txt")
+    _touch(root / "m" / "inside.txt")
+    _touch(root / "z" / "after.txt")
+    _touch(tmp_path / "outside" / "secret.txt")
+    events: list[WalkEvent] = []
+    yielded: list[str] = []
+
+    for entry in walk_files(
+        root,
+        policy=WalkPolicy(symlink_policy=policy),
+        on_event=events.append,
+    ):
+        yielded.append(Path(entry.path).relative_to(root).as_posix())
+        if entry.name == "a.txt":
+            (root / "m").rename(tmp_path / "moved")
+            (root / "m").symlink_to(tmp_path / "outside")
+
+    assert_that(yielded).is_equal_to(["a.txt", "z/after.txt"])
+    assert_that([(event.kind, event.path) for event in events]).is_equal_to(
+        [(WalkEventKind.UNREADABLE_DIRECTORY, root / "m")],
+    )
+    assert_that(events[0].is_issue).is_true()
+
+
+@pytest.mark.parametrize("policy", list(SymlinkPolicy))
+def test_walk_files_reports_a_root_that_links_to_itself(
+    tmp_path: Path,
+    *,
+    policy: SymlinkPolicy,
+) -> None:
+    """A self-linked root is one unreadable directory on every Python version."""
+    root = tmp_path / "loop"
+    root.symlink_to(root)
+
+    yielded, events = _walk(root, WalkPolicy(symlink_policy=policy))
+
+    assert_that(yielded).is_empty()
+    assert_that([(event.kind, event.path) for event in events]).is_equal_to(
+        [(WalkEventKind.UNREADABLE_DIRECTORY, root)],
+    )
+
+
+class _FlakyEntry:
+    """A directory entry whose ``is_dir`` fails although its target is fine.
+
+    Attributes:
+        name: Entry name.
+        path: Entry path as a string.
+    """
+
+    def __init__(self, entry: os.DirEntry[str]) -> None:
+        self.name = entry.name
+        self.path = entry.path
+        self._entry = entry
+
+    def is_symlink(self) -> bool:
+        """Report whether the entry is a symlink.
+
+        Returns:
+            The real answer.
+        """
+        return self._entry.is_symlink()
+
+    def is_dir(self) -> bool:
+        """Fail, as a momentary I/O error does.
+
+        Raises:
+            OSError: Always.
+        """
+        raise OSError(5, "Input/output error")
+
+
+def test_walk_files_recovers_when_the_type_check_of_an_alias_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed ``is_dir`` loses nothing while ``stat`` still answers."""
+    _touch(tmp_path / "real" / "f.txt")
+    _touch(tmp_path / "real" / "sub" / "g.txt")
+    (tmp_path / "a_dir").symlink_to(tmp_path / "real" / "sub")
+    (tmp_path / "a_file").symlink_to(tmp_path / "real" / "f.txt")
+    real_scandir = os.scandir
+
+    def fake_scandir(directory: Any) -> Any:
+        with real_scandir(directory) as handle:
+            entries = [
+                _FlakyEntry(entry) if entry.is_symlink() else entry for entry in handle
+            ]
+        return contextlib.nullcontext(entries)
+
+    monkeypatch.setattr(os, "scandir", fake_scandir)
+
+    yielded, events = _walk(tmp_path, _follow())
+
+    assert_that(yielded).is_equal_to(["a_file", "a_dir/g.txt", "real/f.txt"])
+    assert_that(events).is_empty()
+
+
+def test_walk_files_reports_an_unlistable_directory_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reaching a failed directory again from above adds no second report."""
+    locked = tmp_path / "z"
+    _touch(locked / "x.jpg")
+    (tmp_path / "a").mkdir()
+    link = tmp_path / "a" / "link"
+    link.symlink_to(locked)
+    real_scandir = os.scandir
+
+    def fake_scandir(directory: Any) -> Any:
+        if Path(directory) in (link, locked):
+            raise PermissionError(13, "Permission denied", str(directory))
+        return real_scandir(directory)
+
+    monkeypatch.setattr(os, "scandir", fake_scandir)
+
+    yielded, events = _walk(tmp_path, _follow(max_depth=2))
+
+    assert_that(yielded).is_empty()
+    assert_that([(event.kind, event.path) for event in events]).is_equal_to(
+        [(WalkEventKind.UNREADABLE_DIRECTORY, link)],
+    )

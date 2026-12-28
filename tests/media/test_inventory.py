@@ -20,7 +20,14 @@ from tests.media.ebml_support import AUDIO as MKV_AUDIO
 from tests.media.ebml_support import cluster, matroska, tracks
 from tests.media.signature_support import program_stream
 from winnow.exceptions import MediaError
-from winnow.fs.walk import WalkEvent, WalkEventKind, WalkPolicy
+from winnow.fs.walk import (
+    Location,
+    WalkEvent,
+    WalkEventKind,
+    WalkPolicy,
+    WalkScope,
+)
+from winnow.media import _detect as detect_module
 from winnow.media import detect, inventory
 from winnow.media import registry as registry_module
 from winnow.media import service as service_module
@@ -39,8 +46,9 @@ from winnow.media.inventory import (
     iter_regular_files,
 )
 from winnow.media.registry import create_default_format_registry, detect_media_type
-from winnow.models.config import PathSettings, WinnowConfig
+from winnow.models.config import OrganizeSettings, PathSettings, WinnowConfig
 from winnow.models.enums import SymlinkPolicy
+from winnow.models.evidence import FileSnapshot
 from winnow.models.media import MediaMetadata, MediaType
 from winnow.models.pipeline import PipelineResult, RunMetadata
 from winnow.pipeline import DiscoveryStep, PipelineContext, RunState
@@ -1456,6 +1464,25 @@ def test_follow_trusts_the_opened_file_over_the_pre_check(
     )
 
 
+def _claims(root: Path, events: list[WalkEvent]) -> inventory._FollowClaims:
+    """Build the inventory's name selection for a tree walked under ``FOLLOW``.
+
+    Args:
+        root: Directory being scanned.
+        events: Receives the events.
+
+    Returns:
+        The selection.
+    """
+    reader = inventory._Reader(
+        scope=WalkScope(root, policy=_follow()),
+        registry=create_default_format_registry(),
+        fast=False,
+        report=events.append,
+    )
+    return inventory._FollowClaims(reader, events.append)
+
+
 def test_follow_holds_one_entry_per_untyped_file(tmp_path: Path) -> None:
     """Only the first untyped name keeps its entry; later names keep a path."""
     notes = tmp_path / "notes.txt"
@@ -1465,7 +1492,7 @@ def test_follow_holds_one_entry_per_untyped_file(tmp_path: Path) -> None:
         link.symlink_to(notes)
     status = notes.stat()
     events: list[WalkEvent] = []
-    claims = inventory._FollowClaims(events.append)
+    claims = _claims(tmp_path, events)
     moment = datetime.fromtimestamp(_EARLY, tz=UTC)
     for name in names:
         entry = InventoryEntry(
@@ -1478,6 +1505,7 @@ def test_follow_holds_one_entry_per_untyped_file(tmp_path: Path) -> None:
         classified = inventory._Classified(
             entry=entry,
             opened=inventory._FileState.from_stat(status),
+            location=Location(notes.resolve(), linked=name != notes),
         )
         assert_that(list(claims.offer(classified))).is_empty()
 
@@ -1485,7 +1513,7 @@ def test_follow_holds_one_entry_per_untyped_file(tmp_path: Path) -> None:
 
     assert_that(held.first.path).is_equal_to(names[0])
     assert_that(held.others).is_equal_to(names[1:])
-    assert_that([entry.path for entry in claims.unclaimed()]).is_equal_to(names[:1])
+    assert_that([entry.path for entry in claims.finish()]).is_equal_to(names[:1])
     assert_that([event.path for event in events]).is_equal_to(names[1:])
 
 
@@ -1588,27 +1616,20 @@ def test_follow_reports_a_file_that_vanishes_before_its_pre_check(
 
 def test_follow_reports_a_name_whose_file_is_gone_after_it_was_read(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A name whose file disappears before it is paired is unreadable."""
-    gone = tmp_path / "gone.jpg"
+    gone = _write_jpeg(tmp_path / "gone.jpg")
     events: list[WalkEvent] = []
-    claims = inventory._FollowClaims(events.append)
-    entry = InventoryEntry(
-        path=gone,
-        size_bytes=1,
-        modified=datetime.fromtimestamp(_EARLY, tz=UTC),
-        media_type=MediaType.IMAGE,
-        detection=None,
-    )
 
-    opened = inventory._FileState(
-        device=1,
-        inode=2,
-        size=1,
-        mtime_ns=0,
-        ctime_ns=0,
-    )
-    counted = list(claims.offer(inventory._Classified(entry=entry, opened=opened)))
+    def deleting_detect(path: Path, **kwargs: Any) -> DetectionResult:
+        result = detect(path, **kwargs)
+        path.unlink()
+        return result
+
+    monkeypatch.setattr(inventory, "detect", deleting_detect)
+
+    counted = list(iter_inventory(tmp_path, policy=_follow(), on_event=events.append))
 
     assert_that(counted).is_empty()
     assert_that([(event.kind, event.path) for event in events]).is_equal_to(
@@ -1824,3 +1845,387 @@ def test_detect_stats_and_info_agree_on_a_name(
         assert_that([entry.media_type for entry in named]).is_equal_to(
             [detection.extension_media_type],
         )
+
+
+# --- One judgement per name (#366, PR 490) ------------------------------------
+
+
+def _both(root: Path, config: WinnowConfig) -> tuple[DirectoryStats, list[str]]:
+    """Scan a tree with the statistics and with Discovery.
+
+    Args:
+        root: Directory to scan.
+        config: Configuration both use.
+
+    Returns:
+        The statistics, and Discovery's files relative to the resolved root.
+    """
+    stats = collect_directory_stats(root, policy=WalkPolicy.from_config(config))
+    state = _discover(root, config=config)
+    base = root.resolve()
+    return stats, [media.path.relative_to(base).as_posix() for media in state.files]
+
+
+def _follow_config(**kwargs: Any) -> WinnowConfig:
+    """Return a configuration that follows symlinks.
+
+    Args:
+        kwargs: Further :class:`WinnowConfig` fields.
+
+    Returns:
+        The configuration.
+    """
+    return WinnowConfig(
+        follow_symlinks=True,
+        symlink_policy=SymlinkPolicy.FOLLOW,
+        **kwargs,
+    )
+
+
+def test_follow_depth_limit_keeps_a_linked_subtree(tmp_path: Path) -> None:
+    """A link to a directory does not hide what lies below that directory."""
+    _write_jpeg(tmp_path / "z" / "sub" / "x.jpg")
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "link").symlink_to(tmp_path / "z")
+    config = _follow_config(organize=OrganizeSettings(max_depth=2))
+
+    stats, discovered = _both(tmp_path, config)
+
+    assert_that(dict(stats.counts_by_type)).is_equal_to({MediaType.IMAGE: 1})
+    assert_that(discovered).is_equal_to(["z/sub/x.jpg"])
+
+
+def _link_in_other_case(
+    monkeypatch: pytest.MonkeyPatch,
+    alias: Path,
+    target: Path,
+) -> None:
+    """Link to ``target`` spelled in upper case, as a case-insensitive disk allows.
+
+    On a case-sensitive disk such a link would dangle, so the link names the
+    real file and the two calls that would show the other spelling are
+    emulated: ``Path.resolve`` keeps the link's spelling, and ``os.lstat``
+    finds a file under any spelling.
+
+    Args:
+        monkeypatch: Fixture used for the emulation.
+        alias: The link to create.
+        target: An existing lower-case path.
+    """
+    shouted = target.with_name(target.name.upper())
+    if shouted.exists():
+        alias.symlink_to(shouted)
+        return
+    alias.symlink_to(target)
+    real_resolve = Path.resolve
+    real_lstat = os.lstat
+    base = real_resolve(target)
+
+    def resolve(self: Path, *, strict: bool = False) -> Path:
+        resolved = real_resolve(self, strict=strict)
+        if alias in (self, *self.parents) and resolved.is_relative_to(base):
+            return base.with_name(shouted.name) / resolved.relative_to(base)
+        return resolved
+
+    def lstat(path: Any, **kwargs: Any) -> os.stat_result:
+        spelled = Path(path)
+        if spelled == base.with_name(shouted.name):
+            return real_lstat(base, **kwargs)
+        return real_lstat(path, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    monkeypatch.setattr(os, "lstat", lstat)
+
+
+def test_follow_counts_a_file_linked_in_another_case_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``alias.jpg -> FOO.JPG`` is ``foo.jpg``; its hard link stays a file."""
+    target = _write_jpeg(tmp_path / "foo.jpg")
+    os.link(target, tmp_path / "hard.jpg")
+    _link_in_other_case(monkeypatch, tmp_path / "alias.jpg", target)
+
+    stats, discovered = _both(tmp_path, _follow_config())
+
+    assert_that(stats.total_files).is_equal_to(2)
+    assert_that(stats.total_bytes).is_equal_to(2 * target.stat().st_size)
+    assert_that(dict(stats.skipped_by_reason)).is_equal_to(
+        {WalkEventKind.DUPLICATE: 1},
+    )
+    assert_that(discovered).is_equal_to(["foo.jpg", "hard.jpg"])
+
+
+def test_follow_visits_a_directory_linked_in_another_case_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A directory reached under another spelling is not walked twice."""
+    _write_jpeg(tmp_path / "trips" / "x.jpg")
+    _link_in_other_case(monkeypatch, tmp_path / "alias", tmp_path / "trips")
+
+    stats, discovered = _both(tmp_path, _follow_config())
+
+    assert_that(stats.total_files).is_equal_to(1)
+    assert_that(stats.skipped_by_reason).is_empty()
+    assert_that(discovered).is_equal_to(["trips/x.jpg"])
+
+
+def test_follow_links_do_not_count_excluded_files(tmp_path: Path) -> None:
+    """Links into skipped folders are skipped for the same reason."""
+    _write_jpeg(tmp_path / "keep.jpg")
+    for number, folder in enumerate((".winnow-backups", ".winnow-staging", "private")):
+        _write_jpeg(tmp_path / folder / "x.jpg")
+        (tmp_path / f"link{number}").symlink_to(tmp_path / folder)
+        (tmp_path / f"link{number}.jpg").symlink_to(tmp_path / folder / "x.jpg")
+    config = _follow_config(paths=PathSettings(exclude_patterns=["private"]))
+
+    stats, discovered = _both(tmp_path, config)
+
+    assert_that(stats.total_files).is_equal_to(1)
+    assert_that(dict(stats.skipped_by_reason)).is_equal_to(
+        {WalkEventKind.HIDDEN: 6, WalkEventKind.EXCLUDED: 3},
+    )
+    assert_that(discovered).is_equal_to(["keep.jpg"])
+
+
+@pytest.mark.parametrize("fast", [False, True])
+@pytest.mark.parametrize("when", ["before-open", "after-open"])
+@pytest.mark.parametrize("policy", [SymlinkPolicy.SKIP, SymlinkPolicy.FOLLOW])
+def test_stats_counts_nothing_outside_the_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    policy: SymlinkPolicy,
+    when: str,
+    fast: bool,
+) -> None:
+    """A name that leads out of the root by the time it is read is unreadable."""
+    root = tmp_path / "root"
+    outside = _write_jpeg(tmp_path / "outside.jpg", size=(64, 64))
+    kept = _write_jpeg(root / "a.jpg")
+    swapped = _write_jpeg(root / "b.jpg")
+    name = "_open_stat" if fast else "detect"
+    real_read = getattr(inventory, name)
+
+    def swapping_read(path: Path, **kwargs: Any) -> Any:
+        early = None if when == "before-open" else real_read(path, **kwargs)
+        if path == swapped and not swapped.is_symlink():
+            swapped.unlink()
+            swapped.symlink_to(outside)
+        return early if early is not None else real_read(path, **kwargs)
+
+    monkeypatch.setattr(inventory, name, swapping_read)
+
+    stats = collect_directory_stats(
+        root,
+        policy=WalkPolicy(symlink_policy=policy),
+        fast=fast,
+    )
+
+    assert_that(stats.total_files).is_equal_to(1)
+    assert_that(stats.total_bytes).is_equal_to(kept.stat().st_size)
+    assert_that(stats.unreadable_examples).is_equal_to((swapped,))
+
+
+def test_stats_does_not_open_a_name_that_already_leads_outside(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A link retargeted after the walk's check is refused before it is read."""
+    root = tmp_path / "root"
+    outside = _write_jpeg(tmp_path / "outside.jpg")
+    _write_jpeg(root / "a.jpg")
+    target = _write_jpeg(root / "z.jpg")
+    link = root / "b_link.jpg"
+    link.symlink_to(target)
+
+    def retarget() -> None:
+        link.unlink()
+        link.symlink_to(outside)
+
+    _act_before_second_name(monkeypatch, retarget)
+    calls = _spy_detect(monkeypatch)
+
+    stats = collect_directory_stats(root, policy=_follow())
+
+    assert_that(calls).is_equal_to([root / "a.jpg", target])
+    assert_that(stats.unreadable_examples).is_equal_to((link,))
+
+
+def _rewrite_after_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+    target: Path,
+    contents: list[bytes],
+) -> None:
+    """Rewrite a file between the detector's snapshot and its content read.
+
+    Args:
+        monkeypatch: Fixture used to wrap the detector's snapshot.
+        target: The file, the only one detected.
+        contents: What each detection in turn finds; then it stays.
+    """
+    real_snapshot = detect_module._opened_snapshot
+
+    def rewriting_snapshot(path: Path, handle: Any) -> FileSnapshot | None:
+        snapshot = real_snapshot(path, handle)
+        if contents:
+            target.write_bytes(contents.pop(0))
+        return snapshot
+
+    monkeypatch.setattr(detect_module, "_opened_snapshot", rewriting_snapshot)
+
+
+@pytest.mark.parametrize("policy", [SymlinkPolicy.SKIP, SymlinkPolicy.FOLLOW])
+def test_stats_reads_a_file_rewritten_during_detection_again(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    policy: SymlinkPolicy,
+) -> None:
+    """Size and type come from one state of a file that changes once."""
+    target = _write_jpeg(tmp_path / "photo.jpg")
+    audio = (FIXTURE_DIR / "sample.mp3").read_bytes()
+    _rewrite_after_snapshot(monkeypatch, target, [audio])
+
+    stats = collect_directory_stats(
+        tmp_path,
+        policy=WalkPolicy(symlink_policy=policy),
+    )
+
+    assert_that(dict(stats.counts_by_type)).is_equal_to({MediaType.AUDIO: 1})
+    assert_that(stats.total_bytes).is_equal_to(len(audio))
+    assert_that(stats.complete).is_true()
+
+
+def test_stats_reports_a_file_that_keeps_changing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A file rewritten during both reads is unreadable, never a mixture."""
+    target = _write_jpeg(tmp_path / "photo.jpg")
+    audio = (FIXTURE_DIR / "sample.mp3").read_bytes()
+    _rewrite_after_snapshot(monkeypatch, target, [audio, audio + b"\0", b"unused"])
+
+    stats = collect_directory_stats(tmp_path)
+
+    assert_that(stats.total_files).is_equal_to(0)
+    assert_that(stats.unreadable_examples).is_equal_to((target,))
+
+
+@pytest.mark.parametrize("suffix", [".jpg", ".txt"])
+def test_follow_rechecks_names_counted_through_a_link(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    suffix: str,
+) -> None:
+    """A counted target replaced by a link leaves the result incomplete.
+
+    The first name counts ``z``; ``z`` then becomes a link to ``y``, so no
+    later name leads to the counted file and only a final check sees it.
+    """
+    target = tmp_path / f"z{suffix}"
+    other = tmp_path / f"y{suffix}"
+    if suffix == ".jpg":
+        _write_jpeg(target)
+        _write_jpeg(other, size=(64, 64))
+    else:
+        target.write_text("just text\n")
+        other.write_text("some other text\n")
+    first = tmp_path / f"a_link{suffix}"
+    first.symlink_to(target)
+
+    def replace_target() -> None:
+        target.unlink()
+        target.symlink_to(other)
+
+    _act_before_second_name(monkeypatch, replace_target)
+
+    stats = collect_directory_stats(tmp_path, policy=_follow())
+
+    assert_that(stats.complete).is_false()
+    assert_that(stats.unreadable_examples).is_equal_to((first,))
+
+
+@pytest.mark.parametrize("policy", list(SymlinkPolicy))
+def test_stats_and_discovery_report_a_root_that_links_to_itself(
+    tmp_path: Path,
+    *,
+    policy: SymlinkPolicy,
+) -> None:
+    """A self-linked root is one unreadable directory for both scans."""
+    root = tmp_path / "loop"
+    root.symlink_to(root)
+    config = WinnowConfig(
+        follow_symlinks=policy is SymlinkPolicy.FOLLOW,
+        symlink_policy=policy,
+    )
+
+    stats = collect_directory_stats(root, policy=WalkPolicy.from_config(config))
+    state = _discover(root, config=config)
+
+    assert_that(stats.total_files).is_equal_to(0)
+    assert_that(stats.unreadable_directory_examples).is_equal_to((root,))
+    assert_that(state.files).is_empty()
+    assert_that(state.result.errors).is_length(1)
+
+
+@pytest.mark.parametrize("change", ["deleted", "rewritten"])
+def test_follow_final_check_compares_the_counted_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    change: str,
+) -> None:
+    """A file counted through a link and changed later is reported once.
+
+    The file lies in a dot-folder, so the link is its only name and only the
+    final check can notice.
+    """
+    target = _write_jpeg(tmp_path / ".albums" / "x.jpg")
+    link = tmp_path / "a_link.jpg"
+    link.symlink_to(target)
+    _write_jpeg(tmp_path / "b.jpg")
+    if change == "deleted":
+        _act_before_second_name(monkeypatch, target.unlink)
+    else:
+        content = b"x" * (target.stat().st_size + 1)
+        _act_before_second_name(monkeypatch, lambda: target.write_bytes(content))
+
+    stats = collect_directory_stats(tmp_path, policy=_follow())
+
+    assert_that(stats.total_files).is_equal_to(2)
+    assert_that(stats.unreadable_examples).is_equal_to((link,))
+
+
+def test_follow_accepts_a_link_that_spells_the_root_differently(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A target below another spelling of the root is inside the root."""
+    root = tmp_path / "library"
+    target = _write_jpeg(root / "x.jpg")
+    alias = root / "a.jpg"
+    alias.symlink_to(target)
+    other = tmp_path.resolve() / "LIBRARY"
+    real_resolve = Path.resolve
+    real_lstat = os.lstat
+
+    def resolve(self: Path, *, strict: bool = False) -> Path:
+        if self == alias:
+            return other / "x.jpg"
+        return real_resolve(self, strict=strict)
+
+    def lstat(path: Any, **kwargs: Any) -> os.stat_result:
+        return real_lstat(root if Path(path) == other else path, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    monkeypatch.setattr(os, "lstat", lstat)
+
+    stats = collect_directory_stats(root, policy=_follow())
+
+    assert_that(stats.total_files).is_equal_to(1)
+    assert_that(dict(stats.skipped_by_reason)).is_equal_to(
+        {WalkEventKind.DUPLICATE: 1},
+    )
