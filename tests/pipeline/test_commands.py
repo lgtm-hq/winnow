@@ -2,19 +2,34 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import Mapping
+from dataclasses import dataclass, fields
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 from assertpy import assert_that
 
 from winnow.exceptions import PipelineError
-from winnow.fs import BackupOptions, FileOperation
+from winnow.fs import BackupOptions, FileOperation, OperationLog
 from winnow.pipeline import (
     Command,
     CopyFile,
     CreateDirectory,
     DeleteFile,
     MoveFile,
+)
+from winnow.pipeline._command_fields import (
+    Decoder,
+    decode_int,
+    decode_path,
+    decode_str,
+)
+from winnow.pipeline.commands import _COMMAND_REGISTRY
+from winnow.pipeline.saga_schema import (
+    ARGS_SCHEMA_VERSION,
+    READABLE_ARGS_SCHEMA_VERSIONS,
 )
 
 
@@ -287,24 +302,33 @@ def test_execute_failure_wraps_error_and_leaves_filesystem_unchanged(
             backup=BackupOptions(directory=Path("bak"), suffix=".old"),
         ),
         CopyFile(source=Path("a.txt"), destination=Path("b.txt")),
+        CopyFile(
+            source=Path("/in/a\udcff.txt"),
+            destination=Path("/out/b c.txt"),
+            backup=BackupOptions(enabled=False, suffix=""),
+        ),
         DeleteFile(path=Path("a.txt")),
         DeleteFile(path=Path("a.txt"), backup=False),
+        CreateDirectory(path=Path("dir")),
         CreateDirectory(path=Path("dir"), parents=False, exist_ok=True),
     ],
     ids=[
         "move",
         "move_with_backup_options",
         "copy",
+        "copy_undecodable_name_backup_off",
         "delete",
         "delete_no_backup",
         "create_directory",
+        "create_directory_flags_flipped",
     ],
 )
 def test_command_serialization_round_trips(command: Command) -> None:
-    """Serializing then deserializing a command reproduces it exactly."""
-    restored = Command.from_dict(command.to_dict())
+    """A command survives its bare form and the saga log's JSON envelope."""
+    logged = json.dumps({**command.to_dict(), "schema": ARGS_SCHEMA_VERSION})
 
-    assert_that(restored).is_equal_to(command)
+    assert_that(Command.from_dict(command.to_dict())).is_equal_to(command)
+    assert_that(Command.from_dict(json.loads(logged))).is_equal_to(command)
 
 
 def test_to_dict_includes_command_type() -> None:
@@ -335,4 +359,288 @@ def test_from_dict_missing_required_field_raises() -> None:
     with pytest.raises(PipelineError) as excinfo:
         Command.from_dict({"command": "move_file", "source": "a"})
 
-    assert_that(str(excinfo.value)).contains("missing string field 'destination'")
+    assert_that(str(excinfo.value)).contains("missing required field 'destination'")
+
+
+@pytest.mark.parametrize(
+    ("logged", "expected"),
+    [
+        (
+            '{"backup": true, "command": "move_file", "destination": "/out/a", '
+            '"schema": 1, "source": "/in/a"}',
+            MoveFile(source=Path("/in/a"), destination=Path("/out/a")),
+        ),
+        (
+            '{"backup": {"directory": null, "enabled": true, "suffix": ".bak"}, '
+            '"command": "copy_file", "destination": "/out/a", "schema": 1, '
+            '"source": "/in/a"}',
+            CopyFile(
+                source=Path("/in/a"),
+                destination=Path("/out/a"),
+                backup=BackupOptions(),
+            ),
+        ),
+        (
+            '{"backup": {"directory": "bak", "enabled": false, "suffix": ".old"}, '
+            '"command": "delete_file", "path": "a", "schema": 1}',
+            DeleteFile(
+                path=Path("a"),
+                backup=BackupOptions(
+                    enabled=False,
+                    directory=Path("bak"),
+                    suffix=".old",
+                ),
+            ),
+        ),
+        (
+            '{"command": "create_directory", "exist_ok": true, "parents": false, '
+            '"path": "/out/d", "schema": 1}',
+            CreateDirectory(path=Path("/out/d"), parents=False, exist_ok=True),
+        ),
+    ],
+    ids=["move", "copy", "delete", "create_directory"],
+)
+def test_from_dict_reads_records_written_by_released_versions(
+    logged: str,
+    expected: Command,
+) -> None:
+    """Literal schema 1 rows, as every release since 0.29.0 wrote them, decode."""
+    assert_that(Command.from_dict(json.loads(logged))).is_equal_to(expected)
+
+
+def test_from_dict_fills_omitted_optional_fields_with_defaults() -> None:
+    """Omitted fields take their dataclass defaults, nested ones included."""
+    directory = Command.from_dict({"command": "create_directory", "path": "d"})
+    delete = Command.from_dict(
+        {"command": "delete_file", "path": "a", "backup": {"directory": "bak"}},
+    )
+
+    assert_that(directory).is_equal_to(CreateDirectory(path=Path("d")))
+    assert_that(delete).is_equal_to(
+        DeleteFile(path=Path("a"), backup=BackupOptions(directory=Path("bak"))),
+    )
+
+
+_VALID_FIELDS: dict[str, dict[str, object]] = {
+    "move_file": {"source": "a", "destination": "b", "backup": True},
+    "copy_file": {"source": "a", "destination": "b", "backup": True},
+    "delete_file": {"path": "a", "backup": True},
+    "create_directory": {"path": "d", "parents": True, "exist_ok": False},
+}
+_NOT_BOOLEANS: tuple[object, ...] = ("false", "true", "", 0, 1, 1.0, None, [], {})
+_NOT_PATHS: tuple[object, ...] = ("", "a\0b", "\ud800", 1, True, None, ["a"], {})
+_NOT_BACKUPS: tuple[object, ...] = (
+    "false",
+    0,
+    1,
+    None,
+    [],
+    {"enabled": "false"},
+    {"enabled": 1},
+    {"enabled": None},
+    {"directory": ""},
+    {"directory": "a\0b"},
+    {"directory": 5},
+    {"suffix": None},
+    {"suffix": 5},
+    {"suffix": "\0"},
+    {"suffix": "/../a"},
+    {"enabled": True, "dir": "bak"},
+)
+_MALFORMED_FIELDS = [
+    pytest.param(command, name, value, id=f"{command}-{name}-{value!r}")
+    for command, names, values in (
+        ("create_directory", ("parents", "exist_ok"), _NOT_BOOLEANS),
+        ("create_directory", ("path",), _NOT_PATHS),
+        ("delete_file", ("path",), _NOT_PATHS),
+        ("move_file", ("source", "destination"), _NOT_PATHS),
+        ("copy_file", ("source", "destination"), _NOT_PATHS),
+        ("move_file", ("backup",), _NOT_BACKUPS),
+        ("copy_file", ("backup",), _NOT_BACKUPS),
+        ("delete_file", ("backup",), _NOT_BACKUPS),
+    )
+    for name in names
+    for value in values
+]
+
+
+@pytest.mark.parametrize(("command", "name", "value"), _MALFORMED_FIELDS)
+def test_from_dict_rejects_malformed_field(
+    command: str,
+    name: str,
+    value: object,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A wrongly typed value is refused by name and nothing on disk changes."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "a").write_text("keep\n", encoding="utf-8")
+    payload = {"command": command, **_VALID_FIELDS[command], name: value}
+
+    with pytest.raises(PipelineError) as excinfo:
+        Command.from_dict(payload)
+
+    assert_that(excinfo.value.message).contains(command, f"field '{name}'")
+    assert_that(excinfo.value.context.operation).is_equal_to(
+        "pipeline.command.from_dict",
+    )
+    assert_that([path.name for path in tmp_path.iterdir()]).is_equal_to(["a"])
+    assert_that((tmp_path / "a").read_text(encoding="utf-8")).is_equal_to("keep\n")
+
+
+def test_from_dict_names_the_malformed_nested_backup_option() -> None:
+    """An error inside the backup options names both the field and the option."""
+    with pytest.raises(PipelineError) as excinfo:
+        Command.from_dict(
+            {"command": "delete_file", "path": "a", "backup": {"enabled": "false"}},
+        )
+
+    assert_that(excinfo.value.message).contains("field 'backup'", "field 'enabled'")
+
+
+@pytest.mark.parametrize("command", _VALID_FIELDS)
+def test_from_dict_rejects_unknown_fields(command: str) -> None:
+    """A field this version does not know is refused, never dropped silently."""
+    payload = {"command": command, **_VALID_FIELDS[command], "identity": "x"}
+
+    with pytest.raises(PipelineError) as excinfo:
+        Command.from_dict(payload)
+
+    assert_that(excinfo.value.message).contains(command, "unknown field", "identity")
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [0, 2, 99, -1, True, 1.0, "1", None, [1]],
+    ids=repr,
+)
+def test_from_dict_rejects_unsupported_schema(schema: object) -> None:
+    """Only the integer version tags this version can read are accepted."""
+    payload = {**DeleteFile(path=Path("a")).to_dict(), "schema": schema}
+
+    with pytest.raises(PipelineError) as excinfo:
+        Command.from_dict(payload)
+
+    assert_that(excinfo.value.message).contains("schema")
+
+
+@pytest.mark.parametrize("data", [None, [], "move_file", 1], ids=repr)
+def test_from_dict_rejects_payload_that_is_not_a_mapping(data: object) -> None:
+    """A JSON document that is not an object raises PipelineError."""
+    row = json.loads(json.dumps({"args": data}))
+
+    with pytest.raises(PipelineError) as excinfo:
+        Command.from_dict(row["args"])
+
+    assert_that(excinfo.value.message).contains("not a mapping")
+
+
+def test_written_schema_version_is_readable() -> None:
+    """The version the saga log writes, and version 1, can both be read back."""
+    assert_that(READABLE_ARGS_SCHEMA_VERSIONS).contains(1, ARGS_SCHEMA_VERSION)
+
+
+@pytest.mark.parametrize("name", list(_COMMAND_REGISTRY))
+def test_registered_commands_declare_a_decoder_per_field(name: str) -> None:
+    """Each command decodes exactly its own fields, none named like the envelope."""
+    command_type = _COMMAND_REGISTRY[name]
+    names = {spec.name for spec in fields(command_type) if spec.init}
+
+    assert_that(set(command_type._decoders)).is_equal_to(names)
+    assert_that(names & {"command", "schema"}).is_empty()
+
+
+@dataclass(slots=True)
+class _IdentifiedDelete(DeleteFile):
+    """Delete command extended with typed fields, as later versions will add."""
+
+    command_name: ClassVar[str] = "identified_delete"
+    _decoders: ClassVar[Mapping[str, Decoder]] = {
+        **DeleteFile._decoders,
+        "size": decode_int,
+        "digest": decode_str,
+    }
+
+    size: int = 0
+    digest: str = ""
+
+
+@dataclass(slots=True)
+class _UndeclaredField(Command):
+    """Command that forgot to declare how its ``size`` field is decoded."""
+
+    command_name: ClassVar[str] = "undeclared_field"
+    _decoders: ClassVar[Mapping[str, Decoder]] = {"path": decode_path}
+
+    path: Path
+    size: int = 0
+
+    def _apply(self) -> OperationLog:
+        """Do nothing; the command is only decoded."""
+        raise NotImplementedError
+
+    def _revert(self, log: OperationLog) -> None:
+        """Do nothing; the command is only decoded."""
+        raise NotImplementedError
+
+
+@pytest.mark.parametrize(
+    ("size", "digest"),
+    [(0, ""), (1, "false"), (2**63, "0")],
+    ids=["falsy", "boolean_lookalikes", "large"],
+)
+def test_extension_fields_keep_type_and_value(
+    size: int,
+    digest: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Integer and string fields come back with their own type and value."""
+    monkeypatch.setitem(_COMMAND_REGISTRY, "identified_delete", _IdentifiedDelete)
+    command = _IdentifiedDelete(path=Path("a"), size=size, digest=digest)
+
+    restored = Command.from_dict(json.loads(json.dumps(command.to_dict())))
+
+    assert_that(restored).is_equal_to(command)
+    assert_that(getattr(restored, "size", None)).is_type_of(int)
+    assert_that(getattr(restored, "digest", None)).is_type_of(str)
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("size", True),
+        ("size", "1"),
+        ("size", 1.0),
+        ("size", None),
+        ("digest", False),
+        ("digest", 1),
+        ("digest", None),
+    ],
+)
+def test_extension_fields_reject_other_types(
+    name: str,
+    value: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Integer and string fields are never converted from another type."""
+    monkeypatch.setitem(_COMMAND_REGISTRY, "identified_delete", _IdentifiedDelete)
+    payload = {"command": "identified_delete", "path": "a", name: value}
+
+    with pytest.raises(PipelineError) as excinfo:
+        Command.from_dict(payload)
+
+    assert_that(excinfo.value.message).contains(f"field '{name}'")
+
+
+@pytest.mark.parametrize("payload", [{}, {"size": 1}], ids=["omitted", "present"])
+def test_field_without_a_decoder_is_rejected(
+    payload: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A field whose command declares no decoder is refused, not guessed."""
+    monkeypatch.setitem(_COMMAND_REGISTRY, "undeclared_field", _UndeclaredField)
+
+    with pytest.raises(PipelineError) as excinfo:
+        Command.from_dict({"command": "undeclared_field", "path": "a", **payload})
+
+    assert_that(excinfo.value.message).contains("field 'size'", "no decoder")

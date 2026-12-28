@@ -18,6 +18,13 @@ SCHEMA_VERSION = 1
 ARGS_SCHEMA_VERSION = 1
 """Version tag stored alongside serialized command arguments."""
 
+READABLE_ARGS_SCHEMA_VERSIONS = frozenset({1})
+"""Argument versions ``Command.from_dict`` can decode.
+
+Raising :data:`ARGS_SCHEMA_VERSION` means adding the new version here. Keep the
+older ones, or records written by earlier releases can no longer be read.
+"""
+
 
 def _status_check(column: str, values: type[SessionStatus | CommandStatus]) -> str:
     """Render a ``CHECK`` constraint restricting ``column`` to enum values.
@@ -85,6 +92,7 @@ MIGRATIONS: tuple[Migration, ...] = ()
 __all__ = [
     "ARGS_SCHEMA_VERSION",
     "MIGRATIONS",
+    "READABLE_ARGS_SCHEMA_VERSIONS",
     "SCHEMA_STATEMENTS",
     "SCHEMA_VERSION",
 ]

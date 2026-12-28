@@ -15,7 +15,8 @@ from __future__ import annotations
 
 import shutil
 from abc import ABC, abstractmethod
-from dataclasses import MISSING, dataclass, field, fields
+from collections.abc import Mapping
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import ClassVar
 
@@ -30,8 +31,18 @@ from winnow.fs import (
     restore_backup,
 )
 from winnow.fs.errors import FileSystemOperationError
+from winnow.pipeline._command_fields import (
+    Decoder,
+    decode_backup,
+    decode_bool,
+    decode_fields,
+    decode_int,
+    decode_path,
+)
+from winnow.pipeline.saga_schema import READABLE_ARGS_SCHEMA_VERSIONS
 
 _FS_ERRORS = (FileSystemOperationError, OSError, shutil.Error)
+_ENVELOPE_KEYS = frozenset({"command", "schema"})
 
 
 @dataclass(slots=True)
@@ -45,10 +56,12 @@ class Command(ABC):
 
     Subclasses implement :meth:`_apply` and :meth:`_revert`; the base class
     handles execution-state tracking, error wrapping, and dict serialization
-    derived from the subclass's dataclass fields.
+    derived from the subclass's dataclass fields. Each subclass lists a decoder
+    for every field in ``_decoders``; a field without one cannot be decoded.
     """
 
     command_name: ClassVar[str]
+    _decoders: ClassVar[Mapping[str, Decoder]] = {}
     _execute_path_field: ClassVar[str] = "path"
     _undo_path_field: ClassVar[str] = "path"
 
@@ -130,15 +143,34 @@ class Command(ABC):
     def from_dict(data: dict[str, object]) -> Command:
         """Reconstruct a command from its serialized representation.
 
+        Decoding is strict and touches no files. Two forms are readable, both
+        with the same fields:
+
+        - the plain :meth:`to_dict` result, which has no ``schema`` tag and is
+          read as version 1;
+        - a saga log record, which adds an integer ``schema`` tag.
+
+        A field may be omitted only when its dataclass has a default for it.
+        Values are never converted from another type, and unknown fields are
+        refused rather than dropped.
+
         Args:
-            data: Mapping produced by :meth:`to_dict`.
+            data: Mapping produced by :meth:`to_dict`, optionally tagged.
 
         Returns:
             A fresh, unexecuted command instance.
 
         Raises:
-            PipelineError: When the command type is missing or unknown.
+            PipelineError: When the command type is missing or unknown, the
+                schema version is unsupported, or a field is missing, unknown
+                or malformed.
         """
+        if not isinstance(data, Mapping):
+            raise PipelineError(
+                "serialized command is not a mapping",
+                operation="pipeline.command.from_dict",
+                details={"type": type(data).__name__},
+            )
         name = data.get("command")
         if not isinstance(name, str):
             raise PipelineError(
@@ -146,38 +178,34 @@ class Command(ABC):
                 operation="pipeline.command.from_dict",
                 details={"data": dict(data)},
             )
-        command_type = _COMMAND_REGISTRY.get(name)
-        if command_type is None:
+        try:
+            _check_schema(data)
+            command_type = _COMMAND_REGISTRY.get(name)
+            if command_type is None:
+                raise PipelineError(
+                    "unknown pipeline command type",
+                    operation="pipeline.command.from_dict",
+                    details={"command": name},
+                )
+            return command_type._from_dict(data)
+        except ValueError as error:
             raise PipelineError(
-                "unknown pipeline command type",
+                f"cannot decode serialized command '{name}': {error}",
                 operation="pipeline.command.from_dict",
-                details={"command": name},
-            )
-        return command_type._from_dict(data)
+                details={"data": dict(data)},
+            ) from error
 
     @classmethod
-    def _from_dict(cls, data: dict[str, object]) -> Command:
+    def _from_dict(cls, data: Mapping[str, object]) -> Command:
         """Build a concrete command from its serialized fields.
 
-        Field values are decoded by annotation: ``Path`` fields are required
-        strings, ``backup`` fields accept bools or backup-option dicts, and
-        remaining fields fall back to their dataclass defaults.
-
         Raises:
-            PipelineError: When a required path field is missing.
+            ValueError: When a field is missing, unknown or malformed.
         """
-        kwargs: dict[str, object] = {}
-        for spec in fields(cls):
-            if not spec.init:
-                continue
-            default = None if spec.default is MISSING else spec.default
-            if spec.type == "Path":
-                kwargs[spec.name] = Path(_require_str(data, spec.name))
-            elif spec.type == "bool | BackupOptions":
-                kwargs[spec.name] = _backup_from_dict(data.get(spec.name, default))
-            else:
-                kwargs[spec.name] = bool(data.get(spec.name, default))
-        return cls(**kwargs)
+        payload = {
+            key: value for key, value in data.items() if key not in _ENVELOPE_KEYS
+        }
+        return cls(**decode_fields(fields(cls), cls._decoders, payload))
 
     @abstractmethod
     def _apply(self) -> OperationLog:
@@ -200,6 +228,11 @@ class _TransferCommand(Command):
 
     _execute_path_field: ClassVar[str] = "source"
     _undo_path_field: ClassVar[str] = "destination"
+    _decoders: ClassVar[Mapping[str, Decoder]] = {
+        "source": decode_path,
+        "destination": decode_path,
+        "backup": decode_backup,
+    }
 
     source: Path
     destination: Path
@@ -281,6 +314,10 @@ class DeleteFile(Command):
     """
 
     command_name: ClassVar[str] = "delete_file"
+    _decoders: ClassVar[Mapping[str, Decoder]] = {
+        "path": decode_path,
+        "backup": decode_backup,
+    }
 
     path: Path
     backup: bool | BackupOptions = True
@@ -318,6 +355,11 @@ class CreateDirectory(Command):
     """
 
     command_name: ClassVar[str] = "create_directory"
+    _decoders: ClassVar[Mapping[str, Decoder]] = {
+        "path": decode_path,
+        "parents": decode_bool,
+        "exist_ok": decode_bool,
+    }
 
     path: Path
     parents: bool = True
@@ -367,34 +409,20 @@ def _backup_to_dict(backup: bool | BackupOptions) -> object:
     return backup
 
 
-def _backup_from_dict(value: object) -> bool | BackupOptions:
-    """Deserialize a backup configuration produced by :func:`_backup_to_dict`."""
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, dict):
-        directory = value.get("directory")
-        return BackupOptions(
-            enabled=bool(value.get("enabled", True)),
-            directory=Path(directory) if isinstance(directory, str) else None,
-            suffix=str(value.get("suffix", ".bak")),
-        )
-    return True
-
-
-def _require_str(data: dict[str, object], key: str) -> str:
-    """Return a required string field from serialized command data.
+def _check_schema(data: Mapping[str, object]) -> None:
+    """Refuse a payload tagged with a version this release cannot read.
 
     Raises:
-        PipelineError: When the field is missing or not a string.
+        ValueError: When the tag is not an integer or not a readable version.
     """
-    value = data.get(key)
-    if not isinstance(value, str):
-        raise PipelineError(
-            f"serialized command is missing string field '{key}'",
-            operation="pipeline.command.from_dict",
-            details={"data": dict(data)},
-        )
-    return value
+    if "schema" not in data:
+        return
+    try:
+        version = decode_int(data["schema"])
+    except ValueError as error:
+        raise ValueError(f"schema version: {error}") from error
+    if version not in READABLE_ARGS_SCHEMA_VERSIONS:
+        raise ValueError(f"unsupported schema version {version}")
 
 
 def _wrap_error(
