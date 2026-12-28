@@ -35,9 +35,9 @@ _REUSABLE = re.compile(
     r"^lgtm-hq/lgtm-ci/\.github/workflows/(?P<name>[^@]+)@(?P<pin>\S+)",
     re.IGNORECASE,
 )
-# The lgtm-ci commit the table below was read from: v0.116.3. Every caller
+# The lgtm-ci commit the table below was read from: v0.130.1. Every caller
 # must pin it, so moving the pin means reading the table again.
-_LGTM_CI_COMMIT = "0c373f1252e0fe23a1e119df639b51d63b02b7d8"
+_LGTM_CI_COMMIT = "0264c52ec2482138b16cc3238d5f42d280cb3b65"
 
 
 @dataclass(frozen=True)
@@ -70,9 +70,9 @@ _TABLE = {
     "reusable-auto-rerun-on-infra-failure.yml": _presets("github-results"),
     "reusable-build-python-dist.yml": _presets("python-dist"),
     "reusable-codeql.yml": _presets("github-tooling"),
-    "reusable-dependency-review.yml": _presets("github-tooling"),
+    "reusable-dependency-review.yml": _presets("dependency-review", "github-tooling"),
     "reusable-docker.yml": _presets("docker"),
-    "reusable-ghcr-cleanup.yml": _presets("github-tooling"),
+    "reusable-ghcr-cleanup.yml": _presets("ghcr-cleanup", "github-tooling"),
     "reusable-github-release.yml": _presets("github-tooling"),
     "reusable-main-failure-notifier.yml": _presets("github-minimal"),
     "reusable-pr-auto-assign.yml": _presets("github-tooling"),
@@ -87,7 +87,7 @@ _TABLE = {
         "release-version-pr",
         "github-minimal",
     ),
-    "reusable-sbom.yml": _presets("sbom"),
+    "reusable-sbom.yml": _presets("sbom", "sbom-private"),
     "reusable-scorecards.yml": _presets("scorecard"),
     "reusable-security-audit.yml": _presets("quality"),
     "reusable-semantic-pr-title.yml": _presets("github-minimal"),

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "winnow-media"
-version = "0.37.21"
+version = "0.38.0"
 description = "Winnow your media library — organize photos and videos, detect duplicates, and keep the best copies."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -77,7 +77,7 @@ dev = [
   "bandit>=1.9.4",
   "black>=26.10.1",
   "hypothesis>=6.170.17",
-  "lintro==0.183.3",
+  "lintro==0.195.0",
   "mypy>=2.4.1",
   "pydoclint>=0.12.0",
   "pytest>=9.2.0",
@@ -118,6 +118,16 @@ module = ["numpy", "numpy.*"]
 follow_imports = "skip"
 follow_imports_for_stubs = true
 
+# assertpy 2.x ships inline type stubs: ``assert_that`` is a set of overloads
+# bounded by large structural protocols. Following them makes a cold mypy run
+# exceed lintro's 60 s limit in CI (lintro 0.184.2 image) and reports
+# ``_ObjectAssertion[float | None]`` errors in tests. Treat assertpy as untyped
+# (``Any``), as it was before 2.x. py-lintro applies the same override.
+[[tool.mypy.overrides]]
+module = ["assertpy"]
+follow_imports = "skip"
+ignore_missing_imports = true
+
 [tool.lintro]
 line_length = 88
 
@@ -153,3 +163,7 @@ module = [
   "tests.security.test_path_validator_properties",
 ]
 disallow_untyped_decorators = false
+
+# Pillow ImageMath crash with no patched release; see .osv-scanner.toml.
+[tool.lintro.pip_audit]
+ignore_vulns = ["CVE-2026-137940", "GHSA-rr9w-vmjp-9cg9"]
