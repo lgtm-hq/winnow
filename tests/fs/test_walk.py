@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -740,3 +741,35 @@ def test_scope_refuses_a_path_not_built_from_its_root(
 
     with pytest.raises(ValueError, match="is not below"):
         scope.locate(tmp_path / path)
+
+
+@pytest.mark.parametrize("junction", ["sub", "sub/deep"])
+def test_scope_resolves_names_below_a_windows_junction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    junction: str,
+) -> None:
+    """A junction is no symlink to Windows, but it redirects like one."""
+    name = _touch(tmp_path / "sub" / "deep" / "a.txt")
+    scope = WalkScope(tmp_path, policy=WalkPolicy())
+    real_lstat = os.lstat
+    resolved: list[Path] = []
+
+    def lstat(path: str | Path, **kwargs: Any) -> Any:
+        status = real_lstat(path, **kwargs)
+        if Path(path) != tmp_path / junction:
+            return status
+        return SimpleNamespace(st_mode=status.st_mode, st_reparse_tag=0xA0000003)
+
+    def resolve(path: Path, *, strict: bool = False) -> Path:
+        resolved.append(path)
+        return path
+
+    monkeypatch.setattr(os, "lstat", lstat)
+    monkeypatch.setattr(Path, "resolve", resolve)
+
+    scope.locate(tmp_path / "b.txt")
+    assert_that(resolved).is_empty()
+    scope.locate(name)
+    assert_that(resolved).contains(name)

@@ -65,6 +65,9 @@ DIRECTORY_CHANGED: Final[str] = "directory was replaced before it was listed"
 LINK_CHANGED: Final[str] = "link changed while it was read"
 """Event message for a name that no longer leads to the file it was read as."""
 
+_JUNCTION_TAG: Final = 0xA0000003
+"""``stat.IO_REPARSE_TAG_MOUNT_POINT``, which Python defines on Windows only."""
+
 ALWAYS_SKIPPED: Final[frozenset[str]] = frozenset(
     {".winnow-backups", ".winnow-staging"},
 )
@@ -330,7 +333,7 @@ class WalkScope:
             return False
         name = str(path)
         for _ in below:
-            if os.path.islink(name):
+            if _is_redirect(name):
                 return False
             name = os.path.dirname(name)
         return True
@@ -435,6 +438,25 @@ def _resolve(path: Path) -> Path:
     if resolved.is_symlink():
         raise OSError(errno.ELOOP, SYMLINK_LOOP, str(path))
     return resolved
+
+
+def _is_redirect(name: str) -> bool:
+    """Report whether a name is a symlink or a Windows directory junction.
+
+    Args:
+        name: The name.
+
+    Returns:
+        ``True`` when it leads somewhere else; ``False`` when it is missing.
+    """
+    try:
+        status = os.lstat(name)
+    except OSError:
+        return False
+    return (
+        stat.S_ISLNK(status.st_mode)
+        or getattr(status, "st_reparse_tag", 0) == _JUNCTION_TAG
+    )
 
 
 def _root_status(root: Path) -> tuple[tuple[int, int, int], ...] | None:
