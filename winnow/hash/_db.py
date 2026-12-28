@@ -27,7 +27,9 @@ CACHE_DB_FILENAME: Final[str] = "cache.db"
 # valid regardless of the linked SQLite build.
 MAX_SQL_VARIABLES = 900
 
-StoredRow = tuple[str, str, float, int]
+StoredRow = tuple[str, str, float, int, str]
+
+SNAPSHOT_COLUMN: Final[str] = "snapshot_fingerprint"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS hash_cache (
@@ -36,9 +38,15 @@ CREATE TABLE IF NOT EXISTS hash_cache (
     mtime REAL NOT NULL,
     size INTEGER NOT NULL,
     hash TEXT NOT NULL,
+    snapshot_fingerprint TEXT,
     PRIMARY KEY (path, algorithm)
 )
 """
+
+# Databases made by version 0.39.0 and earlier lack the column. That version names
+# its columns in every statement, so it still works on a database that has it; the
+# rows it writes hold NULL here and are misses.
+ADD_SNAPSHOT_COLUMN = "ALTER TABLE hash_cache ADD COLUMN snapshot_fingerprint TEXT"
 
 
 def default_db_path(settings: CacheSettings | None = None) -> Path:
@@ -95,6 +103,8 @@ def connect(*, db_path: Path, in_memory: bool) -> sqlite3.Connection:
         connection = sqlite3.connect(target)
         if not in_memory:
             connection.execute("PRAGMA journal_mode=WAL")
+        # Damaged text must be a miss, not an error that ends a whole batch.
+        connection.text_factory = _decode_text
         return connection
     except (OSError, sqlite3.Error) as exc:
         if connection is not None:
@@ -106,12 +116,27 @@ def connect(*, db_path: Path, in_memory: bool) -> sqlite3.Connection:
         ) from exc
 
 
+def _decode_text(raw: bytes) -> str:
+    """Decode stored text, marking bytes that are not valid UTF-8.
+
+    Args:
+        raw: Bytes of a text value.
+
+    Returns:
+        The text; a marked digest is malformed and a marked path matches no file.
+    """
+    return raw.decode("utf-8", errors="replace")
+
+
 def initialize_schema(
     *,
     connection: sqlite3.Connection,
     db_path: Path,
 ) -> None:
     """Create the cache table when it does not already exist.
+
+    A table made by an older version is left as it is, so that looking at a
+    database does not change it: see :func:`add_snapshot_column`.
 
     Args:
         connection: Open connection to run the schema statement on.
@@ -131,19 +156,66 @@ def initialize_schema(
         ) from exc
 
 
+def add_snapshot_column(
+    *,
+    connection: sqlite3.Connection,
+    db_path: Path,
+) -> None:
+    """Add the snapshot column to a table made by an older version.
+
+    Existing rows are left as they are. Nothing else in the database is touched.
+
+    Args:
+        connection: Open connection to run the statement on.
+        db_path: Database location, used for error reporting.
+
+    Raises:
+        CacheError: If the column cannot be added.
+    """
+    try:
+        if _has_snapshot_column(connection):
+            return
+        with connection:
+            # Another process may add it first, so look again under the lock.
+            connection.execute("BEGIN IMMEDIATE")
+            if not _has_snapshot_column(connection):
+                connection.execute(ADD_SNAPSHOT_COLUMN)
+    except sqlite3.Error as exc:
+        raise CacheError(
+            "Unable to upgrade hash cache schema",
+            operation="cache.upgrade",
+            file_path=db_path,
+        ) from exc
+
+
+def _has_snapshot_column(connection: sqlite3.Connection) -> bool:
+    """Return whether the cache table can store snapshot fingerprints.
+
+    Args:
+        connection: Open connection to inspect.
+
+    Returns:
+        ``True`` when the column exists.
+    """
+    columns = connection.execute("PRAGMA table_info(hash_cache)").fetchall()
+    return any(column[1] == SNAPSHOT_COLUMN for column in columns)
+
+
 def fetch_rows_for_paths(
     *,
     connection: sqlite3.Connection,
     paths: set[str],
 ) -> dict[StoredRow, str]:
-    """Fetch every stored row whose path is in ``paths``.
+    """Fetch every usable row whose path is in ``paths``.
+
+    Rows without a snapshot fingerprint, or whose digest is not text, are left out.
 
     Args:
         connection: Open connection to query.
         paths: Distinct path strings to fetch rows for.
 
     Returns:
-        A mapping of each stored ``(path, algorithm, mtime, size)`` identity
+        A mapping of each stored ``(path, algorithm, mtime, size, fingerprint)``
         to its digest.
 
     Raises:
@@ -157,13 +229,16 @@ def fetch_rows_for_paths(
             # The interpolated fragment is only "?" placeholder markers; all
             # values are bound as parameters, so injection is not possible.
             query = (
-                "SELECT path, algorithm, mtime, size, hash "
+                "SELECT path, algorithm, mtime, size, snapshot_fingerprint, hash "
                 "FROM hash_cache "
-                f"WHERE path IN ({placeholders})"  # nosec B608
+                "WHERE snapshot_fingerprint IS NOT NULL "
+                f"AND path IN ({placeholders})"  # nosec B608
             )
             cursor = connection.execute(query, tuple(chunk))
-            for path, algorithm, mtime, size, digest in cursor.fetchall():
-                stored[(path, algorithm, mtime, size)] = digest
+            for *identity, digest in cursor.fetchall():
+                if isinstance(digest, str):
+                    path, algorithm, mtime, size, fingerprint = identity
+                    stored[(path, algorithm, mtime, size, fingerprint)] = digest
     except sqlite3.Error as exc:
         raise CacheError(
             "Hash cache batch lookup failed",
@@ -192,12 +267,15 @@ def lookup_digest(
     try:
         cursor = connection.execute(
             "SELECT hash FROM hash_cache "
-            "WHERE path = ? AND algorithm = ? AND mtime = ? AND size = ?",
+            "WHERE path = ? AND algorithm = ? AND mtime = ? AND size = ? "
+            "AND snapshot_fingerprint = ?",
             (
                 str(key.path),
                 str(key.algorithm),
                 key.mtime,
                 key.size,
+                # NULL equals nothing in SQL, so a key without a snapshot misses.
+                key.fingerprint,
             ),
         )
         row = cursor.fetchone()
@@ -207,7 +285,6 @@ def lookup_digest(
             operation="cache.get",
             file_path=key.path,
         ) from exc
-    if row is None:
+    if row is None or not isinstance(row[0], str):
         return None
-    digest: str = row[0]
-    return digest
+    return row[0]

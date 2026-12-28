@@ -1,7 +1,8 @@
-"""Tests for the SQLite content-addressable perceptual-hash cache."""
+"""Tests for the SQLite perceptual-hash cache."""
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -168,12 +169,7 @@ def test_get_invalidated_when_mtime_changes(
     stored = CacheKey.from_file(path=media, algorithm=HashAlgorithm.PHASH)
     cache.set(key=stored, digest="digest")
 
-    changed = CacheKey(
-        path=stored.path,
-        mtime=stored.mtime + 5.0,
-        size=stored.size,
-        algorithm=stored.algorithm,
-    )
+    changed = replace(stored, mtime=stored.mtime + 5.0)
 
     assert_that(cache.get(key=changed)).is_none()
 
@@ -188,12 +184,7 @@ def test_get_invalidated_when_size_changes(
     stored = CacheKey.from_file(path=media, algorithm=HashAlgorithm.PHASH)
     cache.set(key=stored, digest="digest")
 
-    changed = CacheKey(
-        path=stored.path,
-        mtime=stored.mtime,
-        size=stored.size + 100,
-        algorithm=stored.algorithm,
-    )
+    changed = replace(stored, size=stored.size + 100)
 
     assert_that(cache.get(key=changed)).is_none()
 
@@ -424,15 +415,12 @@ def test_persistence_across_instances(tmp_path: Path) -> None:
     reader.close()
 
 
-def test_in_memory_database_reports_zero_size() -> None:
+def test_in_memory_database_reports_zero_size(tmp_path: Path) -> None:
     """An in-memory cache works and reports a zero on-disk size."""
+    media = tmp_path / "photo.jpg"
+    _write_media(media)
     with HashCache(db_path=":memory:") as memory_cache:
-        key = CacheKey(
-            path=Path("/virtual/photo.jpg"),
-            mtime=1.0,
-            size=10,
-            algorithm=HashAlgorithm.PHASH,
-        )
+        key = CacheKey.from_file(path=media, algorithm=HashAlgorithm.PHASH)
         memory_cache.set(key=key, digest="digest")
 
         assert_that(memory_cache.get(key=key)).is_equal_to("digest")

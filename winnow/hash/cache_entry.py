@@ -12,7 +12,7 @@ class CacheEntry:
     """A cache key together with the perceptual hash digest it maps to.
 
     Args:
-        key: Identity of the cached hash, including file metadata.
+        key: File state and hasher the digest was made with.
         digest: Perceptual hash digest stored for the key.
     """
 

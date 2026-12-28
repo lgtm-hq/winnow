@@ -1,4 +1,4 @@
-"""Hash domain: perceptual hashing and content-addressable caches.
+"""Hash domain: perceptual hashing, content hashing and the hash cache.
 
 Perceptual hashes have two canonical string forms:
 
@@ -18,6 +18,7 @@ from winnow.hash.batch import BatchHashResult, hash_media_files
 from winnow.hash.cache import HashCache, open_hash_cache
 from winnow.hash.cache_entry import CacheEntry
 from winnow.hash.cache_key import CacheKey
+from winnow.hash.cache_policy import CachePolicy
 from winnow.hash.cache_stats import CacheStats
 from winnow.hash.content import (
     CONTENT_ALGORITHMS,
@@ -52,6 +53,7 @@ __all__ = [
     "PERCEPTUAL_ALGORITHMS",
     "CacheEntry",
     "CacheKey",
+    "CachePolicy",
     "CacheStats",
     "HashCache",
     "ImageHasher",
