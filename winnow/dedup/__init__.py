@@ -8,7 +8,10 @@ and select the best copy to keep.
 from __future__ import annotations
 
 from winnow.dedup.finder import (
+    DEFAULT_CANDIDATE_BATCH_SIZE,
     DEFAULT_HASH_DISTANCE_THRESHOLD,
+    CandidateBatch,
+    CandidatePair,
     DuplicateFinder,
     HashedFile,
     find_duplicates,
@@ -22,7 +25,10 @@ from winnow.dedup.quality import (
 from winnow.dedup.sharpness import laplacian_sharpness
 
 __all__ = [
+    "DEFAULT_CANDIDATE_BATCH_SIZE",
     "DEFAULT_HASH_DISTANCE_THRESHOLD",
+    "CandidateBatch",
+    "CandidatePair",
     "DuplicateFinder",
     "HashedFile",
     "QualityComparator",

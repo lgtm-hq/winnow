@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+from concurrent.futures import ThreadPoolExecutor
 from itertools import combinations, permutations
 from pathlib import Path
 
@@ -10,8 +11,11 @@ import pytest
 from assertpy import assert_that
 
 from tests.media.detect_support import cpu_seconds
+from winnow.dedup._band_index import candidate_pairs
 from winnow.dedup.finder import (
     DEFAULT_HASH_DISTANCE_THRESHOLD,
+    CandidateBatch,
+    CandidatePair,
     DuplicateFinder,
     HashedFile,
     find_duplicates,
@@ -553,3 +557,198 @@ def test_band_index_finds_every_brute_force_near_match() -> None:
         for pair in group.pairs
     }
     assert_that(found).contains(*expected)
+
+
+def test_equal_hash_bucket_preserves_all_verified_pairs() -> None:
+    """Three files with one equal digest retain all three pair claims."""
+    digest = f"phash:8:{_ONES}"
+    groups = find_duplicates(
+        [_image("/a.jpg", digest), _image("/b.jpg", digest), _image("/c.jpg", digest)],
+        threshold=0,
+    )
+
+    assert_that(groups).is_length(1)
+    pairs = {(pair.path_a, pair.path_b) for pair in groups[0].pairs}
+    assert_that(pairs).is_equal_to(
+        {
+            (Path("/a.jpg"), Path("/b.jpg")),
+            (Path("/a.jpg"), Path("/c.jpg")),
+            (Path("/b.jpg"), Path("/c.jpg")),
+        },
+    )
+
+
+def test_chain_does_not_invent_endpoint_edge() -> None:
+    """A 0/255/65535 chain at threshold 8 keeps a-b and b-c with no a-c edge."""
+    groups = find_duplicates(
+        [
+            _image("/a.jpg", f"{0:016x}"),
+            _image("/b.jpg", f"{255:016x}"),
+            _image("/c.jpg", f"{65535:016x}"),
+        ],
+        threshold=8,
+    )
+
+    assert_that(groups).is_length(1)
+    assert_that(groups[0].files).contains_only(
+        Path("/a.jpg"),
+        Path("/b.jpg"),
+        Path("/c.jpg"),
+    )
+    pairs = {(pair.path_a, pair.path_b) for pair in groups[0].pairs}
+    assert_that(pairs).is_equal_to(
+        {(Path("/a.jpg"), Path("/b.jpg")), (Path("/b.jpg"), Path("/c.jpg"))},
+    )
+
+
+def test_near_buckets_with_multiple_files_emit_all_cross_pairs() -> None:
+    """Multiple files in two near buckets retain all six actual pairs."""
+    groups = find_duplicates(
+        [
+            _image("/a1.jpg", "0000"),
+            _image("/a2.jpg", "0000"),
+            _image("/b1.jpg", "0001"),
+            _image("/b2.jpg", "0001"),
+        ],
+        threshold=1,
+    )
+
+    assert_that(groups).is_length(1)
+    assert_that(groups[0].pairs).is_length(6)
+
+
+@pytest.mark.parametrize(
+    ("bit_length", "threshold"),
+    [
+        pytest.param(16, 0, id="w16-t0"),
+        pytest.param(16, 4, id="w16-t4"),
+        pytest.param(16, 15, id="w16-near-width"),
+        pytest.param(16, 16, id="w16-full"),
+        pytest.param(17, 1, id="w17-uneven-t1"),
+        pytest.param(17, 5, id="w17-uneven-t5"),
+        pytest.param(17, 16, id="w17-uneven-near-width"),
+        pytest.param(23, 8, id="w23-uneven-t8"),
+        pytest.param(23, 22, id="w23-uneven-near-width"),
+        pytest.param(64, 0, id="w64-t0"),
+        pytest.param(64, 8, id="w64-t8"),
+        pytest.param(64, 63, id="w64-near-width"),
+    ],
+)
+def test_band_index_matches_exhaustive_across_widths_and_thresholds(
+    bit_length: int,
+    threshold: int,
+) -> None:
+    """Planned-band candidate_pairs equals brute force with zero duplicates."""
+    rng = random.Random(bit_length * 100 + threshold)  # nosec B311 - fixture data
+    base = rng.getrandbits(bit_length)
+    values = {base}
+    while len(values) < 40:
+        flipped = base
+        flips = rng.randint(1, min(bit_length, max(1, threshold + 3)))
+        for bit in rng.sample(range(bit_length), flips):
+            flipped ^= 1 << bit
+        values.add(flipped)
+    ordered = sorted(values)
+    expected = {
+        frozenset((left, right))
+        for left, right in combinations(ordered, 2)
+        if (left ^ right).bit_count() <= threshold
+    }
+
+    got_list = list(
+        candidate_pairs(values=ordered, bit_length=bit_length, threshold=threshold),
+    )
+    got = {frozenset(pair) for pair in got_list}
+
+    assert_that(got_list).is_length(len(got))
+    assert_that(got).is_equal_to(expected)
+
+
+def _collect(
+    batches: list[CandidateBatch],
+) -> tuple[list[CandidatePair], list[CandidatePair]]:
+    """Flatten candidate batches into candidate and untested lists."""
+    kept = [pair for batch in batches for pair in batch.candidates]
+    untested = [pair for batch in batches for pair in batch.untested]
+    return kept, untested
+
+
+@pytest.mark.parametrize("threshold", [0, 1, 4, 8])
+def test_candidates_are_independent_of_input_order_and_workers(threshold: int) -> None:
+    """Permuting inputs or running across worker threads yields identical pairs."""
+    digests = [0x0000, 0x0000, 0x0001, 0x000F, 0x00FF]
+    files = [
+        _image(f"/f{index}.jpg", f"phash:4:{value:04x}")
+        for index, value in enumerate(digests)
+    ]
+    expected = {
+        (min(files[i].path, files[j].path), max(files[i].path, files[j].path))
+        for i, j in combinations(range(len(files)), 2)
+        if (digests[i] ^ digests[j]).bit_count() <= threshold
+    }
+    finder = DuplicateFinder(threshold=threshold)
+    baseline = _collect(list(finder.iter_candidate_batches(files, batch_size=2)))
+    assert_that({(p.path_a, p.path_b) for p in baseline[0]}).is_equal_to(expected)
+    assert_that(baseline[1]).is_empty()
+
+    orders = [
+        [files[idx] for idx in order] for order in permutations(range(len(files)))
+    ]
+    for ordered in orders:
+        assert_that(
+            _collect(list(finder.iter_candidate_batches(ordered, batch_size=2))),
+        ).is_equal_to(baseline)
+    assert_that(finder.find(orders[-1])).is_equal_to(finder.find(files))
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        parallel = list(
+            pool.map(
+                lambda seq: _collect(
+                    list(finder.iter_candidate_batches(seq, batch_size=2)),
+                ),
+                orders[:16],
+            ),
+        )
+    assert_that(all(result == baseline for result in parallel)).is_true()
+
+
+def test_candidate_cap_streams_untested_overflow_in_bounded_batches() -> None:
+    """Pairs beyond max_candidates_per_file appear in untested, never dropped."""
+    digest = f"phash:8:{_ONES}"
+    files = [_image(f"/p{index}.jpg", digest) for index in range(5)]
+    finder = DuplicateFinder(threshold=0)
+
+    batches = list(
+        finder.iter_candidate_batches(
+            files,
+            batch_size=2,
+            max_candidates_per_file=2,
+        ),
+    )
+    assert_that(
+        all(len(b.candidates) + len(b.untested) <= 2 for b in batches),
+    ).is_true()
+    kept, untested = _collect(batches)
+    rev_kept, rev_untested = _collect(
+        list(
+            finder.iter_candidate_batches(
+                list(reversed(files)),
+                batch_size=2,
+                max_candidates_per_file=2,
+            ),
+        ),
+    )
+
+    assert_that((kept, untested)).is_equal_to((rev_kept, rev_untested))
+    assert_that(len(kept) + len(untested)).is_equal_to(10)
+    assert_that(untested).is_not_empty()
+    counts: dict[Path, int] = {}
+    for pair in kept:
+        counts[pair.path_a] = counts.get(pair.path_a, 0) + 1
+        counts[pair.path_b] = counts.get(pair.path_b, 0) + 1
+    assert_that(max(counts.values())).is_less_than_or_equal_to(2)
+
+    with pytest.raises(DuplicateError, match="batch_size"):
+        list(finder.iter_candidate_batches(files, batch_size=0))
+    with pytest.raises(DuplicateError, match="max_candidates_per_file"):
+        list(finder.iter_candidate_batches(files, max_candidates_per_file=0))
