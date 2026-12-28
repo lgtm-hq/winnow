@@ -639,7 +639,7 @@ def test_walk_files_reports_an_unlistable_directory_once(
 
 
 def test_walk_files_follow_visits_links_after_everything_real(tmp_path: Path) -> None:
-    """Links come last, in the order found, whatever they are called."""
+    """Links come last, in the order of their paths."""
     _touch(tmp_path / "m" / "real.txt")
     _touch(tmp_path / ".hidden" / "z.txt")
     _touch(tmp_path / ".other" / "o.txt")
@@ -651,7 +651,7 @@ def test_walk_files_follow_visits_links_after_everything_real(tmp_path: Path) ->
     yielded, _ = _walk(tmp_path, _follow())
 
     assert_that(yielded).is_equal_to(
-        ["m/real.txt", "a_dir/z.txt", "b_file", "a_dir/a_nested/o.txt"],
+        ["m/real.txt", "a_dir/z.txt", "a_dir/a_nested/o.txt", "b_file"],
     )
 
 
@@ -719,3 +719,13 @@ def test_walk_scope_locates_names_below_a_relative_root(
             (base, False),
         ],
     )
+
+
+def test_scope_refuses_a_path_outside_its_root(tmp_path: Path) -> None:
+    """A path that was not built from the root is a mistake of the caller."""
+    _touch(tmp_path / "root" / "a.txt")
+    _touch(tmp_path / "other" / "a.txt")
+    scope = WalkScope(tmp_path / "root", policy=WalkPolicy())
+
+    with pytest.raises(ValueError, match="is not below"):
+        scope.locate(tmp_path / "other" / "a.txt")

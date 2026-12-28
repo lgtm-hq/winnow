@@ -2429,6 +2429,55 @@ def test_stats_never_opens_files_of_a_folder_that_moved_out_of_the_root(
     assert_that(stats.unreadable_examples).is_equal_to((second,))
 
 
+def test_stats_leaves_a_root_that_is_moved_and_linked_back(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A root that becomes a link during the scan is not read any further."""
+    root = tmp_path / "root"
+    _write_jpeg(root / "a.jpg")
+    second = _write_jpeg(root / "b.jpg")
+
+    def move_root() -> None:
+        root.rename(tmp_path / "moved")
+        root.symlink_to(tmp_path / "moved")
+
+    _act_before_second_name(monkeypatch, move_root)
+
+    stats = collect_directory_stats(root)
+
+    assert_that(stats.total_files).is_equal_to(1)
+    assert_that(stats.unreadable_examples).is_equal_to((second,))
+
+
+@pytest.mark.parametrize(
+    ("real", "excluded", "max_depth"),
+    [("photos/2025/May", "z/May/*", 2), (".hidden/May", "z/May/*", None)],
+    ids=["depth-limit", "hidden-folder"],
+)
+def test_follow_visits_links_in_path_order(
+    tmp_path: Path,
+    *,
+    real: str,
+    excluded: str,
+    max_depth: int | None,
+) -> None:
+    """A link further down comes before a later one closer to the root."""
+    photo = _write_jpeg(tmp_path / real / "x.jpg")
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "open").symlink_to(photo.parent)
+    (tmp_path / "z").symlink_to(photo.parent.parent)
+    config = _follow_config(
+        paths=PathSettings(exclude_patterns=[excluded]),
+        organize=OrganizeSettings(max_depth=max_depth),
+    )
+
+    stats, discovered = _both(tmp_path, config)
+
+    assert_that(stats.total_files).is_equal_to(1)
+    assert_that(discovered).is_length(1)
+
+
 def test_follow_reports_a_counted_file_that_vanishes_from_a_linked_folder(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

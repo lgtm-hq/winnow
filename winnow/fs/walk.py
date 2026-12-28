@@ -23,10 +23,10 @@ this module, so the two see the same files (#366).
 from __future__ import annotations
 
 import errno
+import heapq
 import os
 import stat
 import unicodedata
-from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from enum import Enum, StrEnum, auto
@@ -247,7 +247,7 @@ class WalkScope:
         except OSError:
             # A root that cannot be resolved is reported when it is walked.
             self._root = root.absolute()
-        self._root_status = _folder_status(root)
+        self._root_status = _root_status(root)
         self._names: dict[Path, frozenset[str]] = {}
 
     def locate(self, path: Path) -> Location:
@@ -314,16 +314,17 @@ class WalkScope:
         Returns:
             ``True`` when neither the name nor a folder above it is a symlink
             and the root still is the directory the scan started with.
+
+        Raises:
+            ValueError: When the path is not below the root.
         """
-        now = _folder_status(self._given)
-        if (
-            now is None
-            or self._root_status is None
-            or not os.path.samestat(now, self._root_status)
-        ):
+        above, parts = self._given.parts, path.parts
+        if parts[: len(above)] != above:
+            raise ValueError(f"{path} is not below {self._given}")
+        if self._root_status is None or _root_status(self._given) != self._root_status:
             return False
         name = str(path)
-        for _ in range(len(path.parts) - len(self._given.parts)):
+        for _ in range(len(parts) - len(above)):
             if os.path.islink(name):
                 return False
             name = os.path.dirname(name)
@@ -431,21 +432,26 @@ def _resolve(path: Path) -> Path:
     return resolved
 
 
-def _folder_status(folder: Path) -> os.stat_result | None:
-    """``stat`` a folder that may be missing.
+def _root_status(root: Path) -> tuple[tuple[int, int, int], ...] | None:
+    """Identify the root's own name and the directory it leads to.
+
+    Both are needed: a root that is moved and linked back still leads to the
+    same directory, and a root given as a link can be given another target.
 
     Args:
-        folder: The folder, or a symlink to it.
+        root: The root as given.
 
     Returns:
-        Its status, or ``None`` when it is no directory. The type is checked
-        because something else can get a deleted folder's inode.
+        Device, inode and type of each, or ``None`` when it is no directory.
+        The type counts because something else can get a deleted name's inode.
     """
     try:
-        status = os.stat(folder)
+        both = os.lstat(root), os.stat(root)
     except OSError:
         return None
-    return status if stat.S_ISDIR(status.st_mode) else None
+    if not stat.S_ISDIR(both[1].st_mode):
+        return None
+    return tuple((st.st_dev, st.st_ino, stat.S_IFMT(st.st_mode)) for st in both)
 
 
 def _fold(name: str) -> str:
@@ -487,7 +493,7 @@ def walk_files(
     The walk is iterative, visits entries sorted by name, yields a
     directory's files before descending into its subdirectories, and never
     yields a resolved directory's files twice. Under ``FOLLOW`` symlinks are
-    put aside and visited last, in the order they were found, so a directory
+    put aside and visited last, in the order of their paths, so a directory
     or file with a real name the walk reaches always comes under that name. A
     link to a directory already listed adds nothing, unless the link is closer
     to the root and the depth limit cut the listing short: then only what lies
@@ -552,8 +558,9 @@ class _Walker:
         self._scope = WalkScope(root, policy=policy)
         # Location of every directory listed, with the depth it was listed at.
         self._visited: dict[Path, int] = {}
-        # Under FOLLOW, the links found and not visited yet.
-        self._links: deque[_Link] = deque()
+        # Under FOLLOW, a heap of the links found and not visited yet.
+        self._links: list[tuple[tuple[str, ...], int, _Link]] = []
+        self._links_found = 0
 
     def run(self) -> Iterator[os.DirEntry[str]]:
         """Walk everything with a real name, then what only links lead to.
@@ -568,7 +575,7 @@ class _Walker:
             return
         yield from self._descend(self._root, root, depth=0)
         while self._links:
-            link = self._links.popleft()
+            _, _, link = heapq.heappop(self._links)
             judged = self._lead(link.entry)
             if isinstance(judged, Path):
                 if self._may_descend(link.depth):
@@ -705,9 +712,22 @@ class _Walker:
                 if descend:
                     subdirs.append((Path(entry.path), judged))
             elif judged is _Found.LINK:
-                self._links.append(_Link(entry, depth=depth, again=again))
+                self._put_aside(_Link(entry, depth=depth, again=again))
             elif not again:
                 yield from self._pass_on(entry, judged)
+
+    def _put_aside(self, link: _Link) -> None:
+        """Keep a link until everything with a real name was visited.
+
+        Links are visited in the order of their paths, one below the other
+        before the next, as real folders are.
+
+        Args:
+            link: The link.
+        """
+        self._links_found += 1
+        parts = Path(link.entry.path).parts
+        heapq.heappush(self._links, (parts, self._links_found, link))
 
     def _pass_on(
         self,
