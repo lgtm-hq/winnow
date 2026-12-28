@@ -318,6 +318,106 @@ def test_link_in_the_place_of_a_folder_is_not_followed_when_it_is_entered(
     assert_that(_names(outside)).is_equal_to(OUTSIDE)
 
 
+def test_link_to_the_folder_it_replaces_is_not_followed(
+    album: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A link is refused as such, also when it leads to the inspected folder."""
+    moved = album.with_name("moved")
+    original = os.open
+
+    def swap_then_open(name: str, flags: int, *, dir_fd: int | None = None) -> int:
+        """Move the inner folder away and link to it right before it is opened."""
+        if os.path.basename(name) == "sub" and not moved.exists():
+            (album / "sub").rename(moved)
+            (album / "sub").symlink_to(moved)
+        return original(name, flags, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", swap_then_open)
+    with pytest.raises(OSError):
+        remove_path(album)
+
+    assert_that((moved / "b.jpg").read_bytes()).is_equal_to(b"B")
+
+
+def test_failure_to_list_a_folder_names_it(
+    album: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The error holds the path, not the number of a descriptor."""
+
+    def refuse(descriptor: int) -> None:
+        """Fail to list any folder."""
+        raise OSError(errno.EIO, "injected", descriptor)
+
+    monkeypatch.setattr(os, "scandir", refuse)
+    with pytest.raises(OSError) as raised:
+        remove_path(album)
+
+    assert_that(raised.value.filename).is_equal_to(str(album))
+
+
+@pytest.fixture
+def tells_accent_forms_apart(tmp_path: Path) -> None:
+    """Skip where both forms of a name lead to the same entry."""
+    probe = tmp_path / f"{COMPOSED}.probe"
+    probe.touch()
+    is_same = (tmp_path / f"{DECOMPOSED}.probe").exists()
+    probe.unlink()
+    if is_same:
+        pytest.skip("both forms of a name are the same here")
+
+
+@pytest.mark.usefixtures("tells_accent_forms_apart")
+def test_file_renamed_to_its_composed_name_is_kept(
+    album: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The composed name is another entry on a volume that tells them apart."""
+    listed, renamed = album / f"{DECOMPOSED}.jpg", album / f"{COMPOSED}.jpg"
+    listed.write_bytes(LATE)
+    original = os.lstat
+
+    def lstat(path: str | Path, *, dir_fd: int | None = None) -> os.stat_result:
+        """Rename the file right after it was inspected."""
+        info = original(path, dir_fd=dir_fd)
+        if path == listed.name and not renamed.exists():
+            listed.rename(renamed)
+        return info
+
+    monkeypatch.setattr(os, "lstat", lstat)
+    with pytest.raises(OSError) as raised:
+        remove_path(album)
+
+    assert_that(raised.value.errno).is_equal_to(errno.ENOTEMPTY)
+    assert_that(renamed.read_bytes()).is_equal_to(LATE)
+
+
+@pytest.mark.usefixtures("tells_accent_forms_apart")
+def test_folder_moved_to_its_composed_name_is_kept_and_reported(
+    album: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A folder with an accented name is not looked for under the other form."""
+    root = album.rename(album.with_name(DECOMPOSED))
+    moved = root.with_name(COMPOSED)
+    original = os.unlink
+
+    def replace_then_unlink(entry: str, *, dir_fd: int | None = None) -> None:
+        """Replace the outermost folder while it is being emptied."""
+        if not moved.exists():
+            root.rename(moved)
+            root.mkdir()
+        original(entry, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "unlink", replace_then_unlink)
+    with pytest.raises(FileNotFoundError, match="moved or replaced"):
+        remove_path(root)
+
+    assert_that(moved.is_dir()).is_true()
+    assert_that(root.is_dir()).is_true()
+
+
 def test_other_folder_in_the_place_of_an_inspected_one_is_not_entered(
     album: Path,
     outside: Path,

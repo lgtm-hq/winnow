@@ -17,6 +17,7 @@ import os
 import shutil
 import sys
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -90,7 +91,12 @@ def remove_by_descriptor(root: Path) -> None:
             levels.pop()
             os.close(level.descriptor)
             parent = levels[-1].descriptor if levels else None
-            deleted = _delete_folder(level.name, level.info, parent=parent)
+            deleted = _delete_inspected(
+                level.name,
+                level.info,
+                parent=parent,
+                delete=os.rmdir,
+            )
             if not deleted and not levels:
                 raise FileNotFoundError(
                     errno.ENOENT,
@@ -143,44 +149,55 @@ def _open_folder(
                 (entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries
             ]
         return _OpenFolder(name, info, descriptor, pending)
-    except BaseException:
+    except BaseException as error:
         os.close(descriptor)
+        if isinstance(error, OSError):
+            error.filename = name  # not the number of the descriptor
         raise
 
 
 def _delete_file(name: str, *, parent: int) -> None:
     """Delete an entry that is no folder, if it is still there.
 
-    Only a name with another, composed form needs an inspection. It comes before the
-    first attempt, so that a file which appears after that is not taken for the entry.
+    Only a name with another, composed form needs an inspection.
     """
-    composed = unicodedata.normalize("NFC", name)
     with contextlib.suppress(FileNotFoundError):
-        if composed == name:
+        if unicodedata.is_normalized("NFC", name):
             os.unlink(name, dir_fd=parent)
-            return
-        info = os.lstat(name, dir_fd=parent)
-        try:
-            os.unlink(name, dir_fd=parent)
-        except FileNotFoundError:
-            if os.path.samestat(os.lstat(composed, dir_fd=parent), info):
-                os.unlink(composed, dir_fd=parent)
+        else:
+            info = os.lstat(name, dir_fd=parent)
+            _delete_inspected(name, info, parent=parent, delete=os.unlink)
 
 
-def _delete_folder(name: str, info: os.stat_result, *, parent: int | None) -> bool:
-    """Delete an empty folder under its listed name, or else under the composed one.
+def _delete_inspected(
+    name: str,
+    info: os.stat_result,
+    *,
+    parent: int | None,
+    delete: Callable[..., None],
+) -> bool:
+    """Delete an entry under its listed name, or else under the composed one.
 
-    It was inspected long before it is empty, so it is checked under both names.
-    Another entry found there is left alone, and then keeps the folder it is in.
+    The composed name is only used while both names lead to the entry that was
+    inspected: then the volume takes them for the same. Another entry found under
+    either name is left alone, and keeps the folder it is in.
+
+    Args:
+        name: Listed name, or the path of the outermost folder.
+        info: What was found under that name before.
+        parent: Descriptor of the folder above.
+        delete: ``os.unlink`` or ``os.rmdir``.
 
     Returns:
-        Whether the folder was deleted. If not, it is no longer there.
+        Whether the entry was deleted. If not, it is no longer there.
     """
     above, listed = os.path.split(name)
     composed = os.path.join(above, unicodedata.normalize("NFC", listed))
     for spelling in dict.fromkeys((name, composed)):
         with contextlib.suppress(FileNotFoundError):
-            if os.path.samestat(os.lstat(spelling, dir_fd=parent), info):
-                os.rmdir(spelling, dir_fd=parent)
-                return True
+            for known in dict.fromkeys((name, spelling)):
+                if not os.path.samestat(os.lstat(known, dir_fd=parent), info):
+                    return False
+            delete(spelling, dir_fd=parent)
+            return True
     return False
