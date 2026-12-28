@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import json
+import os
 from importlib import import_module
 from pathlib import Path
+from typing import Any
 
 import pytest
 from assertpy import assert_that
 from click.testing import CliRunner
+from PIL import Image
 
 from winnow.classify import LivePhotoPair, LivePhotoScan
 from winnow.cli import main
+from winnow.config.defaults import CONFIG_DIR_ENVVAR
+from winnow.fs.walk import WalkPolicy
 
 # ``winnow.cli.live_photos`` names the Click command on the package, so the
 # module must be fetched explicitly to patch its ``detect_live_photos`` binding.
@@ -49,6 +54,18 @@ def _scan(root: Path) -> LivePhotoScan:
     )
 
 
+@pytest.fixture(autouse=True)
+def _no_user_config(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the host's own configuration out of every test here."""
+    empty = tmp_path_factory.mktemp("cfg")
+    for name in [n for n in os.environ if n.startswith("WINNOW_")]:
+        monkeypatch.delenv(name)
+    monkeypatch.setenv(CONFIG_DIR_ENVVAR, str(empty))
+    monkeypatch.chdir(empty)
+
+
 @pytest.fixture
 def stub_detect(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
     """Monkeypatch ``detect_live_photos`` and record the arguments it receives.
@@ -62,18 +79,25 @@ def stub_detect(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
     """
     calls: dict[str, object] = {}
 
-    def fake_detect(directory: Path, *, recursive: bool = True) -> LivePhotoScan:
+    def fake_detect(
+        directory: Path,
+        *,
+        recursive: bool = True,
+        policy: WalkPolicy | None = None,
+    ) -> LivePhotoScan:
         """Record the call and return the canned scan.
 
         Args:
             directory: Directory the command asked to scan.
             recursive: Recursion flag the command forwarded.
+            policy: Walk policy built from configuration.
 
         Returns:
             The canned scan rooted at ``_ROOT``.
         """
         calls["directory"] = directory
         calls["recursive"] = recursive
+        calls["policy"] = policy
         return _scan(_ROOT)
 
     monkeypatch.setattr(_MODULE, "detect_live_photos", fake_detect)
@@ -86,6 +110,7 @@ def test_help_lists_options() -> None:
 
     assert_that(result.exit_code).is_equal_to(0)
     assert_that(result.output).contains("--unpaired", "--recursive", "--format")
+    assert_that(result.output).contains("--config")
 
 
 def test_table_output_lists_pairs(
@@ -180,3 +205,96 @@ def test_missing_directory_is_usage_error(tmp_path: Path) -> None:
     result = CliRunner().invoke(main, ["live-photos", str(tmp_path / "nope")])
 
     assert_that(result.exit_code).is_equal_to(2)
+
+
+# --- Shared walk, config, link policies and unreadable reporting (#601) ------
+
+
+def _jpg(path: Path) -> Path:
+    """Write a small JPEG to ``path``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (8, 8)).save(path, format="JPEG")
+    return path
+
+
+def test_cli_reports_unreadable_directory_and_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unlistable subdirectories and a mode-000 root exit 0 and report coverage."""
+    cfg, lib, runner = tmp_path / "w.toml", tmp_path / "lib", CliRunner()
+    cfg.write_text("")
+    keep, locked = _jpg(lib / "keep.jpg"), lib / "locked"
+    _jpg(locked / "in.jpg")
+    real_scandir = os.scandir
+
+    def fake_scandir(d: Any) -> Any:
+        if Path(d) == locked:
+            raise PermissionError(13, "Permission denied", str(d))
+        return real_scandir(d)
+
+    monkeypatch.setattr(os, "scandir", fake_scandir)
+    cmd = ["--no-color", "live-photos", str(lib), "--config", str(cfg)]
+    table = runner.invoke(main, cmd, env={"COLUMNS": "200"})
+    js = runner.invoke(main, [*cmd, "-f", "json"])
+    assert_that(table.exit_code).is_equal_to(0)
+    assert_that(table.output).contains(
+        "Unreadable directories", "incomplete:", str(locked)
+    )
+    p = json.loads(js.output)
+    assert_that((js.exit_code, p["complete"], p["unpaired_stills"])).is_equal_to(
+        (0, False, [str(keep)]),
+    )
+    assert_that(p["unreadable_directory_examples"]).is_equal_to([str(locked)])
+
+    root = tmp_path / "root_locked"
+    _jpg(root / "in.jpg")
+    root.chmod(0)
+    try:
+        res = runner.invoke(
+            main, ["live-photos", str(root), "-f", "json", "--config", str(cfg)]
+        )
+    finally:
+        root.chmod(0o700)
+    assert_that(res.exit_code).is_equal_to(0)
+    assert_that(json.loads(res.output)["unreadable_directory_examples"]).is_equal_to(
+        [str(root)]
+    )
+
+
+@pytest.mark.parametrize(
+    ("policy", "expected_count", "expected_complete", "expected_refused"),
+    [("skip", 1, True, 0), ("follow", 2, True, 0), ("error", 1, False, 2)],
+)
+def test_cli_honours_config_excludes_and_symlink_policy(
+    tmp_path: Path,
+    policy: str,
+    expected_count: int,
+    expected_complete: bool,
+    expected_refused: int,
+) -> None:
+    """``--config`` applies exclude patterns and each symlink policy like ``stats``."""
+    lib, cfg, runner = tmp_path / "lib", tmp_path / "w.toml", CliRunner()
+    keep = _jpg(lib / "keep.jpg")
+    _jpg(lib / "draft_1.jpg")
+    (lib / "out.jpg").symlink_to(_jpg(tmp_path / "out" / "o.jpg"))
+    (lib / "in.jpg").symlink_to(_jpg(lib / ".secret" / "i.jpg"))
+    follow = "true" if policy == "follow" else "false"
+    cfg.write_text(
+        f'symlink_policy = "{policy}"\nfollow_symlinks = {follow}\n'
+        '[paths]\nexclude_patterns = ["draft_*"]\n',
+    )
+    cmd = ["--no-color", "live-photos", str(lib), "--config", str(cfg)]
+    res = runner.invoke(main, [*cmd, "-f", "json"])
+    p = json.loads(res.output)
+    assert_that(res.exit_code).is_equal_to(0)
+    assert_that(p["unpaired_stills"]).is_length(expected_count).contains(str(keep))
+    assert_that((p["complete"], p["refused_link_count"])).is_equal_to(
+        (expected_complete, expected_refused),
+    )
+    if policy == "error":
+        table = runner.invoke(main, cmd, env={"COLUMNS": "200"})
+        assert_that(table.exit_code).is_equal_to(0)
+        assert_that(table.output).contains(
+            "Scan coverage", "symlink refused by symlink_policy: error"
+        )

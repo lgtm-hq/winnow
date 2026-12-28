@@ -14,13 +14,25 @@ is the filesystem-backed convenience wrapper.
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Final
 
+from loguru import logger
+
+from winnow.exceptions import MediaError
+from winnow.fs.walk import WalkEventKind, WalkPolicy
 from winnow.media.image import read_maker_note_tags
+from winnow.media.inventory import (
+    InventoryEntry,
+    WalkEventTally,
+    decided_by_name,
+    iter_inventory,
+)
 from winnow.media.video import read_video_tags
+from winnow.models.enums import SymlinkPolicy
+from winnow.models.media import MediaType
 
 STILL_SUFFIXES: Final[frozenset[str]] = frozenset({".heic", ".heif", ".jpg", ".jpeg"})
 VIDEO_SUFFIXES: Final[frozenset[str]] = frozenset({".mov"})
@@ -65,6 +77,25 @@ class LivePhotoScan:
     pairs: tuple[LivePhotoPair, ...]
     unpaired_stills: tuple[Path, ...]
     unpaired_videos: tuple[Path, ...]
+    unreadable_count: int = 0
+    unreadable_examples: tuple[Path, ...] = ()
+    unreadable_directory_count: int = 0
+    unreadable_directory_examples: tuple[Path, ...] = ()
+    skipped_by_reason: Mapping[WalkEventKind, int] = field(default_factory=dict)
+    refused_link_count: int = 0
+
+    @property
+    def complete(self) -> bool:
+        """Whether every admitted entry was read.
+
+        Returns:
+            ``False`` on any read error or refused symlink under ``error``.
+        """
+        return not (
+            self.unreadable_count
+            or self.unreadable_directory_count
+            or self.refused_link_count
+        )
 
 
 def still_content_identifier(path: Path) -> str | None:
@@ -88,12 +119,15 @@ def video_content_identifier(path: Path) -> str | None:
         path: Filesystem path to the video.
 
     Returns:
-        The identifier string, or ``None`` when absent, blank, or ffprobe is
-        missing.
+        The identifier string, or ``None`` when absent or blank, when ffprobe is
+        missing, or when the file is gone, as for a still.
     """
-    return _normalize_identifier(
-        read_video_tags(path).get(QUICKTIME_CONTENT_IDENTIFIER_KEY),
-    )
+    try:
+        tags = read_video_tags(path)
+    except MediaError as error:
+        logger.debug("no content identifier for {}: {}", path, error)
+        return None
+    return _normalize_identifier(tags.get(QUICKTIME_CONTENT_IDENTIFIER_KEY))
 
 
 def _normalize_identifier(value: str | None) -> str | None:
@@ -158,18 +192,65 @@ def find_live_photo_pairs(
     )
 
 
-def detect_live_photos(directory: Path, *, recursive: bool = True) -> LivePhotoScan:
+def detect_live_photos(
+    directory: Path,
+    *,
+    recursive: bool = True,
+    policy: WalkPolicy | None = None,
+) -> LivePhotoScan:
     """Scan a directory for Live Photo pairs.
 
     Args:
         directory: Root directory to scan.
         recursive: Descend into subdirectories when ``True``.
+        policy: Walk inclusion rules; defaults to :class:`WalkPolicy`.
 
     Returns:
         The scan result for every candidate file under ``directory``.
     """
-    entries = directory.rglob("*") if recursive else directory.iterdir()
-    return find_live_photo_pairs(entry for entry in entries if entry.is_file())
+    events = WalkEventTally(
+        links_are_errors=(
+            policy is not None and policy.symlink_policy is SymlinkPolicy.ERROR
+        ),
+    )
+    candidates = [
+        entry.path
+        for entry in iter_inventory(
+            directory,
+            recursive=recursive,
+            policy=policy,
+            on_event=events.record,
+        )
+        if _is_candidate(entry)
+    ]
+    summary = events.summary()
+    return replace(
+        find_live_photo_pairs(candidates),
+        unreadable_count=summary.unreadable_count,
+        unreadable_examples=summary.unreadable_examples,
+        unreadable_directory_count=summary.unreadable_directory_count,
+        unreadable_directory_examples=summary.unreadable_directory_examples,
+        skipped_by_reason=summary.skipped_by_reason,
+        refused_link_count=summary.refused_link_count,
+    )
+
+
+def _is_candidate(entry: InventoryEntry) -> bool:
+    """Tell whether a file can be half of a Live Photo.
+
+    Args:
+        entry: File read by the inventory.
+
+    Returns:
+        Whether its content, not only its name, is a still or a video, and its name
+        has a suffix of that kind.
+    """
+    if entry.detection is None or decided_by_name(entry.detection):
+        return False
+    suffix = entry.path.suffix.lower()
+    if entry.media_type is MediaType.IMAGE:
+        return suffix in STILL_SUFFIXES
+    return entry.media_type is MediaType.VIDEO and suffix in VIDEO_SUFFIXES
 
 
 def _read_candidates(
@@ -303,16 +384,20 @@ def _pair_by_stem(
     Returns:
         ``(unverified_pairs, remaining_stills, remaining_videos)``.
     """
+    videos_by_stem: defaultdict[tuple[Path, str], list[tuple[Path, str | None]]] = (
+        defaultdict(list)
+    )
+    for video, video_id in videos:
+        videos_by_stem[(video.parent, video.stem.lower())].append((video, video_id))
     pairs: list[LivePhotoPair] = []
     used: set[Path] = set()
     for still, still_id in stills:
+        bucket = videos_by_stem.get((still.parent, still.stem.lower()), ())
         match = next(
             (
                 (video, video_id)
-                for video, video_id in videos
-                if video not in used
-                and _same_stem(still=still, video=video)
-                and (still_id is None or video_id is None)
+                for video, video_id in bucket
+                if video not in used and (still_id is None or video_id is None)
             ),
             None,
         )

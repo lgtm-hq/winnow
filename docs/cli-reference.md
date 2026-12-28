@@ -49,7 +49,8 @@ The version shown is illustrative; the CLI prints the installed `winnow-media` v
 ### `winnow live-photos`
 
 Reports Apple Live Photo pairs (a HEIC/JPEG still and a MOV clip sharing a content
-identifier) under a directory. Read-only; always exits 0 on a successful scan.
+identifier) under a directory. Read-only; exits 0 when the scan completes, even if some
+entries or DIRECTORY itself could not be read (they are reported, as in `stats`).
 
 ```text
 winnow live-photos [OPTIONS] DIRECTORY
@@ -60,12 +61,23 @@ winnow live-photos [OPTIONS] DIRECTORY
 | `--recursive` / `--no-recursive` | `true`  | Include files in subdirectories.         |
 | `--unpaired`                     | `false` | List unpaired stills and videos instead. |
 | `--format`, `-f`                 | `table` | `table` or `json`; other choices exit 2. |
+| `--config FILE`                  |         | Path to configuration file.              |
+
+`live-photos` uses the same walk, configuration (`paths.exclude_patterns`,
+`symlink_policy`, `organize.max_depth`) and content typing as `stats`, skipping hidden
+entries and winnow's working folders. It keeps image files with a still suffix (`.heic`,
+`.heif`, `.jpg`, `.jpeg`) and video files with `.mov` (so text named `.jpg` is ignored,
+and PNG, MP4 and other formats are not listed as unpaired).
 
 The default table lists Still, Video, Verified, and Content Identifier per pair;
-`--unpaired` lists Path and Kind (`still` or `video`) for orphans. `--format json` emits
-the whole scan (`pairs`, `unpaired_stills`, `unpaired_videos`) with string paths
-regardless of `--unpaired`. `csv` and `markdown` are accepted by the shared `--format`
-option but raise a usage error (`format not supported by live-photos`).
+`--unpaired` lists Path and Kind (`still` or `video`) for orphans. When any entry was
+unreadable or a symlink was refused under `symlink_policy: error`, table output appends
+a `Scan coverage` table matching `stats`. `--format json` emits the whole scan (`pairs`,
+`unpaired_stills`, `unpaired_videos`, `complete`, `unreadable_count`,
+`unreadable_examples`, `unreadable_directory_count`, `unreadable_directory_examples`,
+`skipped_by_reason`, `refused_link_count`) regardless of `--unpaired`. `csv` and
+`markdown` are accepted by the shared `--format` option but raise a usage error
+(`format not supported by live-photos`).
 
 ```bash
 winnow live-photos ~/Pictures                  # table of pairs
