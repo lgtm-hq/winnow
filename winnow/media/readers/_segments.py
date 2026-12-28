@@ -1,14 +1,18 @@
-"""Bounded reads of image metadata Pillow could not give (#395 PR A1).
+"""Bounded reads of image metadata (#395 PR A1).
 
-These readers are the fallback of :class:`~winnow.media.readers.ExifReader`
-for an image Pillow cannot open (a truncated stream, an image above its
-pixel limit). They never decode pixels.
+:class:`~winnow.media.readers.ExifReader` uses these to find metadata; they
+never decode pixels.
 
+- :func:`read_tiff_block` walks the directories of a TIFF structure (a TIFF
+  file, or the EXIF block of another format) and returns the exact bytes of
+  every copy of the tags asked for, classic or BigTIFF.
+- :func:`tiff_block_bytes` writes such values back as one small, clean TIFF
+  structure for a backend to decode.
 - :func:`scan_jpeg` walks a JPEG's marker segments up to the image data and
   returns the EXIF ``APP1`` payload and the IPTC resources of every
-  Photoshop ``APP13`` segment.
-- :func:`read_tiff_tags` reads the exact bytes of a TIFF's IPTC-NAA tag
-  (33723) and its ExifIFD MakerNote (``0x927C``), classic or BigTIFF.
+  Photoshop ``APP13`` segment, for a JPEG Pillow cannot open.
+- :func:`scan_chunks` finds the EXIF chunk of a PNG or WebP Pillow cannot
+  open.
 - :func:`iim_datasets` splits an IPTC IIM block into datasets.
 
 Every reader checks each declared length against the bytes that are there,
@@ -18,18 +22,30 @@ keeps what it read before damage, and names the damage.
 from __future__ import annotations
 
 import struct
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from functools import partial
-from typing import BinaryIO, Final, NamedTuple
+from typing import BinaryIO, Final, NamedTuple, TypeVar
 
 SCAN_BUDGET: Final[int] = 16 * 1024 * 1024
-"""Most bytes a fallback read covers, read or skipped: 16 MiB.
+"""Most bytes one scan covers, read or skipped: 16 MiB.
 
 JPEG metadata segments precede the image data and hold at most 64 KiB
 each, so 16 MiB is room for 256 full segments, more than the ICC profile,
-MPF index and preview segments of camera files need. A TIFF tag read is
-held to the same limit. It bounds a crafted file (a long run of fill bytes,
-a huge declared length) to a few thousand block reads."""
+MPF index and preview segments of camera files need. The values of a TIFF
+structure are held to the same limit. It bounds a crafted file (a long run
+of fill bytes, a huge declared length) to a few thousand block reads."""
+
+SHARED_BYTES: Final[int] = 64 * 1024
+"""Bytes a TIFF structure may reference beyond twice its own size.
+
+Two entries may legally share one value, so a few repeated references are
+read; a small file whose entries all name one large value is not."""
+
+MAX_COPIES: Final[int] = 16
+"""Most copies kept of one tag in one directory, and of one sub-directory."""
+
+MAX_CHUNKS: Final[int] = 65536
+"""Most PNG or WebP chunks walked; only their 8-byte headers are read."""
 
 MAX_SEGMENTS: Final[int] = 1024
 """Most JPEG marker segments walked."""
@@ -59,13 +75,25 @@ _IIM_HEADER: Final[int] = 5
 _IIM_EXTENDED: Final[int] = 0x8000
 _IIM_MAX_LENGTH_BYTES: Final[int] = 4
 
-_TIFF_CLASSIC: Final[int] = 42
+_TIFF_CLASSIC: Final[frozenset[int]] = frozenset(
+    {42, 42 << 8, 0x4F52, 0x5352, 0x0055},
+)
+"""Version numbers laid out as classic TIFF: TIFF itself, the byte-swapped
+form Pillow also accepts, Olympus ORF (two forms) and Panasonic RW2."""
+
 _TIFF_BIG: Final[int] = 43
 _TIFF_ORDERS: Final[dict[bytes, str]] = {b"II": "<", b"MM": ">"}
 _TIFF_MAX_ENTRIES: Final[int] = 4096
-_TIFF_IPTC: Final[int] = 33723
-_TIFF_EXIF_IFD: Final[int] = 0x8769
-_TIFF_MAKER_NOTE: Final[int] = 0x927C
+IPTC_NAA: Final[int] = 33723
+"""TIFF tag of the IPTC-NAA block."""
+
+MAKER_NOTE: Final[int] = 0x927C
+"""ExifIFD tag of the MakerNote."""
+
+_SUB_DIRECTORIES: Final[dict[str, int]] = {"ExifIFD": 0x8769, "GPS": 0x8825}
+_POINTER_TYPES: Final[frozenset[int]] = frozenset({3, 4, 13, 16, 18})
+_VALUE_NAMES: Final[dict[int, str]] = {IPTC_NAA: "IPTC-NAA", MAKER_NOTE: "MakerNote"}
+_PNG_HEAD: Final[bytes] = b"\x89PNG\r\n\x1a\n"
 _TIFF_TYPE_SIZES: Final[dict[int, int]] = {
     1: 1,
     2: 1,
@@ -87,6 +115,9 @@ _TIFF_TYPE_SIZES: Final[dict[int, int]] = {
 """Bytes per value of each TIFF field type, BigTIFF's 8-byte types included."""
 
 
+_T = TypeVar("_T")
+
+
 @dataclass(frozen=True, slots=True)
 class JpegMetadata:
     """What a JPEG's marker segments hold.
@@ -105,20 +136,78 @@ class JpegMetadata:
     problems: tuple[str, ...] = ()
 
 
-@dataclass(frozen=True, slots=True)
-class TiffTagBytes:
-    """The exact bytes of a TIFF's IPTC-NAA tag and ExifIFD MakerNote.
+class _Entry(NamedTuple):
+    """One raw TIFF directory entry.
 
     Args:
-        iptc: Tag 33723's bytes, or ``None`` when absent or not recovered.
-        maker_note: The MakerNote's bytes, or ``None`` when absent or not
-            recovered.
-        problems: Why a present tag was not recovered completely.
+        kind: Its field type.
+        number: How many values it declares.
+        field: Its value field: the value itself, or its offset.
     """
 
-    iptc: bytes | None = None
-    maker_note: bytes | None = None
-    problems: tuple[str, ...] = ()
+    kind: int
+    number: int
+    field: bytes
+
+
+class TiffValue(NamedTuple):
+    """One copy of a TIFF tag.
+
+    Args:
+        kind: Its TIFF field type.
+        number: How many values it holds.
+        data: Their bytes, exactly as stored and always complete.
+    """
+
+    kind: int
+    number: int
+    data: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class TiffDirectory:
+    """The tags asked for in one directory.
+
+    Args:
+        name: ``IFD0``, ``ExifIFD`` or ``GPS``.
+        values: Every complete copy of each tag, in directory order.
+    """
+
+    name: str
+    values: Mapping[int, Sequence[TiffValue]]
+
+
+@dataclass(frozen=True, slots=True)
+class TiffBlock:
+    """What a TIFF structure's first image says about itself.
+
+    Args:
+        endian: Its byte order, ``<`` or ``>``.
+        directories: IFD0, then each ExifIFD and GPS directory it points to.
+        problems: ``(directory or value name, damage)`` for everything that
+            was present and not recovered.
+    """
+
+    endian: str = "<"
+    directories: tuple[TiffDirectory, ...] = ()
+    problems: tuple[tuple[str, str], ...] = ()
+
+    def copies(self, name: str, tag: int) -> list[tuple[int, TiffValue]]:
+        """Return every copy of a tag in the directories of one name.
+
+        Args:
+            name: The directories' name.
+            tag: The tag.
+
+        Returns:
+            ``(directory's position, value)`` pairs, in file order.
+        """
+        return [
+            (position, value)
+            for position, directory in enumerate(self.directories)
+            if directory.name == name
+            for value in directory.values.get(tag, ())
+        ]
 
 
 class IimDataset(NamedTuple):
@@ -136,15 +225,15 @@ class IimDataset(NamedTuple):
 
 
 class _Budgeted:
-    """A file read under :data:`SCAN_BUDGET`.
+    """A file read under a byte budget.
 
     Args:
-        handle: The file, at its start.
+        handle: The file.
     """
 
     def __init__(self, handle: BinaryIO) -> None:
         self._handle = handle
-        self._size = handle.seek(0, 2)
+        self.size = handle.seek(0, 2)
         handle.seek(0)
         self.left = SCAN_BUDGET
         self.exhausted = False
@@ -157,12 +246,13 @@ class _Budgeted:
         """
         return self._handle.tell()
 
-    def seek(self, offset: int) -> None:
-        """Move to an offset already paid for.
+    def give_back(self, offset: int) -> None:
+        """Move back to ``offset`` and refund the bytes read past it.
 
         Args:
-            offset: The offset.
+            offset: An offset at or before the current one.
         """
+        self.left += self.tell() - offset
         self._handle.seek(offset)
 
     def read(self, size: int) -> bytes:
@@ -174,11 +264,26 @@ class _Budgeted:
         Returns:
             The bytes read; fewer at the end of the file or the budget.
         """
-        allowed = min(size, self.left)
-        self.exhausted = self.exhausted or allowed < size
-        data = self._handle.read(allowed)
+        held = min(size, max(self.size - self.tell(), 0))
+        self.exhausted = self.exhausted or held > self.left
+        data = self._handle.read(min(held, self.left))
         self.left -= len(data)
         return data
+
+    def read_at(self, offset: int, size: int) -> bytes:
+        """Read up to ``size`` bytes at an untrusted offset.
+
+        Args:
+            offset: The offset, of any size.
+            size: The bytes wanted, of any size.
+
+        Returns:
+            The bytes read; none when the offset is outside the file.
+        """
+        if not 0 <= offset < self.size:
+            return b""
+        self._handle.seek(offset)
+        return self.read(size)
 
     def skip(self, size: int) -> bool:
         """Skip ``size`` bytes within the budget.
@@ -189,11 +294,11 @@ class _Budgeted:
         Returns:
             ``True`` when the skip stays within the file and the budget.
         """
+        target = self.tell() + size
+        if target > self.size:
+            return False
         if size > self.left:
             self.exhausted = True
-            return False
-        target = self.tell() + size
-        if target > self._size:
             return False
         self.left -= size
         self._handle.seek(target)
@@ -230,7 +335,8 @@ def scan_jpeg(handle: BinaryIO) -> JpegMetadata:
         if code in _STANDALONE:
             continue
         payload, damage = _segment_payload(reader, code, keep=code in (_APP1, _APP13))
-        scan.collect(code, payload)
+        if damage is None or payload != _EXIF_HEADER:
+            scan.collect(code, payload)
         if damage is not None:
             scan.problems.append(damage)
             break
@@ -326,7 +432,7 @@ def _next_marker(
         found = _marker_in(block, base, run_start)
         if isinstance(found, tuple):
             code, offset, run_start = found
-            reader.seek(base + offset + 1)
+            reader.give_back(base + offset + 1)
             return code, run_start - start, run_start
         run_start = found
     problems.append(f"JPEG: no marker within {MAX_GAP} bytes of offset {start}")
@@ -508,42 +614,104 @@ def _iim_span(data: bytes, position: int, name: str) -> tuple[int, int] | str:
     return start, start + length
 
 
-def read_tiff_tags(handle: BinaryIO) -> TiffTagBytes:
-    """Read the exact bytes of a TIFF's IPTC-NAA tag and ExifIFD MakerNote.
+def scan_chunks(handle: BinaryIO) -> tuple[bytes | None, tuple[str, ...]]:
+    """Find the EXIF chunk of a PNG or a WebP.
 
-    Only IFD0 and the ExifIFD it points to are read, each value with one
-    bounded read at its declared offset and size. A value the file does not
-    hold completely is not returned and is reported.
+    Only the chunk headers and the EXIF chunk are read. The first EXIF
+    chunk is returned; another one is reported.
 
     Args:
-        handle: The file, at its start.
+        handle: The file, which starts with a PNG or RIFF WebP header.
 
     Returns:
-        The bytes found and why a present tag was not recovered.
+        The chunk's payload as far as the file holds it, or ``None``, and
+        the damage seen. A file that ends inside another chunk is damage
+        only when no EXIF chunk came before it.
     """
     reader = _Budgeted(handle)
+    png = reader.read(8) == _PNG_HEAD
+    layout, wanted, trailer = (">I4s", b"eXIf", 4) if png else ("<4sI", b"EXIF", 0)
+    offset = 8 if png else 12
+    exif: bytes | None = None
+    problems: list[str] = []
+    for _ in range(MAX_CHUNKS):
+        header = reader.read_at(offset, 8)
+        if len(header) < 8:
+            if png and exif is None:
+                problems.append("the file ends before its last chunk, without EXIF")
+            break
+        first, second = struct.unpack(layout, header)
+        kind, size = (second, first) if png else (first, second)
+        if png and kind == b"IEND":
+            break
+        held = min(size, reader.size - offset - 8)
+        if kind == wanted and exif is not None:
+            problems.append(f"another EXIF chunk at {offset} was not read")
+        elif kind == wanted:
+            exif = reader.read_at(offset + 8, size)
+            if len(exif) < size:
+                problems.append(
+                    f"EXIF chunk declares {size} bytes, only {len(exif)} were read"
+                )
+        elif held < size:
+            if exif is None:
+                problems.append(f"the file ends inside chunk {kind!r}, without EXIF")
+            break
+        offset += 8 + size + (trailer if png else size & 1)
+    else:
+        problems.append(f"scan stopped after {MAX_CHUNKS} chunks")
+    return exif, tuple(problems)
+
+
+def read_tiff_block(
+    handle: BinaryIO,
+    wanted: Sequence[tuple[str, int]],
+) -> TiffBlock:
+    """Read every copy of some tags from a TIFF structure.
+
+    IFD0 and each ExifIFD and GPS directory it points to are read; later
+    pages describe other images and are not. Every offset is checked
+    against the structure's own size, and every value read is charged to
+    one budget each time it is referenced. A value the structure does not
+    hold completely is reported and not returned, and costs no other value.
+
+    Args:
+        handle: The structure: a TIFF file, or an EXIF block on its own.
+        wanted: ``(directory name, tag)`` pairs, the most important first.
+
+    Returns:
+        The values found and why a present one was not recovered.
+    """
+    reader = _Budgeted(handle)
+    reader.left = min(SCAN_BUDGET, 2 * reader.size + SHARED_BYTES)
     layout = _tiff_layout(reader.read(16))
     if isinstance(layout, str):
-        return TiffTagBytes(problems=(layout,))
-    endian, big, ifd0 = layout
-    problems: list[str] = []
-    entries = _tiff_ifd(reader, ifd0, endian, big, problems)
-    value = partial(_tiff_value, reader, endian=endian, big=big, problems=problems)
-    iptc = value("IPTC-NAA", entries.get(_TIFF_IPTC))
-    pointer = value("ExifIFD pointer", entries.get(_TIFF_EXIF_IFD))
-    maker_note = None
-    if pointer is not None:
-        offset = int.from_bytes(pointer, "little" if endian == "<" else "big")
-        exif_entries = _tiff_ifd(reader, offset, endian, big, problems)
-        maker_note = value("MakerNote", exif_entries.get(_TIFF_MAKER_NOTE))
-    return TiffTagBytes(iptc=iptc, maker_note=maker_note, problems=tuple(problems))
+        return TiffBlock(problems=(("IFD0", layout),))
+    walk = _TiffWalk(reader, *layout[:2])
+    directories = [("IFD0", walk.entries("IFD0", layout[2]))]
+    for name, pointer in _SUB_DIRECTORIES.items():
+        offsets = walk.pointers(name, directories[0][1].get(pointer, []))
+        directories.extend((name, walk.entries(name, offset)) for offset in offsets)
+    values: list[dict[int, list[TiffValue]]] = [{} for _ in directories]
+    for name, tag in wanted:
+        for (owner, entries), found in zip(directories, values, strict=True):
+            if owner == name and tag in entries:
+                found[tag] = walk.values(name, tag, entries[tag])
+    return TiffBlock(
+        endian=walk.endian,
+        directories=tuple(
+            TiffDirectory(name, found)
+            for (name, _), found in zip(directories, values, strict=True)
+        ),
+        problems=tuple(walk.problems),
+    )
 
 
 def _tiff_layout(header: bytes) -> tuple[str, bool, int] | str:
     """Read a TIFF header.
 
     Args:
-        header: The file's first 16 bytes.
+        header: The structure's first 16 bytes.
 
     Returns:
         Byte order (``<`` or ``>``), whether it is BigTIFF, and the offset
@@ -553,112 +721,232 @@ def _tiff_layout(header: bytes) -> tuple[str, bool, int] | str:
     if endian is None or len(header) < 8:
         return "TIFF: no byte-order mark"
     (magic,) = struct.unpack(f"{endian}H", header[2:4])
-    if magic == _TIFF_CLASSIC:
+    if magic in _TIFF_CLASSIC:
         return endian, False, struct.unpack(f"{endian}I", header[4:8])[0]
     if magic == _TIFF_BIG and len(header) == 16:
         return endian, True, struct.unpack(f"{endian}Q", header[8:16])[0]
     return f"TIFF: unknown version {magic}"
 
 
-def _tiff_ifd(
-    reader: _Budgeted,
-    offset: int,
-    endian: str,
-    big: bool,
-    problems: list[str],
-) -> dict[int, tuple[int, int, bytes]]:
-    """Read one TIFF directory's entries.
+@dataclass(slots=True)
+class _TiffWalk:
+    """Bounded reads of one TIFF structure.
 
     Args:
-        reader: The file.
-        offset: The directory's offset.
-        endian: Byte order.
-        big: Whether the file is BigTIFF.
-        problems: Receives the damage.
-
-    Returns:
-        ``tag -> (type, count, value field)``; empty when unreadable.
+        reader: The structure.
+        endian: Its byte order.
+        big: Whether it is BigTIFF.
+        problems: The damage seen.
     """
-    count_format, entry_format = ("Q", "HHQ8s") if big else ("H", "HHI4s")
-    count_size = struct.calcsize(count_format)
-    entry_size = struct.calcsize(f"{endian}{entry_format}")
-    reader.seek(offset)
-    head = reader.read(count_size)
-    if len(head) < count_size:
-        problems.append(f"TIFF: directory at {offset} cut short")
-        return {}
-    (count,) = struct.unpack(f"{endian}{count_format}", head)
-    if count > _TIFF_MAX_ENTRIES:
-        problems.append(f"TIFF: directory at {offset} declares {count} entries")
-        return {}
-    data = reader.read(count * entry_size)
-    if len(data) < count * entry_size:
-        problems.append(f"TIFF: directory at {offset} cut short")
-        return {}
-    entries: dict[int, tuple[int, int, bytes]] = {}
-    for tag, kind, values, inline in struct.iter_unpack(
-        f"{endian}{entry_format}", data
-    ):
-        entries[tag] = (kind, values, inline)
-    return entries
 
+    reader: _Budgeted
+    endian: str
+    big: bool
+    problems: list[tuple[str, str]] = field(default_factory=list)
 
-def _tiff_value(
-    reader: _Budgeted,
-    name: str,
-    entry: tuple[int, int, bytes] | None,
-    *,
-    endian: str,
-    big: bool,
-    problems: list[str],
-) -> bytes | None:
-    """Read one TIFF entry's value bytes exactly.
+    def entries(self, name: str, offset: int) -> dict[int, list[_Entry]]:
+        """Read a directory's entries, keeping those before a cut.
 
-    Args:
-        reader: The file.
-        name: The tag's name, for the problem text.
-        entry: ``(type, count, value field)``, or ``None`` when absent.
-        endian: Byte order.
-        big: Whether the file is BigTIFF.
-        problems: Receives the damage.
+        Args:
+            name: The directory's name.
+            offset: Its offset.
 
-    Returns:
-        The value's bytes, or ``None`` when absent or not held completely.
-    """
-    if entry is None:
-        return None
-    kind, count, field = entry
-    width = _TIFF_TYPE_SIZES.get(kind)
-    if width is None:
-        problems.append(f"TIFF: {name} has unknown type {kind}")
-        return None
-    size = width * count
-    if size <= len(field):
-        return field[:size]
-    (offset,) = struct.unpack(f"{endian}{'Q' if big else 'I'}", field)
-    if size > reader.left:
-        problems.append(f"TIFF: {name} of {size} bytes exceeds the read budget")
-        return None
-    reader.seek(offset)
-    data = reader.read(size)
-    if len(data) < size:
-        problems.append(
-            f"TIFF: {name} declares {size} bytes at {offset},"
-            f" only {len(data)} remain",
+        Returns:
+            ``tag -> entries``, in directory order.
+        """
+        count_format, entry_format = ("Q", "HHQ8s") if self.big else ("H", "HHI4s")
+        count_size = struct.calcsize(count_format)
+        entry = struct.Struct(f"{self.endian}{entry_format}")
+        head = self.reader.read_at(offset, count_size)
+        if len(head) < count_size:
+            self.problems.append((name, f"TIFF: directory at {offset} cut short"))
+            return {}
+        (count,) = struct.unpack(f"{self.endian}{count_format}", head)
+        if count > _TIFF_MAX_ENTRIES:
+            detail = f"TIFF: directory at {offset} declares {count} entries"
+            self.problems.append((name, detail))
+            return {}
+        data = self.reader.read(count * entry.size)
+        if len(data) < count * entry.size:
+            self.problems.append((name, f"TIFF: directory at {offset} cut short"))
+        found: dict[int, list[_Entry]] = {}
+        whole = len(data) - len(data) % entry.size
+        for tag, *rest in entry.iter_unpack(data[:whole]):
+            found.setdefault(tag, []).append(_Entry(*rest))
+        return found
+
+    def pointers(self, name: str, entries: Sequence[_Entry]) -> list[int]:
+        """Read the offsets of a sub-directory.
+
+        Args:
+            name: The sub-directory's name.
+            entries: The entries pointing to it.
+
+        Returns:
+            Each different offset, in directory order.
+        """
+        offsets: dict[int, None] = {}
+        for entry in entries:
+            if entry.number != 1 or entry.kind not in _POINTER_TYPES:
+                detail = (
+                    f"TIFF: {name} pointer has type {entry.kind}"
+                    f" and {entry.number} values"
+                )
+                self.problems.append((name, detail))
+                continue
+            data = entry.field[: _TIFF_TYPE_SIZES[entry.kind]]
+            offsets[int.from_bytes(data, "little" if self.endian == "<" else "big")] = (
+                None
+            )
+        return self._capped(name, f"{name} pointer", list(offsets))
+
+    def values(self, name: str, tag: int, entries: Sequence[_Entry]) -> list[TiffValue]:
+        """Read every copy of one tag.
+
+        Args:
+            name: The directory's name.
+            tag: The tag.
+            entries: Its entries.
+
+        Returns:
+            The complete copies.
+        """
+        label = _VALUE_NAMES.get(tag, f"{name} tag 0x{tag:04X}")
+        block = _VALUE_NAMES.get(tag, name)
+        found: list[TiffValue] = []
+        for entry in self._capped(block, label, entries):
+            data = self._value(entry)
+            if isinstance(data, str):
+                self.problems.append((block, f"TIFF: {label} {data}"))
+            else:
+                found.append(TiffValue(entry.kind, entry.number, data))
+        return found
+
+    def _value(self, entry: _Entry) -> bytes | str:
+        """Read one entry's value bytes exactly.
+
+        Args:
+            entry: The entry.
+
+        Returns:
+            The bytes, or why they were not recovered.
+        """
+        width = _TIFF_TYPE_SIZES.get(entry.kind)
+        if width is None:
+            return f"has unknown type {entry.kind}"
+        size = width * entry.number
+        if size <= len(entry.field):
+            return entry.field[:size]
+        (offset,) = struct.unpack(
+            f"{self.endian}{'Q' if self.big else 'I'}", entry.field
         )
-        return None
-    return data
+        if size > self.reader.left:
+            return f"of {size} bytes exceeds the read budget"
+        data = self.reader.read_at(offset, size)
+        if len(data) < size:
+            return f"declares {size} bytes at {offset}, only {len(data)} remain"
+        return data
+
+    def _capped(self, block: str, label: str, found: Sequence[_T]) -> list[_T]:
+        """Keep at most :data:`MAX_COPIES` items, reporting the rest.
+
+        Args:
+            block: The block the problem belongs to.
+            label: What the items are.
+            found: The items.
+
+        Returns:
+            The items kept.
+        """
+        if len(found) > MAX_COPIES:
+            detail = f"TIFF: {label} occurs {len(found)} times, {MAX_COPIES} read"
+            self.problems.append((block, detail))
+        return list(found[:MAX_COPIES])
+
+
+def tiff_block_bytes(
+    endian: str,
+    directories: Mapping[str, Mapping[int, TiffValue]],
+) -> bytes:
+    """Write values as a small classic TIFF structure.
+
+    Args:
+        endian: The byte order the values are stored in.
+        directories: Per directory name, one value per tag.
+
+    Returns:
+        A structure holding exactly these values, every offset inside it.
+    """
+    order = b"II" if endian == "<" else b"MM"
+    ifd0 = dict(directories.get("IFD0", {}))
+    names = [name for name in _SUB_DIRECTORIES if directories.get(name)]
+    for name in names:
+        ifd0[_SUB_DIRECTORIES[name]] = TiffValue(4, 1, b"\0\0\0\0")
+    offset = 8 + _directory_size(ifd0)
+    body = b""
+    for name in names:
+        ifd0[_SUB_DIRECTORIES[name]] = TiffValue(
+            4, 1, struct.pack(f"{endian}I", offset + len(body))
+        )
+        body += _directory_bytes(endian, directories[name], offset + len(body))
+    header = order + struct.pack(f"{endian}HI", 42, 8)
+    return header + _directory_bytes(endian, ifd0, 8) + body
+
+
+def _directory_size(values: Mapping[int, TiffValue]) -> int:
+    """Size a directory and its values take in :func:`tiff_block_bytes`.
+
+    Args:
+        values: Its values.
+
+    Returns:
+        The size in bytes.
+    """
+    stored = sum(len(v.data) for v in values.values() if len(v.data) > 4)
+    return 2 + 12 * len(values) + 4 + stored
+
+
+def _directory_bytes(endian: str, values: Mapping[int, TiffValue], at: int) -> bytes:
+    """Write one directory followed by the values its entries point to.
+
+    Args:
+        endian: Byte order.
+        values: One value per tag.
+        at: The directory's offset.
+
+    Returns:
+        Its bytes.
+    """
+    entries, stored = struct.pack(f"{endian}H", len(values)), b""
+    start = at + 2 + 12 * len(values) + 4
+    for tag, value in sorted(values.items()):
+        entries += struct.pack(f"{endian}HHI", tag, value.kind, value.number)
+        if len(value.data) <= 4:
+            entries += value.data.ljust(4, b"\0")
+        else:
+            entries += struct.pack(f"{endian}I", start + len(stored))
+            stored += value.data
+    return entries + b"\0\0\0\0" + stored
 
 
 __all__ = [
+    "IPTC_NAA",
+    "MAKER_NOTE",
+    "MAX_CHUNKS",
+    "MAX_COPIES",
     "MAX_GAP",
     "MAX_GAPS",
     "MAX_SEGMENTS",
     "SCAN_BUDGET",
+    "SHARED_BYTES",
     "IimDataset",
     "JpegMetadata",
-    "TiffTagBytes",
+    "TiffBlock",
+    "TiffDirectory",
+    "TiffValue",
     "iim_datasets",
-    "read_tiff_tags",
+    "read_tiff_block",
+    "scan_chunks",
     "scan_jpeg",
+    "tiff_block_bytes",
 ]

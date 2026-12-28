@@ -258,11 +258,12 @@ def parse_exif_offset(raw: str) -> int | ParseStatus:
 
     Returns:
         The offset in minutes; ``EMPTY`` for an empty or ``"   :  "`` value,
-        which EXIF uses for "unknown"; ``MALFORMED`` for any other form, a
+        which EXIF uses for "unknown", and for ``-00:00``, which states that
+        the local offset is unknown; ``MALFORMED`` for any other form, a
         minute above 59 or an offset outside -12:00..+14:00.
     """
     text = raw.strip(_EXIF_PADDING)
-    if text in ("", ":"):
+    if text in ("", ":") or text in _UNKNOWN_LOCAL_OFFSETS:
         return ParseStatus.EMPTY
     match = _EXIF_OFFSET.fullmatch(text)
     if match is None:
@@ -440,7 +441,8 @@ def parse_quicktime_seconds(
 def parse_iptc_time(raw: str) -> ClockTime | ParseStatus:
     """Parse IPTC IIM 2:60 ``TimeCreated``, ``HHMMSS±HHMM``.
 
-    A time without the offset is accepted as a wall time with no offset.
+    A time without the offset, or with ``-0000`` (local offset unknown), is
+    accepted as a wall time with no offset.
 
     Args:
         raw: The dataset's text.
@@ -458,7 +460,7 @@ def parse_iptc_time(raw: str) -> ClockTime | ParseStatus:
     hour, minute, second = (int(part) for part in match.groups()[:3])
     sign, offset_hours, offset_minutes = match.groups()[3:]
     minutes = None
-    if sign is not None:
+    if sign is not None and text[-5:] not in _UNKNOWN_LOCAL_OFFSETS:
         minutes = _offset_minutes(sign, offset_hours, offset_minutes)
         if minutes is None:
             return ParseStatus.MALFORMED

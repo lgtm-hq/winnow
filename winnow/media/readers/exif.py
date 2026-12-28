@@ -4,30 +4,38 @@
 an image, and the software, device and content-identifier fields the
 resolver (#396) uses with them. It decides nothing.
 
-Backends:
+How a file is read:
 
-- Every image Pillow opens (JPEG, TIFF, DNG and TIFF-based RAW Pillow
-  reads, HEIC/HEIF through ``pillow-heif``, AVIF, WebP, PNG): Pillow's EXIF
-  parser, the MakerNote bytes it returns, and the raw IPTC-NAA buffer it
-  holds (a JPEG's ``0x0404`` Photoshop resource, a TIFF's tag 33723), split
-  by winnow's IIM parser.
-- Fallback, only for an image Pillow cannot open (a truncated stream, an
-  image above its pixel limit), from
-  :mod:`~winnow.media.readers._segments`: for a JPEG, a bounded walk of
-  the marker segments gives the EXIF ``APP1`` and the IPTC of ``APP13``;
-  for anything else, exifread gives the EXIF fields, and for a TIFF a
-  bounded read gives the MakerNote and IPTC-NAA bytes exactly. exifread's
-  own MakerNote and IPTC values are not used: it pads bytes the file does
-  not hold with zeros.
+- Structure. winnow's own bounded walk
+  (:func:`~winnow.media.readers._segments.read_tiff_block`) finds every copy
+  of each field in the first image's IFD0, ExifIFD and GPS directories, on
+  every path the same way. Each value must lie inside its own block: the
+  EXIF block of a JPEG, PNG, WebP, HEIC or AVIF, or the whole of a TIFF file
+  (DNG and other TIFF-based RAW included). Later pages of a TIFF describe
+  other images and are not read.
+- Values. A backend decodes the values found: Pillow for an image it opens
+  and for any JPEG, exifread for anything else Pillow cannot open (a
+  truncated stream, an image above its pixel limit). What the two would
+  decode differently is taken from the stored bytes instead, so the path
+  never changes the evidence: rationals, text that is not plain ASCII ending
+  in at most one NUL, and a field of the wrong type.
+- IPTC comes from the buffer Pillow holds for a JPEG (its ``0x0404``
+  Photoshop resource), from the ``APP13`` segments of a JPEG it cannot open,
+  or from a TIFF's tag 33723, split by winnow's IIM parser.
+- A container none of these covers (HEIC, AVIF or a RAW that is not
+  TIFF-based, when Pillow cannot open it) is read by exifread alone. Nothing
+  checks that structure, so an issue always says the result is unverified.
 
-Damage is reported: each block (JPEG segments, TIFF tags, EXIF, ExifIFD,
-GPS, MakerNote, IPTC, exifread) is read on its own, and an exception or a
-Pillow corruption warning while reading it gives one ``failed`` issue for
-that block while every value already read is kept. Limits: EXIF holds each
-tag once per directory, and the backends keep one value per tag, so a
-directory that repeats a tag yields its last copy only; an image that is
-neither JPEG nor TIFF-structured and that Pillow cannot open gives no
-MakerNote identifier.
+Damage is reported and never published as a value: each damaged block (JPEG
+segments, image chunks, TIFF tags, EXIF, ExifIFD, GPS, MakerNote, IPTC,
+exifread) gives a ``failed`` issue and every other value is kept. A value
+cut off by the end of its block is damaged.
+
+Repeated tags: every copy is kept, numbered ``#0``, ``#1`` and so on in file
+order, up to a reported limit. Copies that differ are conflicting: an issue
+names them, and none of them is combined with another field, because the
+pairing would be a guess. Fields are combined only within one directory
+(IFD0 ``DateTime`` takes its companions from ExifIFD, where EXIF puts them).
 
 Observations, in this order, each only when its field is present:
 
@@ -40,13 +48,14 @@ Observations, in this order, each only when its field is present:
    observation with its own status, so a lone offset or sub-second value can
    never date a file.
 2. GPS: one ``capture_time`` observation at
-   ``GPS:GPSDateStamp+GPSTimeStamp#0`` in UTC by specification (``empty``
-   when either part is absent), then each part present as its own
-   ``unknown`` observation.
+   ``GPS:GPSDateStamp+GPSTimeStamp#n`` per GPS directory, in UTC by
+   specification (``empty`` when either part is absent, ``malformed`` when
+   its copies conflict), then each part present as its own ``unknown``
+   observation.
 3. IFD0 ``Software`` (``software``), ``Make`` and ``Model`` (``device``),
    ExifIFD ``ImageUniqueID`` (``content_id``).
 4. The Apple MakerNote content identifier (``content_id``) at
-   ``MakerNotes:Apple:Tag 0x0011#0``, decoded by winnow's Apple parser
+   ``MakerNotes:Apple:Tag 0x0011#n``, decoded by winnow's Apple parser
    (:func:`~winnow.media.image.decode_apple_maker_note`) from the note's
    complete original bytes; a damaged Apple note gives an issue and no
    identifier.
@@ -57,25 +66,28 @@ Observations, in this order, each only when its field is present:
    kept.
 
 Raw values are stored as the backend gives them: text as it decoded it,
-bytes as ``hex:``, rationals as ``n/d`` separated by spaces. Pillow and
-exifread decode ASCII tags themselves (dropping the terminating NUL).
+bytes as ``hex:``, rationals as ``n/d`` separated by spaces. The NUL that
+ends an ASCII tag is dropped.
 """
 
 from __future__ import annotations
 
+import io
 import numbers
+import re
+import struct
 import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Final, TypeVar
+from typing import BinaryIO, Final, NamedTuple, TypeVar
 
 import exifread
 import PIL
 from loguru import logger
-from PIL import Image, ImageFile
+from PIL import Image, ImageFile, TiffImagePlugin
 
 from winnow import __version__
 from winnow.media._dates import (
@@ -91,11 +103,16 @@ from winnow.media._dates import (
 from winnow.media._detect_base import DetectionResult
 from winnow.media.image import decode_apple_maker_note
 from winnow.media.readers._segments import (
+    IPTC_NAA,
+    MAKER_NOTE,
     JpegMetadata,
-    TiffTagBytes,
+    TiffBlock,
+    TiffValue,
     iim_datasets,
-    read_tiff_tags,
+    read_tiff_block,
+    scan_chunks,
     scan_jpeg,
+    tiff_block_bytes,
 )
 from winnow.models.evidence import (
     HEX_PREFIX,
@@ -117,16 +134,25 @@ _PADDING: Final[str] = " \x00"
 _JPEG: Final[str] = "jpeg"
 _EXIF_IFD: Final[int] = 0x8769
 _GPS_IFD: Final[int] = 0x8825
-_MAKER_NOTE: Final[tuple[str, int]] = ("ExifIFD", 0x927C)
-_IPTC_NAA: Final[int] = 33723
+_ASCII_TYPE: Final[int] = 2
+_INTEGER_TYPES: Final[frozenset[int]] = frozenset({3, 4, 8, 9})
+_RATIONAL_TYPES: Final[dict[int, str]] = {5: "II", 10: "ii"}
+_MAX_NUMBERS: Final[int] = 16
 _IPTC_RESOURCE: Final[int] = 0x0404
 _TIFF_HEADS: Final[frozenset[bytes]] = frozenset(
-    {b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+"},
+    {
+        *(b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+"),
+        *(b"II\x00*", b"MM*\x00", b"IIRO", b"IIRS", b"MMOR", b"IIU\x00"),
+    },
 )
+"""Starts of a TIFF, BigTIFF, byte-swapped TIFF, ORF and RW2 file."""
+
+_PNG_HEAD: Final[bytes] = b"\x89PNG\r\n\x1a\n"
+_EXIF_PREFIX: Final[re.Pattern[bytes]] = re.compile(rb"(?:Exif\x00\x00){1,2}")
 _IPTC_DATE_CREATED: Final[tuple[int, int]] = (2, 55)
 _IPTC_TIME_CREATED: Final[tuple[int, int]] = (2, 60)
 _APPLE_CONTENT_ID: Final[str] = "Tag 0x0011"
-_APPLE_LOCATOR: Final[str] = f"MakerNotes:Apple:{_APPLE_CONTENT_ID}#0"
+_APPLE_LOCATOR: Final[str] = f"MakerNotes:Apple:{_APPLE_CONTENT_ID}"
 
 _T = TypeVar("_T")
 
@@ -147,14 +173,16 @@ class _Tag:
     name: str
     exifread: str
 
-    @property
-    def locator(self) -> str:
-        """Return the tag's locator.
+    def locator(self, index: int) -> str:
+        """Return the locator of one copy of the tag.
+
+        Args:
+            index: The copy's position among all copies, in file order.
 
         Returns:
-            ``<ifd>:<name>#0``; EXIF holds a tag once per directory.
+            ``<ifd>:<name>#<index>``.
         """
-        return f"{self.ifd}:{self.name}#0"
+        return f"{self.ifd}:{self.name}#{index}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,7 +240,7 @@ IFD0 ``DateTime`` they qualify."""
 
 _GPS_DATE: Final[_Tag] = _Tag("GPS", 0x001D, "GPSDateStamp", "GPS GPSDate")
 _GPS_TIME: Final[_Tag] = _Tag("GPS", 0x0007, "GPSTimeStamp", "GPS GPSTimeStamp")
-_GPS_LOCATOR: Final[str] = "GPS:GPSDateStamp+GPSTimeStamp#0"
+_GPS_LOCATOR: Final[str] = "GPS:GPSDateStamp+GPSTimeStamp"
 
 _TEXT_FIELDS: Final[tuple[tuple[Claim, _Tag], ...]] = (
     (Claim.SOFTWARE, _Tag("IFD0", 0x0131, "Software", "Image Software")),
@@ -227,6 +255,13 @@ _ALL_TAGS: Final[tuple[_Tag, ...]] = (
     _GPS_TIME,
     *(tag for _, tag in _TEXT_FIELDS),
 )
+
+_WANTED: Final[tuple[tuple[str, int], ...]] = (
+    *((tag.ifd, tag.tag) for tag in _ALL_TAGS),
+    ("ExifIFD", MAKER_NOTE),
+    ("IFD0", IPTC_NAA),
+)
+"""Everything read from a TIFF structure; dates first, large values last."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -293,28 +328,74 @@ class _Writer:
         return _Writer(self.path, self.source, family, self.reader, self.version)
 
 
-@dataclass(frozen=True, slots=True)
-class _Tags:
-    """EXIF values one backend read, keyed by directory and tag id.
+class _Copy(NamedTuple):
+    """One copy of a tag as a backend decoded it.
 
     Args:
-        values: ``(ifd, tag) -> value`` for every tag present.
+        directory: Position of the directory that holds it.
+        value: Its value.
+    """
+
+    directory: int
+    value: object
+
+
+@dataclass(frozen=True, slots=True)
+class _Tags:
+    """EXIF values one backend read, keyed by directory name and tag id.
+
+    Args:
+        values: ``(ifd, tag) -> copies``, in file order.
         writer: Builds observations attributed to that backend.
     """
 
-    values: Mapping[tuple[str, int], object]
+    values: Mapping[tuple[str, int], Sequence[_Copy]]
     writer: _Writer
 
-    def get(self, tag: _Tag) -> object | None:
-        """Return a tag's value.
+    def copies(self, tag: _Tag) -> Sequence[_Copy]:
+        """Return every copy of a tag.
 
         Args:
             tag: The tag.
 
         Returns:
-            Its value, or ``None`` when absent.
+            Its copies, in file order; empty when absent.
         """
-        return self.values.get((tag.ifd, tag.tag))
+        return self.values.get((tag.ifd, tag.tag), ())
+
+    def different(self, tag: _Tag, directory: int | None = None) -> list[object]:
+        """Return a tag's values, equal copies once.
+
+        Args:
+            tag: The tag.
+            directory: Only the copies in this directory; all when ``None``.
+
+        Returns:
+            The different values, in file order; more than one conflict.
+        """
+        found: dict[str, object] = {}
+        for copy in self.copies(tag):
+            if directory is None or directory == copy.directory:
+                found.setdefault(_raw(copy.value), copy.value)
+        return list(found.values())
+
+    def companion(self, date: _Tag, copy: _Copy, tag: _Tag) -> object | None:
+        """Return the companion value that belongs to one copy of a date.
+
+        Args:
+            date: The date tag.
+            copy: The copy.
+            tag: The companion tag.
+
+        Returns:
+            Its value; ``None`` when absent, or when copies of either field
+            conflict, so which belongs to which is unknown.
+        """
+        same = copy.directory if tag.ifd == date.ifd else None
+        values = self.different(tag, same)
+        if len(values) != 1 or len(self.different(date, copy.directory)) != 1:
+            return None
+        return values[0]
 
 
 @dataclass
@@ -362,7 +443,11 @@ class ExifReader:
             return [], []
         issues: list[ReadIssue] = []
         try:
-            image = Image.open(path)
+            with warnings.catch_warnings():
+                # The metadata damage Pillow warns about here is found, and
+                # reported, by winnow's own walk.
+                warnings.simplefilter("ignore", UserWarning)
+                image = Image.open(path)
         except Exception as exc:
             logger.debug("Pillow cannot open {} ({}); using the fallback", path, exc)
             return _read_fallback(path, detection, issues), issues
@@ -377,9 +462,6 @@ def _read_with_pillow(
 ) -> list[Observation]:
     """Read an image Pillow opened: its EXIF, MakerNote and raw IPTC.
 
-    The IPTC buffer is taken first: reading a TIFF's tags through Pillow
-    replaces the raw buffer with a decoded value.
-
     Args:
         path: The file.
         image: The opened image.
@@ -388,18 +470,19 @@ def _read_with_pillow(
     Returns:
         The observations.
     """
-    iptc = _guarded("IPTC", issues, partial(_pillow_iptc, image))
-    observations = _exif_block(path, issues, partial(_image_exif, image))
-    observations.extend(_iptc_observations(path, iptc or (), issues))
+    if _head(path)[:4] in _TIFF_HEADS:
+        return _read_tiff(path, _PILLOW, issues)
+    exif = _guarded("EXIF", issues, partial(_image_exif, image))
+    observations = [] if exif is None else _exif_block(path, exif, _PILLOW, issues)
+    observations.extend(_iptc_observations(path, _pillow_iptc(image), issues))
     return observations
 
 
 def _pillow_iptc(image: ImageFile.ImageFile) -> tuple[bytes, ...]:
-    """Take the raw IPTC-NAA buffer Pillow holds for an image.
+    """Take the raw IPTC-NAA buffer Pillow holds for a JPEG.
 
     These are the bytes ``PIL.IptcImagePlugin.getiptcinfo`` parses: the
-    ``0x0404`` Photoshop resource of a JPEG, or the undecoded tag 33723 of a
-    TIFF, whatever its field type.
+    ``0x0404`` Photoshop resource.
 
     Args:
         image: The opened image.
@@ -408,12 +491,28 @@ def _pillow_iptc(image: ImageFile.ImageFile) -> tuple[bytes, ...]:
         The buffer, or nothing.
     """
     photoshop = image.info.get("photoshop")
-    if isinstance(photoshop, dict):
-        data = photoshop.get(_IPTC_RESOURCE)
-        return (data,) if isinstance(data, bytes) else ()
-    directory = getattr(image, "tag_v2", None)
-    raw = getattr(directory, "_tagdata", {}).get(_IPTC_NAA)
-    return (raw,) if isinstance(raw, bytes) else ()
+    data = photoshop.get(_IPTC_RESOURCE) if isinstance(photoshop, dict) else None
+    return (data,) if isinstance(data, bytes) else ()
+
+
+def _image_exif(image: ImageFile.ImageFile) -> bytes | None:
+    """Take an opened image's raw EXIF block.
+
+    Args:
+        image: The opened image.
+
+    Returns:
+        The block, or ``None`` without one.
+    """
+    if "exif" not in image.info:
+        image.getexif()  # Finds a PNG's EXIF chunk after its image data.
+    data = image.info.get("exif")
+    if isinstance(data, bytes):
+        return data or None
+    profile = image.info.get("Raw profile type exif")
+    if isinstance(profile, str):
+        return bytes.fromhex("".join(profile.split("\n")[3:]))
+    return None
 
 
 def _read_fallback(
@@ -429,24 +528,16 @@ def _read_fallback(
         issues: Receives a ``failed`` issue per damaged block.
 
     Returns:
-        The observations: from winnow's segment walk for a JPEG; otherwise
-        from exifread, with a TIFF's MakerNote and IPTC bytes read exactly.
+        The observations, from the reader for the file's container.
     """
     if detection.container == _JPEG:
         return _read_jpeg(path, issues)
-    observations = _read_with_exifread(path, issues)
-    if _head(path) not in _TIFF_HEADS:
-        return observations
-    tags = _guarded("TIFF tags", issues, partial(_read_tiff, path))
-    if tags is None:
-        return observations
-    if tags.problems:
-        issues.append(_failed("TIFF tags", "; ".join(tags.problems)))
-    if tags.maker_note is not None:
-        observations.extend(_maker_note_observations(path, tags.maker_note, issues))
-    iptc = () if tags.iptc is None else (tags.iptc,)
-    observations.extend(_iptc_observations(path, iptc, issues))
-    return observations
+    head = _head(path)
+    if head[:4] in _TIFF_HEADS:
+        return _read_tiff(path, _EXIFREAD, issues)
+    if head[:8] == _PNG_HEAD or (head[:4], head[8:]) == (b"RIFF", b"WEBP"):
+        return _read_chunks(path, issues)
+    return _read_unchecked(path, issues)
 
 
 def _read_jpeg(path: Path, issues: list[ReadIssue]) -> list[Observation]:
@@ -465,9 +556,8 @@ def _read_jpeg(path: Path, issues: list[ReadIssue]) -> list[Observation]:
     if metadata.problems:
         issues.append(_failed("JPEG segments", "; ".join(metadata.problems)))
     observations: list[Observation] = []
-    exif = metadata.exif
-    if exif is not None:
-        observations.extend(_exif_block(path, issues, partial(_load_exif, exif)))
+    if metadata.exif is not None:
+        observations.extend(_exif_block(path, metadata.exif, _PILLOW, issues))
     observations.extend(_iptc_observations(path, metadata.iptc, issues))
     return observations
 
@@ -485,21 +575,272 @@ def _scan(path: Path) -> JpegMetadata:
         return scan_jpeg(handle)
 
 
-def _read_tiff(path: Path) -> TiffTagBytes:
-    """Read a TIFF's IPTC-NAA and MakerNote bytes exactly.
+def _read_chunks(path: Path, issues: list[ReadIssue]) -> list[Observation]:
+    """Read the EXIF chunk of a PNG or WebP Pillow cannot open.
 
     Args:
         path: The file.
+        issues: Receives a ``failed`` issue per damaged block.
 
     Returns:
-        The bytes found and the damage seen.
+        The observations.
     """
     with path.open("rb") as handle:
-        return read_tiff_tags(handle)
+        exif, problems = scan_chunks(handle)
+    if problems:
+        issues.append(_failed("Image chunks", "; ".join(problems)))
+    return [] if exif is None else _exif_block(path, exif, _EXIFREAD, issues)
+
+
+def _read_tiff(
+    path: Path,
+    backend: _Backend,
+    issues: list[ReadIssue],
+) -> list[Observation]:
+    """Read a TIFF file's EXIF, MakerNote and IPTC.
+
+    Args:
+        path: The file.
+        backend: Decodes the values.
+        issues: Receives a ``failed`` issue per damaged block.
+
+    Returns:
+        The observations.
+    """
+    with path.open("rb") as handle:
+        block = read_tiff_block(handle, _WANTED)
+    observations, conflicts = _block_observations(path, block, backend, issues)
+    problems = [detail for _, detail in (*block.problems, *conflicts)]
+    if problems:
+        issues.append(_failed("TIFF tags", "; ".join(problems)))
+    iptc = [value.data for _, value in block.copies("IFD0", IPTC_NAA)]
+    observations.extend(_iptc_observations(path, iptc, issues))
+    return observations
+
+
+def _exif_block(
+    path: Path,
+    data: bytes,
+    backend: _Backend,
+    issues: list[ReadIssue],
+) -> list[Observation]:
+    """Read an EXIF block that is not a file of its own.
+
+    Args:
+        path: The file it came from.
+        data: The block, with or without its ``Exif\\0\\0`` header.
+        backend: Decodes the values.
+        issues: Receives a ``failed`` issue per damaged directory.
+
+    Returns:
+        The EXIF observations, then the Apple content identifiers.
+    """
+    prefix = _EXIF_PREFIX.match(data)
+    body = data[prefix.end() :] if prefix else data
+    block = read_tiff_block(io.BytesIO(body), _WANTED)
+    observations, conflicts = _block_observations(path, block, backend, issues)
+    damage: dict[str, list[str]] = {}
+    for name, detail in (*block.problems, *conflicts):
+        damage.setdefault("EXIF" if name == "IFD0" else name, []).append(detail)
+    issues.extend(_failed(name, "; ".join(found)) for name, found in damage.items())
+    return observations
+
+
+def _block_observations(
+    path: Path,
+    block: TiffBlock,
+    backend: _Backend,
+    issues: list[ReadIssue],
+) -> tuple[list[Observation], list[tuple[str, str]]]:
+    """Turn a TIFF structure's values into observations.
+
+    Args:
+        path: The file.
+        block: The values its directories hold.
+        backend: Decodes them.
+        issues: Receives a ``failed`` issue when the backend fails and per
+            damaged MakerNote.
+
+    Returns:
+        The EXIF observations, then the Apple content identifiers; and
+        ``(directory, conflict)`` for each tag whose copies differ.
+    """
+    writer = _Writer(path, SourceKind.EXIF, "exif", backend.name, backend.version)
+    tags = _Tags(_decoded(block, backend, issues), writer)
+    conflicts = [
+        (tag.ifd, f"{tag.name} has {len(values)} different values")
+        for tag in _ALL_TAGS
+        if len(values := tags.different(tag)) > 1
+    ]
+    notes = [value.data for _, value in block.copies("ExifIFD", MAKER_NOTE)]
+    observations = _exif_observations(tags)
+    observations.extend(_maker_note_observations(path, notes, issues))
+    return observations, conflicts
+
+
+def _decoded(
+    block: TiffBlock,
+    backend: _Backend,
+    issues: list[ReadIssue],
+) -> dict[tuple[str, int], list[_Copy]]:
+    """Decode every value of a TIFF structure with a backend.
+
+    The backend sees small clean structures holding only these values: one
+    with the first copy of each tag, one with each second copy, and so on.
+
+    Args:
+        block: The values.
+        backend: Decodes them.
+        issues: Receives a ``failed`` issue when the backend fails.
+
+    Returns:
+        ``(ifd, tag) -> copies``, in file order.
+    """
+    copies = {(tag.ifd, tag.tag): block.copies(tag.ifd, tag.tag) for tag in _ALL_TAGS}
+    decoded: dict[tuple[str, int], list[_Copy]] = {key: [] for key in copies}
+    for index in range(max(1, *map(len, copies.values()))):
+        current = {
+            key: found[index] for key, found in copies.items() if index < len(found)
+        }
+        values: dict[tuple[str, int], object] = {}
+        clean: dict[str, dict[int, TiffValue]] = {}
+        for (ifd, tag), (_, value) in current.items():
+            if _is_plain(value, numeric=(ifd, tag) == (_GPS_TIME.ifd, _GPS_TIME.tag)):
+                clean.setdefault(ifd, {})[tag] = value
+            else:
+                values[ifd, tag] = _as_stored(value, block.endian)
+        data = tiff_block_bytes(block.endian, clean)
+        values |= _guarded(backend.name, issues, partial(backend.decode, data)) or {}
+        for key, (directory, _) in current.items():
+            if key in values:
+                decoded[key].append(_Copy(directory, values[key]))
+    return decoded
+
+
+def _is_plain(value: TiffValue, *, numeric: bool) -> bool:
+    """Tell whether both backends decode a value, and the same way.
+
+    Args:
+        value: The value.
+        numeric: Whether the field holds numbers rather than text.
+
+    Returns:
+        ``True`` for a few integers in a numeric field, and for ASCII text
+        whose only NUL, if any, ends it. Rationals are not: exifread reduces
+        them, so ``1234/100`` would not be kept as stored.
+    """
+    if numeric:
+        return value.kind in _INTEGER_TYPES and 0 < value.number <= _MAX_NUMBERS
+    text = value.data.removesuffix(b"\0")
+    return (
+        value.kind == _ASCII_TYPE
+        and bool(value.data)
+        and text.isascii()
+        and b"\0" not in text
+    )
+
+
+def _as_stored(value: TiffValue, endian: str) -> object:
+    """Return a value no backend is asked to decode.
+
+    Args:
+        value: The value.
+        endian: Its byte order.
+
+    Returns:
+        ASCII-typed text without its ending NUL, a few rationals with their
+        stored numerators and denominators, or any other value's bytes.
+    """
+    if value.kind == _ASCII_TYPE:
+        return value.data.removesuffix(b"\0").decode("latin-1")
+    pair = _RATIONAL_TYPES.get(value.kind)
+    if pair is not None and 0 < value.number <= _MAX_NUMBERS:
+        return [
+            TiffImagePlugin.IFDRational(numerator, denominator)
+            for numerator, denominator in struct.iter_unpack(
+                f"{endian}{pair}", value.data
+            )
+        ]
+    return value.data
+
+
+def _decode_with_pillow(data: bytes) -> dict[tuple[str, int], object]:
+    """Decode a clean TIFF structure with Pillow.
+
+    Args:
+        data: The structure.
+
+    Returns:
+        ``(ifd, tag) -> value``.
+    """
+    exif = Image.Exif()
+    exif.load(data)
+    directories: dict[str, Mapping[int, object]] = {
+        "ExifIFD": exif.get_ifd(_EXIF_IFD),
+        "GPS": exif.get_ifd(_GPS_IFD),
+        "IFD0": exif,
+    }
+    return {
+        (ifd, tag): value
+        for ifd, directory in directories.items()
+        for tag, value in directory.items()
+    }
+
+
+def _decode_with_exifread(data: bytes) -> dict[tuple[str, int], object]:
+    """Decode a clean TIFF structure with exifread.
+
+    Args:
+        data: The structure.
+
+    Returns:
+        ``(ifd, tag) -> value``.
+    """
+    return _exifread_values(io.BytesIO(data))
+
+
+def _exifread_values(handle: BinaryIO) -> dict[tuple[str, int], object]:
+    """Run exifread without MakerNote details or thumbnails.
+
+    Args:
+        handle: The file or structure.
+
+    Returns:
+        ``(ifd, tag) -> value`` of every tag this reader uses.
+    """
+    found = exifread.process_file(handle, details=False, extract_thumbnail=False)
+    return {
+        (tag.ifd, tag.tag): getattr(found[tag.exifread], "values", None)
+        for tag in _ALL_TAGS
+        if tag.exifread in found
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class _Backend:
+    """A library that decodes EXIF values.
+
+    Args:
+        name: Its name.
+        version: Its version.
+        decode: Decodes a clean TIFF structure into ``(ifd, tag) -> value``.
+    """
+
+    name: str
+    version: str
+    decode: Callable[[bytes], dict[tuple[str, int], object]]
+
+
+_PILLOW: Final[_Backend] = _Backend("pillow", PIL.__version__, _decode_with_pillow)
+_EXIFREAD: Final[_Backend] = _Backend(
+    "exifread",
+    exifread.__version__,
+    _decode_with_exifread,
+)
 
 
 def _head(path: Path) -> bytes:
-    """Read a file's first four bytes.
+    """Read a file's first twelve bytes.
 
     Args:
         path: The file.
@@ -508,47 +849,38 @@ def _head(path: Path) -> bytes:
         The bytes.
     """
     with path.open("rb") as handle:
-        return handle.read(4)
+        return handle.read(12)
 
 
-def _read_with_exifread(path: Path, issues: list[ReadIssue]) -> list[Observation]:
-    """Read the EXIF fields with exifread.
+def _read_unchecked(path: Path, issues: list[ReadIssue]) -> list[Observation]:
+    """Read a container only exifread knows how to search.
 
-    exifread pads a value the file does not hold with zeros, so the
-    MakerNote and IPTC bytes are not taken from it.
+    exifread keeps one value per tag, reads past the end of the EXIF block
+    and does not say when it found nothing it could read, so an issue is
+    always added.
 
     Args:
         path: The file, which Pillow cannot open.
-        issues: Receives a ``failed`` issue when exifread fails.
+        issues: Receives that issue, or one for exifread's failure.
 
     Returns:
         The EXIF observations.
     """
-    processed = _guarded("exifread", issues, partial(_exifread_tags, path))
-    if processed is None:
-        return []
-    writer = _Writer(path, SourceKind.EXIF, "exif", "exifread", exifread.__version__)
-    values: dict[tuple[str, int], object] = {
-        (tag.ifd, tag.tag): getattr(processed[tag.exifread], "values", None)
-        for tag in _ALL_TAGS
-        if tag.exifread in processed
-    }
-    return _exif_observations(_Tags(values, writer))
-
-
-def _exifread_tags(path: Path) -> dict[str, object]:
-    """Run exifread without MakerNote details or thumbnails.
-
-    Args:
-        path: The file.
-
-    Returns:
-        exifread's tags.
-    """
     with path.open("rb") as handle:
-        return dict(
-            exifread.process_file(handle, details=False, extract_thumbnail=False),
-        )
+        values = _guarded("exifread", issues, partial(_exifread_values, handle))
+    if values is None:
+        return []
+    found = "its values are not checked" if values else "no EXIF was read"
+    issues.append(
+        ReadIssue(
+            reader=READER_NAME,
+            status="failed",
+            message=f"EXIF unverified: only exifread reads this container; {found}",
+        ),
+    )
+    writer = _Writer(path, SourceKind.EXIF, "exif", _EXIFREAD.name, _EXIFREAD.version)
+    copies = {key: [_Copy(0, value)] for key, value in values.items()}
+    return _exif_observations(_Tags(copies, writer))
 
 
 def _failed(block: str, detail: str) -> ReadIssue:
@@ -616,98 +948,6 @@ def _guarded(
     return None
 
 
-def _load_exif(data: bytes) -> Image.Exif:
-    """Parse EXIF bytes with Pillow, as it does for an opened image.
-
-    Args:
-        data: The payload, with or without its ``Exif\\0\\0`` header.
-
-    Returns:
-        The parsed block.
-    """
-    exif = Image.Exif()
-    exif.load(data)
-    return exif
-
-
-def _image_exif(image: ImageFile.ImageFile) -> Image.Exif:
-    """Parse an opened image's EXIF.
-
-    Args:
-        image: The opened image.
-
-    Returns:
-        The block, parsed from the image's raw EXIF bytes when it exposes
-        them, so damage raises here instead of being hidden.
-    """
-    data = image.info.get("exif")
-    if isinstance(data, bytes):
-        return _load_exif(data)
-    return image.getexif()
-
-
-def _exif_block(
-    path: Path,
-    issues: list[ReadIssue],
-    load: Callable[[], Image.Exif],
-) -> list[Observation]:
-    """Read IFD0, ExifIFD, GPS and the MakerNote, each block on its own.
-
-    Args:
-        path: The file.
-        issues: Receives a ``failed`` issue per damaged block.
-        load: Parses the EXIF block.
-
-    Returns:
-        The EXIF observations, then the Apple content identifier.
-    """
-    writer = _Writer(path, SourceKind.EXIF, "exif", "pillow", PIL.__version__)
-    values: dict[tuple[str, int], object] = {}
-    exif = _guarded("EXIF", issues, load)
-    if exif is not None:
-        values.update(_entries("IFD0", exif))
-        for name, pointer in (("ExifIFD", _EXIF_IFD), ("GPS", _GPS_IFD)):
-            directory = _guarded(name, issues, partial(_directory, exif, pointer))
-            values.update(_entries(name, directory))
-    observations = _exif_observations(_Tags(values, writer))
-    note = values.get(_MAKER_NOTE)
-    if note is not None:
-        data = note if isinstance(note, bytes) else None
-        observations.extend(_maker_note_observations(path, data, issues))
-    return observations
-
-
-def _entries(
-    ifd: str,
-    directory: Mapping[int, object] | None,
-) -> Iterator[tuple[tuple[str, int], object]]:
-    """Key a directory's values by directory name and tag.
-
-    Args:
-        ifd: The directory's name.
-        directory: Its tags, or ``None`` when it could not be read.
-
-    Yields:
-        ``((ifd, tag), value)`` pairs.
-    """
-    for tag, value in (directory or {}).items():
-        yield (ifd, tag), value
-
-
-def _directory(exif: Image.Exif, pointer: int) -> dict[int, object]:
-    """Read one EXIF sub-directory.
-
-    Args:
-        exif: The EXIF block.
-        pointer: The tag pointing to the directory.
-
-    Returns:
-        Its tags.
-    """
-    directory: dict[int, object] = dict(exif.get_ifd(pointer))
-    return directory
-
-
 def _exif_observations(tags: _Tags) -> list[Observation]:
     """Turn EXIF values into observations, in documented order.
 
@@ -722,16 +962,15 @@ def _exif_observations(tags: _Tags) -> list[Observation]:
         observations.extend(_date_observations(tags, date))
     observations.extend(_gps_observations(tags))
     for claim, tag in _TEXT_FIELDS:
-        value = tags.get(tag)
-        if value is not None:
-            observations.append(
-                tags.writer.observe(
-                    claim,
-                    tag.locator,
-                    raw=_raw(value),
-                    parsed=_text(value),
-                ),
+        observations.extend(
+            tags.writer.observe(
+                claim,
+                tag.locator(index),
+                raw=_raw(copy.value),
+                parsed=_text(copy.value),
             )
+            for index, copy in enumerate(tags.copies(tag))
+        )
     return observations
 
 
@@ -743,11 +982,13 @@ def _date_observations(tags: _Tags, date: _DateField) -> Iterator[Observation]:
         date: The date field.
 
     Yields:
-        The combined observation when the date is present, then each
-        companion present.
+        One combined observation per copy of the date, then each copy of
+        each companion.
     """
-    base, subsec, offset = (tags.get(t) for t in (date.base, date.subsec, date.offset))
-    if base is not None:
+    for index, copy in enumerate(tags.copies(date.base)):
+        base = copy.value
+        subsec = tags.companion(date.base, copy, date.subsec)
+        offset = tags.companion(date.base, copy, date.offset)
         parsed: TimeValue | ParseStatus = ParseStatus.MALFORMED
         if isinstance(base, str):
             parsed = parse_exif_datetime_value(
@@ -758,16 +999,17 @@ def _date_observations(tags: _Tags, date: _DateField) -> Iterator[Observation]:
         applied = _applied(parsed, subsec=subsec, offset=offset)
         yield tags.writer.observe(
             date.claim,
-            date.base.locator,
+            date.base.locator(index),
             raw=_JOIN.join(_raw(part) for part in (base, *applied)),
             parsed=parsed,
         )
-    for tag, value, check in (
-        (date.subsec, subsec, parse_exif_subsec),
-        (date.offset, offset, parse_exif_offset),
-    ):
-        if value is not None:
-            yield _companion(tags.writer, tag.locator, value, check)
+    checks: tuple[tuple[_Tag, Callable[[str], object]], ...] = (
+        (date.subsec, parse_exif_subsec),
+        (date.offset, parse_exif_offset),
+    )
+    for tag, check in checks:
+        for index, copy in enumerate(tags.copies(tag)):
+            yield _companion(tags.writer, tag.locator(index), copy.value, check)
 
 
 def _applied(
@@ -827,82 +1069,106 @@ def _gps_observations(tags: _Tags) -> list[Observation]:
         tags: The values one backend read.
 
     Returns:
-        The combined UTC observation and each part present; nothing when
-        both are absent.
+        One combined UTC observation per GPS directory that holds either,
+        then each copy of each part.
     """
-    date, time = tags.get(_GPS_DATE), tags.get(_GPS_TIME)
-    if date is None and time is None:
-        return []
     writer = tags.writer.with_family("exif-gps")
-    rationals = _rationals(time)
-    parsed: TimeValue | ParseStatus = ParseStatus.MALFORMED
-    if (date is None or isinstance(date, str)) and (time is None or rationals):
-        parsed = parse_gps_datetime_value(
-            date if isinstance(date, str) else None,
-            rationals,
-        )
-    present = [part for part in (date, time) if part is not None]
+    dates, times = tags.copies(_GPS_DATE), tags.copies(_GPS_TIME)
+    directories = sorted({copy.directory for copy in (*dates, *times)})
     observations = [
-        writer.observe(
-            Claim.CAPTURE_TIME,
-            _GPS_LOCATOR,
-            raw=_JOIN.join(_raw(part) for part in present),
-            parsed=parsed,
-        ),
-    ]
-    if date is not None:
-        observations.append(
-            _companion(writer, _GPS_DATE.locator, date, parse_exif_date_value),
+        _gps_moment(
+            writer,
+            index,
+            tags.different(_GPS_DATE, directory),
+            tags.different(_GPS_TIME, directory),
         )
-    if time is not None:
-        time_status: str | ParseStatus = ParseStatus.MALFORMED
+        for index, directory in enumerate(directories)
+    ]
+    observations.extend(
+        _companion(writer, _GPS_DATE.locator(index), copy.value, parse_exif_date_value)
+        for index, copy in enumerate(dates)
+    )
+    for index, copy in enumerate(times):
+        status: str | ParseStatus = ParseStatus.MALFORMED
+        rationals = _rationals(copy.value)
         if rationals is not None:
             checked = parse_gps_time(rationals)
-            time_status = checked if isinstance(checked, ParseStatus) else _raw(time)
+            status = checked if isinstance(checked, ParseStatus) else _raw(copy.value)
         observations.append(
             writer.observe(
                 Claim.UNKNOWN,
-                _GPS_TIME.locator,
-                raw=_raw(time),
-                parsed=time_status,
+                _GPS_TIME.locator(index),
+                raw=_raw(copy.value),
+                parsed=status,
             ),
         )
     return observations
 
 
+def _gps_moment(
+    writer: _Writer,
+    index: int,
+    dates: Sequence[object],
+    times: Sequence[object],
+) -> Observation:
+    """Combine one GPS directory's date and time.
+
+    Args:
+        writer: Builds the observation.
+        index: The directory's position among those with a date or time.
+        dates: Its different ``GPSDateStamp`` values.
+        times: Its different ``GPSTimeStamp`` values.
+
+    Returns:
+        The UTC observation: ``empty`` when either part is absent,
+        ``malformed`` when a part cannot be read or has conflicting values.
+    """
+    parsed: TimeValue | ParseStatus = ParseStatus.MALFORMED
+    if not dates or not times:
+        parsed = ParseStatus.EMPTY
+    elif len(dates) == len(times) == 1:
+        date, time = dates[0], _rationals(times[0])
+        if isinstance(date, str) and time is not None:
+            parsed = parse_gps_datetime_value(date, time)
+    return writer.observe(
+        Claim.CAPTURE_TIME,
+        f"{_GPS_LOCATOR}#{index}",
+        raw=_JOIN.join(_raw(part) for part in (*dates, *times)),
+        parsed=parsed,
+    )
+
+
 def _maker_note_observations(
     path: Path,
-    note: bytes | None,
+    notes: Sequence[bytes],
     issues: list[ReadIssue],
 ) -> list[Observation]:
-    """Record the Apple content identifier from a MakerNote's original bytes.
+    """Record Apple content identifiers from MakerNotes' original bytes.
 
     Args:
         path: The file.
-        note: The MakerNote's bytes, or ``None`` when the backend did not
-            return them whole.
-        issues: Receives a ``failed`` issue for a damaged Apple note or
-            bytes that cannot be recovered.
+        notes: Each MakerNote's complete bytes, in file order.
+        issues: Receives a ``failed`` issue per damaged Apple note.
 
     Returns:
-        One ``content_id`` observation, or none when the note is not
-        Apple's, holds no identifier or is damaged.
+        One ``content_id`` observation per identifier; none for a note that
+        is not Apple's, holds no identifier or is damaged.
     """
-    if note is None:
-        issues.append(_failed("MakerNote", "its bytes could not be recovered"))
-        return []
-    tags = _guarded("MakerNote", issues, partial(_apple_tags, note))
-    value = None if tags is None else tags.get(_APPLE_CONTENT_ID)
-    if value is None:
-        return []
     writer = _Writer(path, SourceKind.EXIF, "apple-makernote", "winnow", __version__)
+    found = [
+        (_guarded("MakerNote", issues, partial(_apple_tags, note)) or {}).get(
+            _APPLE_CONTENT_ID,
+        )
+        for note in notes
+    ]
     return [
         writer.observe(
             Claim.CONTENT_ID,
-            _APPLE_LOCATOR,
+            f"{_APPLE_LOCATOR}#{index}",
             raw=value,
             parsed=_text(value),
-        ),
+        )
+        for index, value in enumerate(v for v in found if v is not None)
     ]
 
 
@@ -1032,15 +1298,15 @@ def _rationals(value: object) -> list[tuple[int, int]] | None:
     """Read a sequence of rationals as integer pairs.
 
     Args:
-        value: A tuple or list of rationals.
+        value: A tuple or list of rationals, or a lone one: Pillow unwraps a
+            single value and exifread does not.
 
     Returns:
-        ``(numerator, denominator)`` pairs, or ``None`` when ``value`` is
-        not a sequence of integer rationals.
+        ``(numerator, denominator)`` pairs, or ``None`` when ``value`` holds
+        anything but integer rationals.
     """
-    if not isinstance(value, tuple | list):
-        return None
-    pairs = [_rational(item) for item in value]
+    items = value if isinstance(value, tuple | list) else (value,)
+    pairs = [_rational(item) for item in items]
     if any(pair is None for pair in pairs):
         return None
     return [pair for pair in pairs if pair is not None]

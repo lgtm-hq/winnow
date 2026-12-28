@@ -314,7 +314,10 @@ def _parse_apple_maker_note(note: bytes) -> dict[str, str]:
         or UNDEFINED entry.
 
     Raises:
-        ValueError: If the byte order mark is neither ``MM`` nor ``II``.
+        ValueError: If the byte order mark is neither ``MM`` nor ``II``, a
+            value runs past the blob, or the entries together reference more
+            than twice the blob's size, so a small blob cannot be expanded
+            by naming one value many times.
         struct.error: If the blob is too short for the IFD it declares.
     """
     order = note[_APPLE_MAKER_NOTE_IFD_OFFSET - 2 : _APPLE_MAKER_NOTE_IFD_OFFSET]
@@ -327,6 +330,7 @@ def _parse_apple_maker_note(note: bytes) -> dict[str, str]:
 
     (count,) = struct.unpack_from(f"{endian}H", note, _APPLE_MAKER_NOTE_IFD_OFFSET)
     tags: dict[str, str] = {}
+    referenced = 0
     for index in range(count):
         entry_offset = _APPLE_MAKER_NOTE_IFD_OFFSET + 2 + index * _TIFF_ENTRY_SIZE
         tag, kind, length = struct.unpack_from(f"{endian}HHI", note, entry_offset)
@@ -339,6 +343,9 @@ def _parse_apple_maker_note(note: bytes) -> dict[str, str]:
         value = note[start : start + length]
         if len(value) != length:
             raise ValueError("MakerNote value runs past the end of the blob")
+        referenced += length
+        if referenced > 2 * len(note):
+            raise ValueError("MakerNote entries reference the same bytes repeatedly")
         try:
             tags[f"Tag 0x{tag:04X}"] = value.decode("ascii").strip("\x00")
         except UnicodeDecodeError:

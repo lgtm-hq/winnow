@@ -10,16 +10,23 @@ from assertpy import assert_that
 
 from tests.media.detect_support import cpu_seconds
 from winnow.media.readers._segments import (
+    IPTC_NAA,
+    MAKER_NOTE,
+    MAX_CHUNKS,
+    MAX_COPIES,
     MAX_GAP,
     MAX_GAPS,
     MAX_SEGMENTS,
     SCAN_BUDGET,
     IimDataset,
     JpegMetadata,
-    TiffTagBytes,
+    TiffBlock,
+    TiffValue,
     iim_datasets,
-    read_tiff_tags,
+    read_tiff_block,
+    scan_chunks,
     scan_jpeg,
+    tiff_block_bytes,
 )
 
 _SOI = b"\xff\xd8"
@@ -422,41 +429,82 @@ def _tiff_with_note(note: bytes, *, iptc: bytes = b"") -> bytes:
     return b"II*\x00" + struct.pack("<I", 8) + ifd0 + iptc + exif_ifd + note
 
 
+def _read_block(data: bytes) -> TiffBlock:
+    """Read the IPTC-NAA tag, the MakerNote and two dates of a TIFF.
+
+    Args:
+        data: The file's bytes.
+
+    Returns:
+        What the walk found.
+    """
+    return read_tiff_block(
+        io.BytesIO(data),
+        [
+            ("IFD0", 0x0132),
+            ("ExifIFD", 0x9003),
+            ("ExifIFD", MAKER_NOTE),
+            ("IFD0", IPTC_NAA),
+        ],
+    )
+
+
+def _bytes_of(block: TiffBlock, name: str, tag: int) -> list[bytes]:
+    """Return the bytes of every copy of a tag.
+
+    Args:
+        block: What the walk found.
+        name: The directory's name.
+        tag: The tag.
+
+    Returns:
+        The copies' bytes, in file order.
+    """
+    return [value.data for _, value in block.copies(name, tag)]
+
+
 @pytest.mark.parametrize("big", [False, True], ids=["classic", "bigtiff"])
-def test_read_tiff_tags_reads_iptc_exactly(big: bool) -> None:
+def test_read_tiff_block_reads_iptc_exactly(big: bool) -> None:
     """The IPTC-NAA tag's bytes come back exactly, whatever its type."""
     iptc = _dataset(2, 55, b"20180704") + _dataset(2, 120, b"c" * 1500)
     iptc += b"\x00" * (-len(iptc) % 4)
     data = _tiff([(33723, 4, len(iptc) // 4, iptc)], big=big)
 
-    assert_that(read_tiff_tags(io.BytesIO(data))).is_equal_to(TiffTagBytes(iptc=iptc))
+    found = _read_block(data)
+
+    assert_that(_bytes_of(found, "IFD0", IPTC_NAA)).is_equal_to([iptc])
+    assert_that(_bytes_of(found, "ExifIFD", MAKER_NOTE)).is_empty()
+    assert_that(found.problems).is_empty()
 
 
-def test_read_tiff_tags_reads_an_inline_value() -> None:
+def test_read_tiff_block_reads_an_inline_value() -> None:
     """A value that fits the entry's field is read from it."""
     data = _tiff([(33723, 7, 3, b"abc")])
 
-    assert_that(read_tiff_tags(io.BytesIO(data)).iptc).is_equal_to(b"abc")
+    assert_that(_bytes_of(_read_block(data), "IFD0", IPTC_NAA)).is_equal_to([b"abc"])
 
 
-def test_read_tiff_tags_reads_the_maker_note() -> None:
+def test_read_tiff_block_reads_the_maker_note() -> None:
     """The ExifIFD MakerNote's bytes come back exactly."""
     note = b"Apple iOS\x00" + b"n" * 60
 
-    found = read_tiff_tags(io.BytesIO(_tiff_with_note(note, iptc=b"iptc-block")))
+    found = _read_block(_tiff_with_note(note, iptc=b"iptc-block"))
 
-    assert_that(found).is_equal_to(TiffTagBytes(iptc=b"iptc-block", maker_note=note))
+    assert_that(_bytes_of(found, "IFD0", IPTC_NAA)).is_equal_to([b"iptc-block"])
+    assert_that(_bytes_of(found, "ExifIFD", MAKER_NOTE)).is_equal_to([note])
+    assert_that(found.problems).is_empty()
 
 
-def test_read_tiff_tags_reports_a_cut_maker_note() -> None:
+def test_read_tiff_block_reports_a_cut_maker_note() -> None:
     """A MakerNote the file does not hold completely is not returned."""
     data = _tiff_with_note(b"Apple iOS\x00" + b"n" * 60)
 
-    found = read_tiff_tags(io.BytesIO(data[:-5]))
+    found = _read_block(data[:-5])
 
-    assert_that(found.maker_note).is_none()
+    assert_that(_bytes_of(found, "ExifIFD", MAKER_NOTE)).is_empty()
     assert_that(found.problems).is_length(1)
-    assert_that(found.problems[0]).contains("MakerNote declares 70 bytes")
+    assert_that(found.problems[0][0]).is_equal_to("MakerNote")
+    assert_that(found.problems[0][1]).contains("MakerNote declares 70 bytes")
 
 
 @pytest.mark.parametrize(
@@ -480,9 +528,201 @@ def test_read_tiff_tags_reports_a_cut_maker_note() -> None:
         "over_budget",
     ],
 )
-def test_read_tiff_tags_reports_damage(data: bytes, problem: str) -> None:
+def test_read_tiff_block_reports_damage(data: bytes, problem: str) -> None:
     """Damaged TIFF structure is reported, never read as absent tags."""
-    found = read_tiff_tags(io.BytesIO(data))
+    found = _read_block(data)
 
     assert_that(found.problems).is_length(1)
-    assert_that(found.problems[0]).contains(problem)
+    assert_that(found.problems[0][1]).contains(problem)
+
+
+_DATE = b"2019:07:04 10:10:10\x00"
+
+
+def test_read_tiff_block_keeps_every_copy_of_a_tag() -> None:
+    """A tag written twice comes back twice, in directory order."""
+    other = b"2001:01:01 01:01:01\x00"
+    data = _tiff([(0x0132, 2, 20, _DATE), (0x0132, 2, 20, other)])
+
+    found = _read_block(data)
+
+    assert_that(_bytes_of(found, "IFD0", 0x0132)).is_equal_to([_DATE, other])
+    assert_that(found.problems).is_empty()
+
+
+def test_read_tiff_block_limits_copies_and_says_so() -> None:
+    """Copies past the limit are not read, and the number is reported."""
+    data = _tiff([(0x0132, 2, 20, _DATE)] * (MAX_COPIES + 1))
+
+    found = _read_block(data)
+
+    assert_that(_bytes_of(found, "IFD0", 0x0132)).is_length(MAX_COPIES)
+    assert_that(found.problems).is_length(1)
+    assert_that(found.problems[0][1]).contains(f"occurs {MAX_COPIES + 1} times")
+
+
+@pytest.mark.parametrize(
+    ("entry", "big", "problem"),
+    [
+        ((IPTC_NAA, 7, 100, b"\xff" * 8), True, "IPTC-NAA declares 100 bytes"),
+        ((0x8769, 4, 1, b"\xff" * 4), False, "directory at 4294967295 cut short"),
+        ((0x8769, 16, 1, b"\xff" * 8), True, f"directory at {2**64 - 1} cut short"),
+        ((0x8769, 4, 2, b"\xff" * 8), True, "ExifIFD pointer has type 4 and 2 values"),
+        ((0x8769, 4, 0, b"\xff" * 4), False, "ExifIFD pointer has type 4 and 0 values"),
+        ((0x8769, 2, 1, b"\x08"), False, "ExifIFD pointer has type 2 and 1 values"),
+    ],
+    ids=[
+        "value_offset_all_ones",
+        "pointer_all_ones",
+        "big_pointer_all_ones",
+        "pointer_count_two",
+        "pointer_count_zero",
+        "pointer_is_text",
+    ],
+)
+def test_read_tiff_block_survives_a_bad_offset(
+    entry: tuple[int, int, int, bytes],
+    big: bool,
+    problem: str,
+) -> None:
+    """An offset outside the file is one problem and costs no other value."""
+    data = _tiff([(0x0132, 2, 20, _DATE), entry], big=big)
+
+    found = _read_block(data)
+
+    assert_that(_bytes_of(found, "IFD0", 0x0132)).is_equal_to([_DATE])
+    assert_that(found.problems).is_length(1)
+    assert_that(found.problems[0][1]).contains(problem)
+
+
+def test_read_tiff_block_charges_every_reference() -> None:
+    """Entries that all name one large value stop at the budget, reported."""
+    shared = b"x" * 40000
+    at = 8 + 2 + 12 * MAX_COPIES + 4
+    entry = struct.pack("<HHII", IPTC_NAA, 7, len(shared), at)
+    ifd = struct.pack("<H", MAX_COPIES) + entry * MAX_COPIES + b"\x00" * 4
+    data = b"II*\x00\x08\x00\x00\x00" + ifd + shared
+
+    found = _read_block(data)
+
+    assert_that(_bytes_of(found, "IFD0", IPTC_NAA)).is_length(3)
+    assert_that(found.problems).is_length(MAX_COPIES - 3)
+    assert_that(found.problems[0][1]).contains("exceeds the read budget")
+
+
+@pytest.mark.parametrize("endian", ["<", ">"], ids=["little", "big"])
+def test_tiff_block_bytes_round_trips(endian: str) -> None:
+    """A structure written from values reads back as the same values."""
+    values = {
+        "IFD0": {0x0132: TiffValue(2, 20, _DATE)},
+        "ExifIFD": {
+            0x9003: TiffValue(2, 20, _DATE),
+            MAKER_NOTE: TiffValue(7, 3, b"abc"),
+        },
+    }
+
+    found = _read_block(tiff_block_bytes(endian, values))
+
+    assert_that(found.endian).is_equal_to(endian)
+    assert_that(found.problems).is_empty()
+    assert_that({d.name: dict(d.values) for d in found.directories}).is_equal_to(
+        {
+            name: {tag: [value] for tag, value in tags.items()}
+            for name, tags in values.items()
+        },
+    )
+
+
+@pytest.mark.parametrize("last", [b"", b"\xff\xda"], ids=["cut", "image_data"])
+def test_scan_jpeg_of_nearly_the_budget_is_not_damaged(last: bytes) -> None:
+    """A valid JPEG just under the byte budget is walked to its image data."""
+    full = _segment(0xE2, b"x" * 65533)
+    data = _SOI + full * 255 + _segment(0xE1, _EXIF) + last
+
+    assert_that(len(data)).is_between(SCAN_BUDGET - 70000, SCAN_BUDGET - 1)
+    assert_that(_scan(data)).is_equal_to(JpegMetadata(exif=_EXIF))
+
+
+def _png(*chunks: tuple[bytes, bytes]) -> bytes:
+    """Build a PNG from chunks; their checksums are zero.
+
+    Args:
+        chunks: ``(type, data)`` pairs.
+
+    Returns:
+        The file's bytes.
+    """
+    return b"\x89PNG\r\n\x1a\n" + b"".join(
+        struct.pack(">I", len(data)) + kind + data + b"\x00" * 4
+        for kind, data in chunks
+    )
+
+
+def _webp(*chunks: tuple[bytes, bytes]) -> bytes:
+    """Build a RIFF WebP from chunks.
+
+    Args:
+        chunks: ``(type, data)`` pairs.
+
+    Returns:
+        The file's bytes.
+    """
+    body = b"".join(
+        kind + struct.pack("<I", len(data)) + data + b"\x00" * (len(data) % 2)
+        for kind, data in chunks
+    )
+    return b"RIFF" + struct.pack("<I", len(body) + 4) + b"WEBP" + body
+
+
+@pytest.mark.parametrize(
+    ("data", "exif", "problem"),
+    [
+        (_png((b"IDAT", b"abc"), (b"eXIf", b"meta"), (b"IEND", b"")), b"meta", None),
+        (_png((b"IDAT", b"abc"), (b"IEND", b"")), None, None),
+        (_png((b"eXIf", b"meta"), (b"IDAT", b"abc"))[:-6], b"meta", None),
+        (_png((b"IDAT", b"abc"))[:-6], None, "ends inside chunk b'IDAT'"),
+        (_png((b"IDAT", b"abc")), None, "ends before its last chunk"),
+        (_png((b"eXIf", b"meta"))[:-6], b"me", "declares 4 bytes, only 2"),
+        (
+            _png((b"eXIf", b"one"), (b"eXIf", b"two"), (b"IEND", b"")),
+            b"one",
+            "another EXIF chunk",
+        ),
+        (_webp((b"VP8X", b"abc"), (b"EXIF", b"meta")), b"meta", None),
+        (_webp((b"VP8 ", b"abc")), None, None),
+        (_webp((b"VP8 ", b"abcdef"))[:-2], None, "ends inside chunk b'VP8 '"),
+    ],
+    ids=[
+        "png",
+        "png_without_exif",
+        "png_cut_after_exif",
+        "png_cut_in_pixels",
+        "png_without_end",
+        "png_cut_in_exif",
+        "png_repeated_exif",
+        "webp",
+        "webp_without_exif",
+        "webp_cut",
+    ],
+)
+def test_scan_chunks_finds_the_exif_chunk(
+    data: bytes,
+    exif: bytes | None,
+    problem: str | None,
+) -> None:
+    """The EXIF chunk comes back alone; EXIF that may be lost is reported."""
+    found, problems = scan_chunks(io.BytesIO(data))
+
+    assert_that(found).is_equal_to(exif)
+    assert_that(problems).is_length(0 if problem is None else 1)
+    assert_that("".join(problems)).contains(problem or "")
+
+
+def test_scan_chunks_stops_at_the_chunk_limit() -> None:
+    """A file of endless empty chunks is bounded, and that is reported."""
+    data = _png((b"tEXt", b"")) + b"\x00\x00\x00\x00tEXt\x00\x00\x00\x00" * MAX_CHUNKS
+
+    found, problems = scan_chunks(io.BytesIO(data))
+
+    assert_that(found).is_none()
+    assert_that(problems).is_equal_to((f"scan stopped after {MAX_CHUNKS} chunks",))

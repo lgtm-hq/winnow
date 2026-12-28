@@ -5,6 +5,8 @@ from __future__ import annotations
 import io
 import struct
 import time
+import tracemalloc
+import warnings
 from collections.abc import Callable, Iterator
 from datetime import datetime
 from pathlib import Path
@@ -27,6 +29,7 @@ from winnow.models.evidence import (
     SourceKind,
     TimeValue,
 )
+from winnow.models.media import MediaType
 
 _EXIF_IFD = 0x8769
 _GPS_IFD = 0x8825
@@ -1121,7 +1124,7 @@ def test_exif_reader_reads_iptc_of_healthy_tiffs(
     if as_longs:
         assert_that(len(iptc) // 4).is_equal_to(1000)
     path = _write_tiff(
-        tmp_path / "a.tiff", _exif(), iptc=iptc, as_longs=as_longs, big=big
+        tmp_path / "a.tiff", _rich_exif(), iptc=iptc, as_longs=as_longs, big=big
     )
     if pixels_refused:
         _refuse_pixels(monkeypatch, path)
@@ -1129,6 +1132,10 @@ def test_exif_reader_reads_iptc_of_healthy_tiffs(
     evidence = _collect(path)
 
     assert_that(_iptc_summary(list(evidence.observations))).is_equal_to(_DATED_IPTC)
+    exif = [o for o in evidence.observations if o.source is SourceKind.EXIF]
+    assert_that([(o.locator, o.raw) for o in exif]).is_equal_to(
+        [(row[1], row[3]) for row in _EXPECTED_EXIF],
+    )
     assert_that(_issues(evidence)).is_empty()
 
 
@@ -1523,3 +1530,555 @@ def test_exif_reader_healthy_files_match_the_first_reader(
     expected = _EXPECTED_EXIF + (_EXPECTED_IPTC if with_iptc else [])
     assert_that(found).is_equal_to(expected)
     assert_that(evidence.issues).is_empty()
+
+
+_BASE = "2019:07:04 10:10:10"
+_OTHER = "2001:01:01 01:01:01"
+
+
+def _patched(data: bytes, old: bytes, new: bytes) -> bytes:
+    """Replace the one occurrence of some bytes with as many others.
+
+    Args:
+        data: The bytes.
+        old: What to replace.
+        new: Its replacement, of the same length.
+
+    Returns:
+        The patched bytes.
+    """
+    assert_that(data.count(old)).is_equal_to(1)
+    assert_that(new).is_length(len(old))
+    return data.replace(old, new)
+
+
+def _retagged(path: Path, old: int, new: int, count: int) -> Path:
+    """Turn one ASCII entry of a little-endian TIFF into a copy of another.
+
+    Args:
+        path: The TIFF, changed in place.
+        old: The entry's tag.
+        new: The tag it becomes.
+        count: The entry's count.
+
+    Returns:
+        The path.
+    """
+    entry = struct.pack("<HHI", old, 2, count)
+    copy = struct.pack("<HHI", new, 2, count)
+    path.write_bytes(_patched(path.read_bytes(), entry, copy))
+    return path
+
+
+def _both_paths(
+    path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[EvidenceSet, EvidenceSet]:
+    """Collect an 8x8 image's evidence through Pillow and the fallback.
+
+    Args:
+        path: The image.
+        monkeypatch: Lowers Pillow's pixel limit for the second read.
+
+    Returns:
+        The evidence of both, checked to agree in everything but the reader.
+    """
+    by_pillow = _collect(path)
+    _refuse_pixels(monkeypatch, path)
+    by_fallback = _collect(path)
+    assert_that(_summary(_own(by_fallback))).is_equal_to(_summary(_own(by_pillow)))
+    assert_that(_issues(by_fallback)).is_equal_to(_issues(by_pillow))
+    return by_pillow, by_fallback
+
+
+def _own(evidence: EvidenceSet) -> list[Observation]:
+    """Return the EXIF and IPTC observations of a file.
+
+    Args:
+        evidence: The file's evidence.
+
+    Returns:
+        The observations, in collection order.
+    """
+    return [o for o in evidence.observations if o.source in _READ_SOURCES]
+
+
+def test_exif_reader_bad_unrelated_tag_costs_no_date(tmp_path: Path) -> None:
+    """Two values in PhotometricInterpretation lose no EXIF or IPTC date."""
+    data = _exif(ifd0={0x0106: 2, 0x0132: _BASE}, exif_ifd={0x9003: _BASE}).tobytes()
+    at = data.index(struct.pack(">HHI", 0x0106, 3, 1))
+    entry = struct.pack(">HHIHH", 0x0106, 3, 2, 2, 2)
+    damaged = data[:at] + entry + data[at + 12 :]
+    path = _write_jpeg(tmp_path / "a.jpg", damaged, iptc=[(55, b"20180704")])
+
+    observations, _ = ExifReader().read(path, detection=detect(path))
+
+    assert_that([(o.locator, o.status) for o in observations]).is_equal_to(
+        [
+            ("ExifIFD:DateTimeOriginal#0", ParseStatus.OK),
+            ("IFD0:DateTime#0", ParseStatus.OK),
+            ("IPTC:DateCreated#0", ParseStatus.OK),
+        ],
+    )
+
+
+@pytest.mark.parametrize("image_format", ["TIFF", "BIGTIFF", "PNG", "WEBP", "JPEG"])
+def test_exif_reader_fallback_reads_what_pillow_reads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    image_format: str,
+) -> None:
+    """An image Pillow refuses keeps every EXIF value, BigTIFF and WebP too."""
+    if image_format == "BIGTIFF":
+        path = _write_tiff(tmp_path / "a.tiff", _rich_exif(), big=True)
+    else:
+        path = _healthy(tmp_path, image_format)
+
+    _, by_fallback = _both_paths(path, monkeypatch)
+
+    found = [o.locator for o in _own(by_fallback) if o.source is SourceKind.EXIF]
+    assert_that(found).is_equal_to([row[1] for row in _EXPECTED_EXIF])
+    assert_that(_issues(by_fallback)).is_empty()
+
+
+def test_exif_reader_says_when_a_container_was_not_read(tmp_path: Path) -> None:
+    """An image no fallback understands gives an issue, not silence."""
+    path = tmp_path / "a.gif"
+    path.write_bytes(b"GIF89a")
+
+    observations, issues = ExifReader().read(
+        path,
+        detection=detect(path).model_copy(update={"media_type": MediaType.IMAGE}),
+    )
+
+    assert_that(observations).is_empty()
+    assert_that([issue.message for issue in issues]).is_length(1)
+    assert_that(issues[0].message).contains("no EXIF was read")
+
+
+def test_exif_reader_marks_values_only_exifread_found(tmp_path: Path) -> None:
+    """Values from a container winnow cannot check come with an issue."""
+    block = _exif(exif_ifd={0x9003: _BASE}).tobytes()[6:]
+    item = b"\0\0\0\x06Exif\0\0" + block
+    path = _heic_with_exif(tmp_path / "a.heic", item)
+    with pytest.raises(OSError):
+        Image.open(path)
+
+    evidence = _collect(path)
+
+    original = _at(_own(evidence), "ExifIFD:DateTimeOriginal#0")
+    assert_that(_time(original).render()).is_equal_to("2019-07-04T10:10:10")
+    messages = [i.message for i in evidence.issues if i.reader == "exif"]
+    assert_that(messages).is_length(1)
+    assert_that(messages[0]).contains("its values are not checked")
+
+
+def _heic_with_exif(path: Path, item: bytes) -> Path:
+    """Write a HEIC that holds only an EXIF item, so nothing can decode it.
+
+    Args:
+        path: Where to write it.
+        item: The EXIF item's bytes.
+
+    Returns:
+        The path.
+    """
+
+    def box(kind: bytes, body: bytes) -> bytes:
+        return struct.pack(">I", len(body) + 8) + kind + body
+
+    def meta(offset: int) -> bytes:
+        infe = box(b"infe", struct.pack(">IHH", 2 << 24, 1, 0) + b"Exif\0")
+        iinf = box(b"iinf", struct.pack(">IH", 0, 1) + infe)
+        iloc = box(
+            b"iloc",
+            struct.pack(">IBBHHHHII", 0, 0x44, 0, 1, 1, 0, 1, offset, len(item)),
+        )
+        handler = box(b"hdlr", struct.pack(">II", 0, 0) + b"pict" + b"\0" * 13)
+        return box(b"meta", b"\0" * 4 + handler + iinf + iloc)
+
+    head = box(b"ftyp", b"heic" + b"\0" * 4 + b"mif1heic")
+    start = len(head) + len(meta(0)) + 8
+    path.write_bytes(head + meta(start) + box(b"mdat", item))
+    return path
+
+
+def test_exif_reader_keeps_conflicting_copies_of_a_tag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both copies of a repeated date are kept, reported, on both paths."""
+    path = _write_tiff(
+        tmp_path / "a.tiff",
+        _exif(exif_ifd={0x9003: _BASE, 0x9004: _OTHER, 0x9011: "+09:00"}),
+    )
+    _retagged(path, 0x9004, 0x9003, 20)
+
+    for evidence in _both_paths(path, monkeypatch):
+        observations = _own(evidence)
+        assert_that([(o.locator, o.raw) for o in observations]).is_equal_to(
+            [
+                ("ExifIFD:DateTimeOriginal#0", _BASE),
+                ("ExifIFD:DateTimeOriginal#1", _OTHER),
+                ("ExifIFD:OffsetTimeOriginal#0", "+09:00"),
+            ],
+        )
+        assert_that(_time(observations[0]).offset_minutes).is_none()
+        messages = [i.message for i in evidence.issues if i.reader == "exif"]
+        assert_that(messages).is_length(1)
+        assert_that(messages[0]).contains("DateTimeOriginal has 2 different values")
+
+
+def test_exif_reader_applies_no_conflicting_offset(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two different offsets are both kept and neither is applied to the date."""
+    path = _write_tiff(
+        tmp_path / "a.tiff",
+        _exif(exif_ifd={0x9003: _BASE, 0x9011: "+09:00", 0x9012: "-05:00"}),
+    )
+    _retagged(path, 0x9012, 0x9011, 7)
+
+    for evidence in _both_paths(path, monkeypatch):
+        observations = _own(evidence)
+        original = _at(observations, "ExifIFD:DateTimeOriginal#0")
+        assert_that(original.raw).is_equal_to(_BASE)
+        assert_that(_time(original).offset_minutes).is_none()
+        assert_that(
+            [o.raw for o in observations if o.claim is Claim.UNKNOWN],
+        ).is_equal_to(["+09:00", "-05:00"])
+        assert_that(_issues(evidence)).is_equal_to(["TIFF tags"])
+
+
+def test_exif_reader_equal_copies_are_not_a_conflict(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Equal copies are both kept, take their offset and raise no issue."""
+    path = _write_tiff(
+        tmp_path / "a.tiff",
+        _exif(exif_ifd={0x9003: _BASE, 0x9004: _BASE, 0x9011: "+09:00"}),
+    )
+    _retagged(path, 0x9004, 0x9003, 20)
+
+    for evidence in _both_paths(path, monkeypatch):
+        captures = [o for o in _own(evidence) if o.claim is Claim.CAPTURE_TIME]
+        assert_that([_time(o).render() for o in captures]).is_equal_to(
+            ["2019-07-04T10:10:10+09:00"] * 2,
+        )
+        assert_that(_issues(evidence)).is_empty()
+
+
+def _ifd(*entries: tuple[int, int, int, int], following: int = 0) -> bytes:
+    """Encode a little-endian TIFF directory.
+
+    Args:
+        entries: ``(tag, type, count, value or offset)`` in tag order.
+        following: Offset of the next directory.
+
+    Returns:
+        Its bytes.
+    """
+    body = b"".join(struct.pack("<HHII", *entry) for entry in entries)
+    return struct.pack("<H", len(entries)) + body + struct.pack("<I", following)
+
+
+def test_exif_reader_combines_gps_only_within_a_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A second page's GPS time is not joined to the first page's GPS date."""
+    path = _write_tiff(tmp_path / "a.tiff", _exif(gps={0x001D: "2020:03:04"}))
+    data = path.read_bytes()
+    end = len(data)
+    link = 10 + 12 * int.from_bytes(data[8:10], "little")
+    path.write_bytes(
+        data[:link]
+        + struct.pack("<I", end)
+        + data[link + 4 :]
+        + _ifd((_GPS_IFD, 4, 1, end + 18))
+        + _ifd((0x0007, 5, 3, end + 36))
+        + struct.pack("<6I", 9, 1, 10, 1, 11, 1),
+    )
+
+    for evidence in _both_paths(path, monkeypatch):
+        assert_that(
+            [(o.locator, o.raw, o.status) for o in _own(evidence)],
+        ).is_equal_to(
+            [
+                (
+                    "GPS:GPSDateStamp+GPSTimeStamp#0",
+                    "2020:03:04",
+                    ParseStatus.EMPTY,
+                ),
+                ("GPS:GPSDateStamp#0", "2020:03:04", ParseStatus.OK),
+            ],
+        )
+
+
+def test_exif_reader_keeps_two_gps_directories_apart(tmp_path: Path) -> None:
+    """Two GPS directories give two results, neither borrowing a part."""
+    gps_a, gps_b, values = 38, 56, 74
+    block = (
+        b"II*\0\x08\0\0\0"
+        + _ifd((_GPS_IFD, 4, 1, gps_a), (_GPS_IFD, 4, 1, gps_b))
+        + _ifd((0x001D, 2, 11, values))
+        + _ifd((0x0007, 5, 3, values + 12))
+        + b"2020:03:04\0\0"
+        + struct.pack("<6I", 9, 1, 10, 1, 11, 1)
+    )
+    path = _write_jpeg(tmp_path / "a.jpg", b"Exif\0\0" + block)
+
+    observations = _read(path)
+
+    assert_that([(o.locator, o.raw, o.status) for o in observations]).is_equal_to(
+        [
+            ("GPS:GPSDateStamp+GPSTimeStamp#0", "2020:03:04", ParseStatus.EMPTY),
+            ("GPS:GPSDateStamp+GPSTimeStamp#1", "9/1 10/1 11/1", ParseStatus.EMPTY),
+            ("GPS:GPSDateStamp#0", "2020:03:04", ParseStatus.OK),
+            ("GPS:GPSTimeStamp#0", "9/1 10/1 11/1", ParseStatus.OK),
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    "stamp",
+    [(9,), (9, 10, 11)],
+    ids=["one_value", "three_values"],
+)
+def test_exif_reader_gps_time_without_date_is_empty(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stamp: tuple[int, ...],
+) -> None:
+    """A GPS time without a date is empty on both paths, whatever its count."""
+    path = _write_tiff(
+        tmp_path / "a.tiff",
+        _exif(gps={0x0007: tuple(_rational(part, 1) for part in stamp)}),
+    )
+
+    for evidence in _both_paths(path, monkeypatch):
+        moment = _at(_own(evidence), "GPS:GPSDateStamp+GPSTimeStamp#0")
+        assert_that(moment.status).is_equal_to(ParseStatus.EMPTY)
+        part = _at(_own(evidence), "GPS:GPSTimeStamp#0")
+        expected = ParseStatus.OK if len(stamp) == 3 else ParseStatus.MALFORMED
+        assert_that(part.status).is_equal_to(expected)
+
+
+def test_exif_reader_never_reads_outside_a_png_exif_chunk(tmp_path: Path) -> None:
+    """A pointer past the EXIF chunk is damage, not a date from other data."""
+    block = b"II*\0\x08\0\0\0" + _ifd((_EXIF_IFD, 4, 1, 26))
+    block += _ifd((0x9003, 2, 20, 56))
+    chunk = struct.pack(">I", len(block)) + b"eXIf" + block + b"\0" * 4
+    text = struct.pack(">I", 500) + b"tEXt" + _OTHER.encode() + b"\0"
+    header = (
+        struct.pack(">I", 13) + b"IHDR" + struct.pack(">IIBBBBB", 8, 8, 8, 2, 0, 0, 0)
+    )
+    path = tmp_path / "a.png"
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + header + b"\0" * 4 + chunk + text)
+    with pytest.raises(OSError):
+        Image.open(path)
+    start = path.read_bytes().index(b"II*\0")
+    assert_that(path.read_bytes()[start + 56 :]).starts_with(_OTHER.encode())
+
+    evidence = _collect(path)
+
+    assert_that(_own(evidence)).is_empty()
+    assert_that(_issues(evidence)).is_equal_to(["ExifIFD"])
+
+
+@pytest.mark.parametrize(
+    ("tag", "text", "keep"),
+    [
+        (0xA420, "0123456789abcdef", 5),
+        (0x9291, "123456", 2),
+        (0x9011, "+09:00", 6),
+    ],
+    ids=["unique_id", "subsec", "ending_nul"],
+)
+def test_exif_reader_never_publishes_a_cut_value(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tag: int,
+    text: str,
+    keep: int,
+) -> None:
+    """A value cut off by the end of the file is damage; the date stays."""
+    whole = _write_tiff(
+        tmp_path / "whole.tiff", _exif(exif_ifd={0x9003: _BASE, tag: text})
+    )
+    cut = tmp_path / "cut.tiff"
+    cut.write_bytes(_cut_inside(whole.read_bytes(), text.encode(), keep))
+
+    _refuse_pixels(monkeypatch, cut)
+    evidence = _collect(cut)
+
+    assert_that([(o.locator, o.raw) for o in _own(evidence)]).is_equal_to(
+        [("ExifIFD:DateTimeOriginal#0", _BASE)],
+    )
+    assert_that(_issues(evidence)).is_equal_to(["TIFF tags"])
+
+
+@pytest.mark.parametrize("as_note", [False, True], ids=["tiff", "maker_note"])
+def test_exif_reader_bounds_repeated_references(tmp_path: Path, as_note: bool) -> None:
+    """1,024 entries naming one 32 KiB value do not expand a 45 KB file."""
+    shared, entries = b"X" * 32767 + b"\0", 1024
+    first = (20 if as_note else 14) + 12 * entries
+    directory = _ifd(
+        *((0xC800 + index, 2, len(shared), first) for index in range(entries)),
+    )
+    if as_note:
+        note = b"Apple iOS\0\0\x01II" + directory + shared
+        path = _write_jpeg(tmp_path / "a.jpg", _exif(exif_ifd={0x927C: note}))
+    else:
+        path = tmp_path / "a.dng"
+        path.write_bytes(b"II*\0\x08\0\0\0" + directory + shared)
+    detection = detect(path)
+
+    tracemalloc.start()
+    try:
+        ExifReader().read(path, detection=detection)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert_that(path.stat().st_size).is_less_than(50_000)
+    assert_that(peak).is_less_than(4 * 1024 * 1024)
+
+
+@pytest.mark.parametrize(
+    ("offset", "minutes"),
+    [("-00:00", None), ("+00:00", 0)],
+    ids=["unknown", "utc"],
+)
+def test_exif_reader_unknown_local_offset_is_not_utc(
+    tmp_path: Path,
+    offset: str,
+    minutes: int | None,
+) -> None:
+    """``-00:00`` leaves EXIF and IPTC times without an offset; ``+00:00`` is UTC."""
+    path = _write_jpeg(
+        tmp_path / "a.jpg",
+        _exif(exif_ifd={0x9003: _BASE, 0x9011: offset}),
+        iptc=[(55, b"20190704"), (60, b"101010" + offset.replace(":", "").encode())],
+    )
+
+    observations = _read(path)
+
+    for locator in ("ExifIFD:DateTimeOriginal#0", "IPTC:DateCreated#0"):
+        value = _time(_at(observations, locator))
+        assert_that(value.wall).is_equal_to(datetime(2019, 7, 4, 10, 10, 10))
+        assert_that(value.offset_minutes).is_equal_to(minutes)
+        origin = None if minutes is None else "source"
+        assert_that(value.offset_origin).is_equal_to(origin)
+    assert_that(_at(observations, "ExifIFD:OffsetTimeOriginal#0").raw).is_equal_to(
+        offset,
+    )
+
+
+@pytest.mark.parametrize("big", [False, True], ids=["pointer", "bigtiff_value"])
+def test_exif_reader_bad_offset_keeps_the_dates_already_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    big: bool,
+) -> None:
+    """A two-value ExifIFD pointer or an all-ones offset costs nothing else.
+
+    The first eight bytes of the ExifIFD, read as the pointer's two values,
+    make an offset past what a file can seek to.
+    """
+    path = _write_tiff(
+        tmp_path / "a.tiff",
+        _exif(ifd0={0x0132: _BASE}, exif_ifd={0x927C: b"n" * 0x8000}),
+        iptc=_iim(55, b"20180704"),
+        big=big,
+    )
+    data = path.read_bytes()
+    if big:
+        at = data.index(struct.pack("<H", 0x927C)) + 12
+        assert_that(data[at - 8 : at]).is_equal_to(struct.pack("<Q", 0x8000))
+        path.write_bytes(data[:at] + b"\xff" * 8 + data[at + 8 :])
+    else:
+        one = struct.pack("<HHI", _EXIF_IFD, 4, 1)
+        path.write_bytes(_patched(data, one, struct.pack("<HHI", _EXIF_IFD, 4, 2)))
+    _refuse_pixels(monkeypatch, path)
+
+    evidence = _collect(path)
+
+    assert_that([o.locator for o in _own(evidence)]).is_equal_to(
+        ["IFD0:DateTime#0", "IPTC:DateCreated#0"],
+    )
+    assert_that(_issues(evidence)).is_equal_to(["TIFF tags"])
+
+
+def test_exif_reader_reports_an_empty_exif_block(tmp_path: Path) -> None:
+    """An EXIF segment that is only its header is damage, not absence."""
+    path = _write_jpeg(tmp_path / "a.jpg", b"Exif\0\0", iptc=[(55, b"20180704")])
+
+    evidence = _collect(path)
+
+    assert_that([o.locator for o in _own(evidence)]).is_equal_to(["IPTC:DateCreated#0"])
+    assert_that(_issues(evidence)).is_equal_to(["EXIF"])
+
+
+def test_exif_reader_leaks_no_pillow_warning(tmp_path: Path) -> None:
+    """A tag Pillow warns about becomes evidence, never a Python warning."""
+    data = _exif(ifd0={0x0131: "ab", 0x0132: _BASE}).tobytes()
+    at = data.index(struct.pack(">HHI", 0x0131, 2, 3))
+    entry = struct.pack(">HHIHH", 0x0131, 3, 2, 1, 2)
+    path = _write_jpeg(tmp_path / "a.jpg", data[:at] + entry + data[at + 12 :])
+    detection = detect(path)
+
+    with warnings.catch_warnings(record=True) as leaked:
+        warnings.simplefilter("always")
+        observations, _ = ExifReader().read(path, detection=detection)
+
+    assert_that([str(w.message) for w in leaked]).is_empty()
+    assert_that([(o.locator, o.status) for o in observations]).is_equal_to(
+        [
+            ("IFD0:DateTime#0", ParseStatus.OK),
+            ("IFD0:Software#0", ParseStatus.MALFORMED),
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    ("stored", "raw"),
+    [
+        (b"2019:07:04 10:10:10\0junk\0", "2019:07:04 10:10:10\0junk"),
+        (b"2019:07:04 10:10:1\xb2\0", "2019:07:04 10:10:1\xb2"),
+    ],
+    ids=["text_after_nul", "not_ascii"],
+)
+def test_exif_reader_reads_odd_text_the_same_on_both_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stored: bytes,
+    raw: str,
+) -> None:
+    """Text the two backends would decode differently is malformed on both."""
+    filler = "f" * (len(stored) - 1)
+    path = _write_tiff(tmp_path / "a.tiff", _exif(exif_ifd={0x9003: filler}))
+    path.write_bytes(_patched(path.read_bytes(), filler.encode() + b"\0", stored))
+
+    for evidence in _both_paths(path, monkeypatch):
+        original = _at(_own(evidence), "ExifIFD:DateTimeOriginal#0")
+        assert_that((original.raw, original.status)).is_equal_to(
+            (raw, ParseStatus.MALFORMED),
+        )
+
+
+def test_exif_reader_keeps_gps_rationals_as_stored(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GPS seconds of 1234/100 are recorded unreduced on both paths."""
+    path = _write_tiff(tmp_path / "a.tiff", _rich_exif())
+    stored, reduced = struct.pack("<2I", 1234, 100), struct.pack("<2I", 617, 50)
+    path.write_bytes(_patched(path.read_bytes(), reduced, stored))
+
+    for evidence in _both_paths(path, monkeypatch):
+        moment = _at(_own(evidence), "GPS:GPSDateStamp+GPSTimeStamp#0")
+        assert_that(moment.raw).is_equal_to("2019:07:04 | 1/1 10/1 1234/100")
+        assert_that(_time(moment).render()).is_equal_to("2019-07-04T01:10:12.34+00:00")
