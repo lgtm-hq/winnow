@@ -6,8 +6,8 @@ leads from an EXIF item to the images it describes (ISO/IEC 14496-12, 8.11).
 Only EXIF that describes the primary image is the file's own.
 
 Some writers leave the references out. When no EXIF item has one, or the
-primary image is not known, a single EXIF item is kept. Several items may
-belong to different images then, so none is read rather than a wrong one.
+primary image is not known, EXIF is read only from a file with one image.
+With several it may be another image's, and no date is better than a wrong one.
 """
 
 from __future__ import annotations
@@ -114,13 +114,12 @@ def _only_if_certain(walk: BoxWalk, exif: list[int], images: set[int]) -> list[i
         images: The ids of its images.
 
     Returns:
-        All ids when there is one item or at most one image, otherwise none.
+        All ids when the file has at most one image, otherwise none.
     """
-    if len(exif) == 1 or len(images) <= 1:
+    if len(images) <= 1:
         return exif
     walk.note(
-        f"{len(exif)} EXIF items, and nothing says which describes the primary"
-        " image; none was read"
+        f"nothing says which of {len(images)} images the EXIF describes; not read"
     )
     return []
 

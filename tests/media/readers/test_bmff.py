@@ -701,10 +701,11 @@ def test_scan_bmff_never_guesses_between_two_images(boxes: tuple[bytes, ...]) ->
         boxes: What the file says about its images.
     """
     blocks, problems = _scan(_described(*boxes))
-    single, _ = _scan(_described(*boxes, exif=(2,)))
+    single = _scan(_described(*boxes, exif=(2,)))
     alone, _ = _scan(_described(*boxes, others=((1, b"hvc1"),)))
 
     assert_that(blocks).is_empty()
-    assert_that("; ".join(problems)).contains("nothing says which describes")
-    assert_that(single).is_equal_to((_exif_of(2),))
+    assert_that("; ".join(problems)).contains("nothing says which of 2 images")
+    assert_that(single[0]).is_empty()
+    assert_that("; ".join(single[1])).contains("nothing says which of 2 images")
     assert_that(alone).is_equal_to((_exif_of(2), _exif_of(4)))
