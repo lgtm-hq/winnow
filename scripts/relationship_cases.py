@@ -221,7 +221,7 @@ def generate_relationship_cases(
     deadline = time.monotonic() + allowed.max_seconds
     text = manifest.model_dump_json(indent=2).encode()
     written = len(text)
-    jobs = [
+    jobs: list[tuple[str | None, str, tuple[Step, ...], str, int | None]] = [
         (None, item.path, item.recipe, item.metadata, 1) for item in manifest.sources
     ]
     jobs += [
