@@ -90,7 +90,7 @@ import re
 import struct
 import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -102,6 +102,7 @@ from loguru import logger
 from PIL import Image, ImageFile, JpegImagePlugin, TiffImagePlugin
 
 from winnow import __version__
+from winnow._image_open import open_image_file
 from winnow.media._dates import (
     parse_exif_date_value,
     parse_exif_datetime_value,
@@ -472,17 +473,21 @@ class ExifReader:
         head = _head(path)
         if head[:8] == _PNG_HEAD or (head[:4], head[8:]) == (b"RIFF", b"WEBP"):
             return _read_chunks(path, issues), issues
-        try:
-            with warnings.catch_warnings():
-                # The metadata damage Pillow warns about here is found, and
-                # reported, by winnow's own walk; no pixels are decoded.
-                warnings.simplefilter("ignore", UserWarning)
-                warnings.simplefilter("ignore", Image.DecompressionBombWarning)
-                image = Image.open(path)
-        except Exception as exc:
-            logger.debug("Pillow cannot open {} ({}); using the fallback", path, exc)
-            return _read_fallback(path, detection, issues), issues
-        with image:
+        with ExitStack() as stack:
+            try:
+                with warnings.catch_warnings():
+                    # The metadata damage Pillow warns about here is found, and
+                    # reported, by winnow's own walk; no pixels are decoded.
+                    warnings.simplefilter("ignore", UserWarning)
+                    warnings.simplefilter("ignore", Image.DecompressionBombWarning)
+                    image = stack.enter_context(open_image_file(path))
+            except Exception as exc:
+                logger.debug(
+                    "Pillow cannot open {} ({}); using the fallback",
+                    path,
+                    exc,
+                )
+                return _read_fallback(path, detection, issues), issues
             return _read_with_pillow(path, image, issues), issues
 
 

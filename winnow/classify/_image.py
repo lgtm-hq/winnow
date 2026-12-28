@@ -10,12 +10,13 @@ disk.
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 from PIL import ExifTags, Image, UnidentifiedImageError
 
+from winnow._image_open import ImageReadError, open_image_file
 from winnow.exceptions import MediaError
 
 _ALPHA_MODES = frozenset({"RGBA", "LA", "PA", "RGBa", "La"})
@@ -58,16 +59,20 @@ def open_image(path: Path) -> Iterator[Image.Image]:
     Raises:
         MediaError: If the file cannot be read as an image.
     """
-    try:
-        image = Image.open(path)
-        image.load()
-    except (OSError, UnidentifiedImageError) as error:
-        raise MediaError(
-            f"could not read image: {error}",
-            operation="classify",
-            file_path=path,
-        ) from error
-    with image:
+    with ExitStack() as stack:
+        try:
+            image = stack.enter_context(open_image_file(path, load=True))
+        except (
+            OSError,
+            UnidentifiedImageError,
+            ValueError,
+            ImageReadError,
+        ) as error:
+            raise MediaError(
+                f"could not read image: {error}",
+                operation="classify",
+                file_path=path,
+            ) from error
         yield image
 
 
