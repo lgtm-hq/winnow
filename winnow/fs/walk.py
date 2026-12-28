@@ -319,12 +319,17 @@ class WalkScope:
             ValueError: When the path is not below the root.
         """
         above, parts = self._given.parts, path.parts
-        if parts[: len(above)] != above:
+        below = parts[len(above) :]
+        if (
+            parts[: len(above)] != above
+            or os.pardir in below
+            or path.is_absolute() != self._given.is_absolute()
+        ):
             raise ValueError(f"{path} is not below {self._given}")
         if self._root_status is None or _root_status(self._given) != self._root_status:
             return False
         name = str(path)
-        for _ in range(len(parts) - len(above)):
+        for _ in below:
             if os.path.islink(name):
                 return False
             name = os.path.dirname(name)

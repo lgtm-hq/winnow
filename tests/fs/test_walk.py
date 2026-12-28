@@ -721,11 +721,22 @@ def test_walk_scope_locates_names_below_a_relative_root(
     )
 
 
-def test_scope_refuses_a_path_outside_its_root(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("root", "path"),
+    [("root", "other/a.txt"), ("root", "root/../other/a.txt"), (None, "other/a.txt")],
+    ids=["sibling", "parent-reference", "relative-root"],
+)
+def test_scope_refuses_a_path_not_built_from_its_root(
+    tmp_path: Path,
+    *,
+    root: str | None,
+    path: str,
+) -> None:
     """A path that was not built from the root is a mistake of the caller."""
     _touch(tmp_path / "root" / "a.txt")
     _touch(tmp_path / "other" / "a.txt")
-    scope = WalkScope(tmp_path / "root", policy=WalkPolicy())
+    given = Path() if root is None else tmp_path / root
+    scope = WalkScope(given, policy=WalkPolicy())
 
     with pytest.raises(ValueError, match="is not below"):
-        scope.locate(tmp_path / "other" / "a.txt")
+        scope.locate(tmp_path / path)

@@ -109,9 +109,8 @@ types the names give:
   counted, the first name is a skipped duplicate, and `Coverage` stays `complete`.
 
 Under `follow`, every counted name is checked again at the end of the scan. If it no
-longer leads to the place of the file it counted, or if a link leads to that file too
-and the file changed, it is also counted as an unreadable file; the totals keep the
-state that was counted.
+longer leads to the place of the file it counted, or if the file changed, it is also
+counted as an unreadable file; the totals keep the state that was counted.
 
 Under `symlink_policy: error`, a refused link makes `Coverage` `incomplete`, and
 `Skipped entries` names the policy.
