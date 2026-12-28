@@ -1984,7 +1984,7 @@ wheels = [
 
 [[package]]
 name = "winnow-media"
-version = "0.38.2"
+version = "0.38.3"
 source = { editable = "." }
 dependencies = [
     { name = "click" },

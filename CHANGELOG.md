@@ -21,6 +21,13 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+## [0.38.3] - 2026-12-28
+
+### Fixed
+
+- **media**: identify stats and info files by content over Discovery's walk (#490)
+  (d0e37b0)
+
 ## [0.38.2] - 2026-12-28
 
 ### Changed
