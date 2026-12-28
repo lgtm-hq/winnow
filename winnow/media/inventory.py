@@ -636,13 +636,11 @@ class _Counted:
     Args:
         path: The name.
         opened: State of the file when it was read.
-        linked: Whether a link leads to the file too.
         reported: Whether a change of the file has been reported.
     """
 
     path: Path
     opened: _FileState
-    linked: bool
     reported: bool = False
 
 
@@ -662,16 +660,15 @@ class _Pending:
 class _FollowClaims:
     """Pick one name per file under ``FOLLOW``, by Discovery's rule.
 
-    A file is keyed on its location, as in Discovery, so two hard links are
-    two files. A name whose type is known claims its file; every later name
-    for the file is a duplicate. A name with no type never claims: the first
-    untyped name of a file is held until the walk ends and counted only when
-    no name for the file gave a type. The other names are duplicates, unless
-    the file changed since it was read: such a name is reported unreadable, so
-    totals taken from the old file are never called complete. When the walk
-    ends every counted name is checked once more: it must still lead to its
-    file, and a file that a link leads to as well must be as it was. Until
-    then a path and a state are kept per file, never a detection result.
+    A file is keyed on its location, as in Discovery, so two hard links are two files. A
+    name whose type is known claims its file; every later name for the file is a
+    duplicate. A name with no type never claims: the first untyped name of a file is
+    held until the walk ends and counted only when no name for the file gave a type. The
+    other names are duplicates, unless the file changed since it was read: such a name
+    is reported unreadable, so totals taken from the old file are never called complete.
+    When the walk ends every counted name is checked once more: it must still lead to
+    its file, and the file must be as it was. Until then a path and a state are kept per
+    file, never a detection result.
 
     Args:
         reader: Judges where a name leads.
@@ -735,7 +732,6 @@ class _FollowClaims:
         self._counted[target] = _Counted(
             path=entry.path,
             opened=classified.opened,
-            linked=classified.location.linked or held is not None,
         )
         if entry.media_type is None:
             self._pending[target] = _Pending(replace(entry, detection=None))
@@ -776,8 +772,6 @@ class _FollowClaims:
         if location.path != target:
             self._unreadable(counted.path, LINK_CHANGED)
             return
-        if not counted.linked:
-            return
         try:
             current = _FileState.from_stat(os.stat(target))
         except OSError as exc:
@@ -817,7 +811,6 @@ class _FollowClaims:
         Returns:
             Whether the file is as it was when it was counted or held.
         """
-        counted.linked = True
         if state == counted.opened:
             return True
         self._changed(path, counted, FILE_CHANGED)
@@ -851,14 +844,13 @@ def iter_inventory(
     So is a file that changes during both attempts to read it, and a name that
     leads out of the root, or to another file, once it has been read.
 
-    Under ``FOLLOW``, a file (one resolved path) reached under several names
-    counts once, under the first name that gives it a media type (Discovery's
-    rule); a name whose target is already counted is not read again. A name
-    whose file changed after it was read under an earlier name is reported
-    unreadable. So is, after the walk, a counted name that no longer leads to
-    the file it counted, or whose file changed when a link leads there too;
-    its entry was yielded already. Files with no type under any name are
-    yielded after the walk, in walk order.
+    Under ``FOLLOW``, a file (one resolved path) reached under several names counts
+    once, under the first name that gives it a media type (Discovery's rule); a name
+    whose target is already counted is not read again. A name whose file changed after
+    it was read under an earlier name is reported unreadable. So is, after the walk, a
+    counted name that no longer leads to the file it counted, or whose file changed; its
+    entry was yielded already. Files with no type under any name are yielded after the
+    walk, in walk order.
 
     Args:
         directory: Directory to walk.
@@ -875,9 +867,8 @@ def iter_inventory(
     active_registry = registry if registry is not None else DEFAULT_FORMAT_REGISTRY
     report = on_event if on_event is not None else _ignore
     active_policy = _effective_policy(policy, recursive=recursive)
-    scope = WalkScope(directory, policy=active_policy)
     reader = _Reader(
-        scope=scope,
+        scope=WalkScope(directory, policy=active_policy),
         registry=active_registry,
         fast=fast,
         report=report,
@@ -893,14 +884,11 @@ def iter_inventory(
         policy=policy,
         on_event=report,
     ):
-        location: Location | None
-        if claims is None:
-            # No link was followed; the read checks the name afterwards.
-            location = Location(scope.unlinked(path))
-        else:
-            location = reader.locate(path)
-            if location is None or claims.already_claimed(path, location):
-                continue
+        location = reader.locate(path)
+        if location is None:
+            continue
+        if claims is not None and claims.already_claimed(path, location):
+            continue
         classified = reader.read(path, location=location)
         if classified is None:
             continue

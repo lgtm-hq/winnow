@@ -247,9 +247,7 @@ class WalkScope:
         except OSError:
             # A root that cannot be resolved is reported when it is walked.
             self._root = root.absolute()
-        self._root_status = self._folder_status(str(root))
-        # The last folder found to be reached through no symlink.
-        self._unlinked_folder: tuple[str, os.stat_result] | None = None
+        self._root_status = _folder_status(root)
         self._names: dict[Path, frozenset[str]] = {}
 
     def locate(self, path: Path) -> Location:
@@ -307,10 +305,8 @@ class WalkScope:
     def _is_unlinked(self, path: Path) -> bool:
         """Report whether no symlink redirects a name, without resolving it.
 
-        The folders above a name are checked once. For the next name in the
-        same folder it is enough that the folder still is the same directory
-        and not a symlink. Not noticed until the next folder: a folder higher
-        up that was moved and replaced by a symlink to its new place.
+        Every part below the root is looked at each time: a folder can be
+        moved and replaced by a symlink to its new place during a scan.
 
         Args:
             path: A path below the root, built from the root as given.
@@ -319,69 +315,18 @@ class WalkScope:
             ``True`` when neither the name nor a folder above it is a symlink
             and the root still is the directory the scan started with.
         """
-        name = str(path)
-        folder = os.path.dirname(name) or os.curdir
-        known = self._unlinked_folder
-        if known is None or known[0] != folder or not self._is_still(*known):
-            if not self._check_folder(path.parent):
-                return False
-        return not os.path.islink(name)
-
-    def _is_still(self, folder: str, status: os.stat_result) -> bool:
-        """Report whether a folder is the directory it was when it was checked.
-
-        Args:
-            folder: The folder.
-            status: Its status then.
-
-        Returns:
-            ``True`` when it is the same directory and no symlink to it.
-        """
-        now = self._folder_status(folder)
-        return now is not None and os.path.samestat(now, status)
-
-    def _folder_status(self, folder: str) -> os.stat_result | None:
-        """``stat`` a folder that may be missing or replaced by a symlink.
-
-        Args:
-            folder: The root as given, which may be a symlink, or a folder
-                below it, which may not.
-
-        Returns:
-            Its status, or ``None`` when it is no directory. The type is
-            checked because a new symlink can get a deleted folder's inode.
-        """
-        try:
-            status = os.stat(folder, follow_symlinks=folder == str(self._given))
-        except OSError:
-            return None
-        return status if stat.S_ISDIR(status.st_mode) else None
-
-    def _check_folder(self, folder: Path) -> bool:
-        """Check that no symlink below the root leads to a folder.
-
-        Args:
-            folder: The root or a folder below it, built from the root as
-                given; remembered when it passes.
-
-        Returns:
-            ``True`` when none does and the root was not replaced.
-        """
-        self._unlinked_folder = None
-        if self._root_status is None or not self._is_still(
-            str(self._given),
-            self._root_status,
+        now = _folder_status(self._given)
+        if (
+            now is None
+            or self._root_status is None
+            or not os.path.samestat(now, self._root_status)
         ):
             return False
-        status = self._folder_status(str(folder))
-        if status is None:
-            return False
-        above = folder
-        while above != self._given:
-            if above.is_symlink():
+        name = str(path)
+        for _ in range(len(path.parts) - len(self._given.parts)):
+            if os.path.islink(name):
                 return False
-            above = above.parent
-        self._unlinked_folder = (str(folder), status)
+            name = os.path.dirname(name)
         return True
 
     def _below_root(self, resolved: Path) -> Path | None:
@@ -484,6 +429,23 @@ def _resolve(path: Path) -> Path:
     if resolved.is_symlink():
         raise OSError(errno.ELOOP, SYMLINK_LOOP, str(path))
     return resolved
+
+
+def _folder_status(folder: Path) -> os.stat_result | None:
+    """``stat`` a folder that may be missing.
+
+    Args:
+        folder: The folder, or a symlink to it.
+
+    Returns:
+        Its status, or ``None`` when it is no directory. The type is checked
+        because something else can get a deleted folder's inode.
+    """
+    try:
+        status = os.stat(folder)
+    except OSError:
+        return None
+    return status if stat.S_ISDIR(status.st_mode) else None
 
 
 def _fold(name: str) -> str:

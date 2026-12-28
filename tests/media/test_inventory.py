@@ -2398,26 +2398,51 @@ def test_stats_does_not_resolve_names_without_links(
     assert_that(set(resolved)).is_equal_to({tmp_path})
 
 
-def test_stats_reports_files_below_a_folder_that_becomes_a_link(
+@pytest.mark.parametrize("folder", ["sub", "sub/nested"])
+def test_stats_never_opens_files_of_a_folder_that_moved_out_of_the_root(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    folder: str,
 ) -> None:
-    """A folder replaced by a link out of the root while its files are read."""
+    """A folder moved out and linked back while its files are read is left."""
     root = tmp_path / "root"
-    _write_jpeg(root / "sub" / "a.jpg")
-    _write_jpeg(root / "sub" / "b.jpg")
-    _write_jpeg(tmp_path / "outside" / "b.jpg")
+    first = _write_jpeg(root / folder / "a.jpg")
+    second = _write_jpeg(root / folder / "b.jpg")
+    opened: list[Path] = []
 
-    def replace_folder() -> None:
-        (root / "sub").rename(tmp_path / "moved")
+    def recording_detect(path: Path, **kwargs: Any) -> DetectionResult:
+        opened.append(path)
+        return detect(path, **kwargs)
+
+    def move_out() -> None:
+        (root / "sub").rename(tmp_path / "outside")
         (root / "sub").symlink_to(tmp_path / "outside")
 
-    _act_before_second_name(monkeypatch, replace_folder)
+    monkeypatch.setattr(inventory, "detect", recording_detect)
+    _act_before_second_name(monkeypatch, move_out)
 
     stats = collect_directory_stats(root)
 
+    assert_that(opened).is_equal_to([first])
     assert_that(stats.total_files).is_equal_to(1)
-    assert_that(stats.unreadable_examples).is_equal_to((root / "sub" / "b.jpg",))
+    assert_that(stats.unreadable_examples).is_equal_to((second,))
+
+
+def test_follow_reports_a_counted_file_that_vanishes_from_a_linked_folder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A link to the folder of a counted file does not hide its removal."""
+    counted = _write_jpeg(tmp_path / "real" / "a.jpg")
+    _write_jpeg(tmp_path / "real" / "b.jpg")
+    (tmp_path / "alias").symlink_to(tmp_path / "real")
+    _act_before_second_name(monkeypatch, counted.unlink)
+
+    stats = collect_directory_stats(tmp_path, policy=_follow())
+
+    assert_that(stats.complete).is_false()
+    assert_that(stats.unreadable_examples).is_equal_to((counted,))
 
 
 def test_stats_reports_files_after_the_root_itself_is_retargeted(
