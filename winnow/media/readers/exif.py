@@ -120,6 +120,7 @@ from winnow.media.readers._segments import (
     IPTC_NAA,
     MAKER_NOTE,
     MAX_COPIES,
+    TIFF_HEADS,
     JpegMetadata,
     TiffBlock,
     TiffValue,
@@ -154,14 +155,6 @@ _ASCII_TYPE: Final[int] = 2
 _RATIONAL_TYPE: Final[int] = 5
 _MAX_NUMBERS: Final[int] = 16
 _IPTC_RESOURCE: Final[int] = 0x0404
-_TIFF_HEADS: Final[frozenset[bytes]] = frozenset(
-    {
-        *(b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+"),
-        *(b"II\x00*", b"MM*\x00", b"IIRO", b"IIRS", b"MMOR", b"IIU\x00"),
-    },
-)
-"""Starts of a TIFF, BigTIFF, byte-swapped TIFF, ORF and RW2 file."""
-
 _PNG_HEAD: Final[bytes] = b"\x89PNG\r\n\x1a\n"
 _EXIF_PREFIX: Final[re.Pattern[bytes]] = re.compile(rb"(?:Exif\x00\x00){1,2}")
 _IPTC_DATE_CREATED: Final[tuple[int, int]] = (2, 55)
@@ -506,7 +499,7 @@ def _read_with_pillow(
     Returns:
         The observations.
     """
-    if _head(path)[:4] in _TIFF_HEADS:
+    if _head(path)[:4] in TIFF_HEADS:
         return _read_tiff(path, _PILLOW, issues)
     blocks = _pillow_exif(image)
     if not blocks and is_bmff(_head(path)):
@@ -572,7 +565,7 @@ def _read_fallback(
     """
     if detection.container == _JPEG:
         return _read_jpeg(path, issues)
-    if _head(path)[:4] in _TIFF_HEADS:
+    if _head(path)[:4] in TIFF_HEADS:
         return _read_tiff(path, _EXIFREAD, issues)
     if is_bmff(_head(path)):
         return _read_bmff(path, issues)
