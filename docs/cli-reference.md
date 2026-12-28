@@ -108,7 +108,8 @@ types the names give:
   counted, the first name is a skipped duplicate, and `Coverage` stays `complete`.
 
 A name that was counted through a link is checked again at the end of the scan. If it no
-longer leads to the file as it was counted, it is also counted as an unreadable file.
+longer leads to the file as it was counted, it is also counted as an unreadable file;
+the totals keep the state that was counted.
 
 Each file is identified the way discovery identifies it: by its content, so a JPEG named
 `IMG_0001.bin` is an image and a text file named `clip.mp4` is unknown. When no content
@@ -132,22 +133,22 @@ directory.
 
 The table has one row per metric, in this order:
 
-| Row                                | Meaning                                                                                                                         |
-| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `Classified by`                    | `content`, or `extension only` with `--fast`.                                                                                   |
-| `Total files`                      | Files read and classified.                                                                                                      |
-| `Image` / `Video` / `Audio files`  | Files per media type, decided by content (by extension with `--fast`).                                                          |
-| `Unknown files`                    | Files that get no media type.                                                                                                   |
-| `Typed by extension only`          | Files no content rule recognised, typed by their extension, with a count per type. `n/a (extension only)` with `--fast`.        |
-| `Extension does not match content` | Content and extension both give a type, and they differ (a JPEG named `.mp3`). `n/a (extension only)` with `--fast`.            |
-| `Extension gives no type`          | Content gives a type, the extension none (`IMG_0001.bin`, no suffix). `n/a (extension only)` with `--fast`.                     |
-| `Unreadable files`                 | Entries that could not be inspected, opened or read, including files deleted during the scan. Not in the totals.                |
-| `Unreadable directories`           | Directories that could not be listed, DIRECTORY included. Their contents are not counted or estimated.                          |
-| `Skipped entries`                  | Entries the walk policy skipped, with a count per reason: hidden or winnow folder, excluded by pattern, symlink, and others.    |
-| `Total size`                       | Combined size of the files read.                                                                                                |
-| `Earliest` / `Latest modified`     | File modification times (UTC) of the files read; `n/a` when none.                                                               |
-| `Coverage`                         | `complete`, or `incomplete: ...` when any file or directory could not be read.                                                  |
-| `Unreadable ... examples`          | After `Coverage`, only when there are read errors: up to 10 file paths and up to 10 directory paths, the first in sorted order. |
+| Row                                | Meaning                                                                                                                                                           |
+| ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Classified by`                    | `content`, or `extension only` with `--fast`.                                                                                                                     |
+| `Total files`                      | Files read and classified.                                                                                                                                        |
+| `Image` / `Video` / `Audio files`  | Files per media type, decided by content (by extension with `--fast`).                                                                                            |
+| `Unknown files`                    | Files that get no media type.                                                                                                                                     |
+| `Typed by extension only`          | Files no content rule recognised, typed by their extension, with a count per type. `n/a (extension only)` with `--fast`.                                          |
+| `Extension does not match content` | Content and extension both give a type, and they differ (a JPEG named `.mp3`). `n/a (extension only)` with `--fast`.                                              |
+| `Extension gives no type`          | Content gives a type, the extension none (`IMG_0001.bin`, no suffix). `n/a (extension only)` with `--fast`.                                                       |
+| `Unreadable files`                 | Entries that could not be inspected, opened or read, including files deleted during the scan. Not in the totals, except a file that changed after it was counted. |
+| `Unreadable directories`           | Directories that could not be listed, DIRECTORY included. Their contents are not counted or estimated.                                                            |
+| `Skipped entries`                  | Entries the walk policy skipped, with a count per reason: hidden or winnow folder, excluded by pattern, symlink, and others.                                      |
+| `Total size`                       | Combined size of the files read.                                                                                                                                  |
+| `Earliest` / `Latest modified`     | File modification times (UTC) of the files read; `n/a` when none.                                                                                                 |
+| `Coverage`                         | `complete`, or `incomplete: ...` when any file or directory could not be read.                                                                                    |
+| `Unreadable ... examples`          | After `Coverage`, only when there are read errors: up to 10 file paths and up to 10 directory paths, the first in sorted order.                                   |
 
 Content detection reads the start of each file and, for some formats, a short tail or a
 few structures inside it, not the whole file. For Matroska and MPEG transport streams it
