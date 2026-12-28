@@ -28,6 +28,7 @@ BOUNDS: Final[dict[str, float]] = {
     "max_changed_area": 0.05,
     "min_structure": 0.6,
     "max_axis_stretch": 1.02,
+    "tone_curve_points": 2,
 }
 """Made-up bounds; #405 measures the real ones."""
 
@@ -37,7 +38,6 @@ PROFILE: Final = ComparisonProfile.model_validate(
         "version": 3,
         "hash_profile_id": HASH_PROFILE_ID,
         "hash_profile_version": HASH_PROFILE_VERSION,
-        "tone_curve_points": 2,
         **BOUNDS,
     },
 )
@@ -116,7 +116,13 @@ CONTENT: Final = ContentDigest(
 )
 
 _TIER_FIELDS: Final[dict[RelationTier | None, dict[str, Any]]] = {
-    None: {"status": ComparisonStatus.NO_MATCH, "method": ComparisonMethod.BYTE_DIGEST},
+    None: {
+        "status": ComparisonStatus.NO_MATCH,
+        "method": ComparisonMethod.ALIGNED_PICTURE,
+        "reason": "no_shared_region",
+        "measurements": PictureMeasurements(complete=True, shared_region=False),
+        "bounds": PROFILE.bounds(),
+    },
     RelationTier.IDENTICAL_BYTES: {
         "method": ComparisonMethod.BYTE_DIGEST,
         "byte_digest_a": "d" * 64,
@@ -126,6 +132,7 @@ _TIER_FIELDS: Final[dict[RelationTier | None, dict[str, Any]]] = {
         "method": ComparisonMethod.DECODED_CONTENT,
         "decoded_a": CONTENT,
         "decoded_b": CONTENT,
+        "tool_versions": (NamedValue(name="pillow", value="13.0.0"),),
     },
     RelationTier.SAME_PICTURE: {
         "method": ComparisonMethod.ALIGNED_PICTURE,

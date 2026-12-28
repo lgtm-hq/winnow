@@ -49,6 +49,7 @@ SIMILAR = outcome(
     "match", "aligned_picture", tier="similar", failed_measurement="coverage_a"
 )
 NOTHING_SHARED = outcome("no_match", "aligned_picture", reason="no_shared_region")
+CHANGED = outcome("inconclusive", "byte_digest", reason="file_changed")
 SKIPPED = outcome("untested", "aligned_picture", reason="candidate_cap")
 
 BORDERS = [
@@ -300,6 +301,8 @@ def test_one_sided_screen_capture_caps_same_picture_only(
         pytest.param([BYTES_DIFFER, CONTENT_DIFFERS, SKIPPED], 2, id="untested"),
         pytest.param([BYTES_DIFFER, CONTENT_UNSUPPORTED], 1, id="unsupported"),
         pytest.param([CONTENT_DIFFERS, CONTENT_UNSUPPORTED], 1, id="open-question"),
+        pytest.param([BYTES_MATCH, CHANGED, SAME], 1, id="changed-over-match"),
+        pytest.param([NOTHING_SHARED, SKIPPED, CHANGED], 2, id="changed-over-all"),
         pytest.param([CONTENT_UNSUPPORTED, NOTHING_SHARED], 1, id="nothing-shared"),
     ],
 )

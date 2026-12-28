@@ -2,8 +2,10 @@
 
 A :class:`PairEvidence` is the result of comparing one pair of files. It names the
 strongest :class:`RelationTier` that was established, or says why there is none, and
-keeps every measurement behind it. The rules that pick a tier are pure functions in
-:mod:`winnow.dedup.tiers`; the models here refuse a claim its evidence cannot carry.
+keeps every measurement behind it. The rules are pure functions, offered by
+:mod:`winnow.dedup.tiers`. The two that a record is checked with, the same-picture rule
+and the choice of the deciding pass, live here: a record that says something else than
+they do is refused.
 
 - Only equal digests carry an exact tier. A perceptual hash never does, not even at
   distance zero: it is recorded in :attr:`PairEvidence.hash_distances` and proves
@@ -12,13 +14,20 @@ keeps every measurement behind it. The rules that pick a tier are pure functions
   ``untested``. Neither is ever ``no_match``.
 - A pair without a :class:`PairEvidence` was not considered. That says nothing about
   how the two files are related.
-- Times are exact fractions and there is no confidence percentage.
+- There is no confidence percentage.
+
+Nothing stores these records before the pair tables of #404 PR C, so fields may still be
+added without a migration. :data:`RELATION_SCHEMA_VERSION` starts to count when the
+first record is stored.
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from enum import StrEnum, auto
+from functools import lru_cache, partial
 from itertools import pairwise
+from operator import attrgetter
 from typing import Annotated, Final, Literal, Self
 
 from pydantic import (
@@ -34,17 +43,13 @@ from pydantic import (
 from winnow.models.evidence import FileSnapshot, Text, TimeValue, snapshot_fingerprint
 
 RELATION_SCHEMA_VERSION: Final[int] = 1
-"""Schema version of :class:`PairEvidence`. Bump on any change to the stored shape."""
-
-MAX_TONE_CURVE_POINTS: Final[int] = 16
-"""Most points a tone curve may have. A free lookup table could absorb any edit."""
+"""Schema version of :class:`PairEvidence`. Bump on any change to a stored shape."""
 
 _MODEL_CONFIG: Final[ConfigDict] = ConfigDict(
     frozen=True,
     extra="forbid",
     allow_inf_nan=False,
-    # A subclass passed for its parent (a profile for its bounds) would not survive
-    # the JSON round trip, so it is refused.
+    # A profile passed as its bounds would come back from JSON as another object.
     revalidate_instances="subclass-instances",
 )
 
@@ -72,7 +77,7 @@ class RelationTier(StrEnum):
     """The complete decoded content is the same; the bytes may differ."""
 
     SAME_PICTURE = auto()
-    """The whole picture or sequence again, re-encoded, resized or recoloured."""
+    """The whole picture again, re-encoded, resized or recoloured."""
 
     SIMILAR = auto()
     """A verified shared region that fails the same-picture rule."""
@@ -127,24 +132,24 @@ class ComparisonMethod(StrEnum):
     ALIGNED_PICTURE = auto()
     """Two pictures aligned and measured."""
 
-    ALIGNED_SEQUENCE = auto()
-    """Two frame sequences aligned in time and measured."""
-
 
 _BYTE_TIERS: Final = frozenset({RelationTier.IDENTICAL_BYTES})
 _CONTENT_TIERS: Final = frozenset({RelationTier.IDENTICAL_CONTENT})
 _VISUAL_TIERS: Final = frozenset({RelationTier.SAME_PICTURE, RelationTier.SIMILAR})
 
-METHOD_TIERS: Final[dict[ComparisonMethod, frozenset[RelationTier]]] = {
+_METHOD_TIERS: Final[dict[ComparisonMethod, frozenset[RelationTier]]] = {
     ComparisonMethod.BYTE_DIGEST: _BYTE_TIERS,
     ComparisonMethod.BYTE_COMPARISON: _BYTE_TIERS,
     ComparisonMethod.DECODED_CONTENT: _CONTENT_TIERS,
     ComparisonMethod.ENCODED_STREAM: _CONTENT_TIERS,
     ComparisonMethod.DECODED_STREAM: _CONTENT_TIERS,
     ComparisonMethod.ALIGNED_PICTURE: _VISUAL_TIERS,
-    ComparisonMethod.ALIGNED_SEQUENCE: _VISUAL_TIERS,
 }
 """The tiers each method can establish."""
+
+_BYTE_METHODS: Final = frozenset(
+    {ComparisonMethod.BYTE_DIGEST, ComparisonMethod.BYTE_COMPARISON},
+)
 
 
 class RelationReason(StrEnum):
@@ -233,12 +238,13 @@ class ContentDigest(BaseModel):
     Args:
         digest: SHA-256 over the canonical descriptor and the samples or packets.
         descriptor: What was hashed: dimensions, mode, bit depth, colour, timing.
+            Never empty: a digest nobody can interpret proves nothing.
     """
 
     model_config = _MODEL_CONFIG
 
     digest: Sha256Hex
-    descriptor: tuple[NamedValue, ...]
+    descriptor: Annotated[tuple[NamedValue, ...], Field(min_length=1)]
 
 
 class HashDistance(BaseModel):
@@ -282,13 +288,15 @@ class HashDistance(BaseModel):
 
 
 class PictureBounds(BaseModel):
-    """The four parameters of the same-picture rule. All bounds are inclusive.
+    """What a pair of pictures is held to. The four bounds are inclusive.
 
     Args:
         min_coverage: Least share of each picture that must be shared.
         max_changed_area: Largest share of the shared region that may differ.
         min_structure: Least share of edge structure that must survive.
         max_axis_stretch: Largest allowed ``axis_scale_ratio``.
+        tone_curve_points: Points in each curve of the tone map. It keeps the map from
+            becoming a lookup table that could absorb an edit.
     """
 
     model_config = _MODEL_CONFIG
@@ -297,6 +305,7 @@ class PictureBounds(BaseModel):
     max_changed_area: Fraction01
     min_structure: Fraction01
     max_axis_stretch: Stretch
+    tone_curve_points: Annotated[StrictInt, Field(ge=2)]
 
 
 class ComparisonProfile(PictureBounds):
@@ -310,7 +319,6 @@ class ComparisonProfile(PictureBounds):
         hash_profile_id: The hash profile it was measured with.
         hash_profile_version: That hash profile's version.
         tone_map_family: The only kind of tone map the verifier may fit.
-        tone_curve_points: Points in each of its curves.
         calibration_version: The measurement the bounds came from, if any.
     """
 
@@ -319,27 +327,20 @@ class ComparisonProfile(PictureBounds):
     hash_profile_id: Text
     hash_profile_version: Positive
     tone_map_family: Literal["monotone-curves-matrix"] = "monotone-curves-matrix"
-    tone_curve_points: Annotated[StrictInt, Field(ge=2, le=MAX_TONE_CURVE_POINTS)]
     calibration_version: Text | None = None
 
     def bounds(self) -> PictureBounds:
-        """Return the four parameters alone, as pair evidence stores them.
+        """Return the bounds alone, as pair evidence stores them.
 
         Returns:
             The bounds.
         """
         return PictureBounds(
-            min_coverage=self.min_coverage,
-            max_changed_area=self.max_changed_area,
-            min_structure=self.min_structure,
-            max_axis_stretch=self.max_axis_stretch,
+            **{name: getattr(self, name) for name in PictureBounds.model_fields},
         )
 
 
-ToneCurve = Annotated[
-    tuple[float, ...],
-    Field(min_length=2, max_length=MAX_TONE_CURVE_POINTS),
-]
+ToneCurve = Annotated[tuple[float, ...], Field(min_length=2)]
 """Output levels at evenly spaced input levels, never decreasing."""
 
 MatrixRow = tuple[float, float, float]
@@ -453,54 +454,6 @@ class PictureMeasurements(BaseModel):
         return self
 
 
-class RationalTime(BaseModel):
-    """A time in seconds as an exact fraction.
-
-    Args:
-        numerator: The numerator.
-        denominator: The denominator, above zero.
-    """
-
-    model_config = _MODEL_CONFIG
-
-    numerator: StrictInt
-    denominator: Positive
-
-
-class AlignedInterval(BaseModel):
-    """A stretch of time that two sequences share.
-
-    Args:
-        start_a: Start in the first file.
-        end_a: End in the first file.
-        start_b: Start in the second file.
-        end_b: End in the second file.
-    """
-
-    model_config = _MODEL_CONFIG
-
-    start_a: RationalTime
-    end_a: RationalTime
-    start_b: RationalTime
-    end_b: RationalTime
-
-
-class TemporalMeasurements(BaseModel):
-    """What aligning two sequences in time measured.
-
-    Args:
-        coverage_a: Share of the first timeline that was matched.
-        coverage_b: Share of the second timeline that was matched.
-        intervals: The matched intervals, in order.
-    """
-
-    model_config = _MODEL_CONFIG
-
-    coverage_a: Fraction01
-    coverage_b: Fraction01
-    intervals: tuple[AlignedInterval, ...]
-
-
 class EndpointSnapshots(BaseModel):
     """One file's identity around the comparison.
 
@@ -554,7 +507,7 @@ class PassOutcome(BaseModel):
         """
         if (self.tier is not None) != (self.status is ComparisonStatus.MATCH):
             raise ValueError("a match has a tier and nothing else does")
-        if self.tier is not None and self.tier not in METHOD_TIERS[self.method]:
+        if self.tier is not None and self.tier not in _METHOD_TIERS[self.method]:
             raise ValueError(f"{self.method} cannot establish {self.tier}")
         if self.reason is not None and _REASON_STATUS[self.reason] is not self.status:
             raise ValueError(f"{self.reason} does not explain {self.status}")
@@ -576,11 +529,142 @@ _UNFINISHED: Final = frozenset(
 )
 
 
+_PICTURE: Final = partial(PassOutcome, method=ComparisonMethod.ALIGNED_PICTURE)
+_SIMILAR: Final = partial(
+    _PICTURE,
+    status=ComparisonStatus.MATCH,
+    tier=RelationTier.SIMILAR,
+)
+_SAME_PICTURE: Final = _PICTURE(
+    status=ComparisonStatus.MATCH,
+    tier=RelationTier.SAME_PICTURE,
+)
+_FAILED: Final = {name: _SIMILAR(failed_measurement=name) for name in Measurement}
+_OUTSIDE_FAMILY: Final = _SIMILAR(reason=RelationReason.OUTSIDE_TRANSFORM_FAMILY)
+_NO_SHARED_REGION: Final = _PICTURE(
+    status=ComparisonStatus.NO_MATCH,
+    reason=RelationReason.NO_SHARED_REGION,
+)
+_INCOMPLETE: Final = _PICTURE(
+    status=ComparisonStatus.INCONCLUSIVE,
+    reason=RelationReason.INCOMPLETE,
+)
+_CLAIM: Final = attrgetter("status", "tier", "reason", "failed_measurement")
+"""What an outcome says, whatever model carries it."""
+
+
+def judge_picture(
+    measured: PictureMeasurements,
+    *,
+    bounds: PictureBounds,
+) -> PassOutcome:
+    """Apply the same-picture rule to one aligned pair of pictures.
+
+    The pair is ``same_picture`` when all five checks hold; a value equal to its
+    bound passes. A verified shared region that fails one is ``similar``, naming the
+    first failed check in :class:`Measurement` order. The outcomes are built once,
+    because a scan asks for very many pairs.
+
+    Args:
+        measured: What the verifier measured.
+        bounds: The profile's bounds; a :class:`ComparisonProfile` is one.
+
+    Returns:
+        The outcome. An unfinished verification is ``inconclusive``, as is a missing
+        value; a finished one without a shared region is ``no_match``.
+    """
+    if not measured.complete:
+        return _INCOMPLETE
+    if not measured.shared_region:
+        return _NO_SHARED_REGION
+    if measured.transform is None:
+        return _OUTSIDE_FAMILY
+    coverage_a, coverage_b = measured.coverage_a, measured.coverage_b
+    changed, structure = measured.changed_area, measured.structure_retained
+    stretch = measured.axis_scale_ratio
+    if (
+        coverage_a is None
+        or coverage_b is None
+        or changed is None
+        or structure is None
+        or stretch is None
+    ):
+        return _INCOMPLETE
+    if coverage_a < bounds.min_coverage:
+        failed = Measurement.COVERAGE_A
+    elif coverage_b < bounds.min_coverage:
+        failed = Measurement.COVERAGE_B
+    elif changed > bounds.max_changed_area:
+        failed = Measurement.CHANGED_AREA
+    elif structure < bounds.min_structure:
+        failed = Measurement.STRUCTURE_RETAINED
+    elif stretch > bounds.max_axis_stretch:
+        failed = Measurement.AXIS_SCALE_RATIO
+    else:
+        return _SAME_PICTURE
+    return _FAILED[failed]
+
+
+_STATUS_ORDER: Final[dict[ComparisonStatus, int]] = {
+    ComparisonStatus.INCONCLUSIVE: 0,
+    ComparisonStatus.UNTESTED: 1,
+    ComparisonStatus.NO_MATCH: 2,
+}
+"""Which result wins between passes that look for the same tiers: an open question
+is never hidden behind a completed negative."""
+
+
+def _decision_order(outcome: PassOutcome) -> tuple[int, int, int]:
+    """Sort key of :func:`strongest_outcome`.
+
+    Args:
+        outcome: One outcome.
+
+    Returns:
+        A key that is smallest for the deciding outcome.
+    """
+    if outcome.reason is RelationReason.FILE_CHANGED:
+        return (0, 0, 0)
+    if outcome.tier is not None:
+        return (1, outcome.tier.rank, 0)
+    weakest = max(tier.rank for tier in _METHOD_TIERS[outcome.method])
+    return (2, -weakest, _STATUS_ORDER[outcome.status])
+
+
+def strongest_outcome(outcomes: Sequence[PassOutcome]) -> PassOutcome:
+    """Pick the outcome that decides a pair.
+
+    A file that changed decides first: whatever else was found is about a file that
+    is no longer there. Then the strongest tier wins, so a match stays when another
+    pass was skipped, failed or found nothing. Without a match the pass that looks for
+    the weakest tier decides: two pictures that share nothing cannot be identical
+    either, but two files with different bytes may still show one picture.
+
+    Args:
+        outcomes: Every pass on the pair, in any order.
+
+    Returns:
+        The deciding outcome; the first given among equals.
+
+    Raises:
+        ValueError: If there is no outcome. A pair nobody compared has no evidence.
+    """
+    if not outcomes:
+        raise ValueError("a pair without any comparison has no outcome")
+    return min(outcomes, key=_decision_order)
+
+
+_fingerprint: Final = lru_cache(maxsize=4096)(snapshot_fingerprint)
+"""A file is in many pairs. The key is every snapshot field, so the answer is the one
+:func:`snapshot_fingerprint` gives; a changed snapshot is another key."""
+
+
 class PairEvidence(PassOutcome):
     """The strongest established relationship of one pair, with its evidence.
 
-    The inherited fields are the outcome of the pass that decided. Every other pass
-    is in ``other_passes``, a skipped one included.
+    The inherited fields are the outcome of the pass that decided, the one that
+    :func:`strongest_outcome` picks. Every other pass is in ``other_passes``, a
+    skipped one included. Each pass has to agree with the evidence.
 
     Args:
         schema_version: :data:`RELATION_SCHEMA_VERSION`; any other is rejected.
@@ -603,7 +687,6 @@ class PairEvidence(PassOutcome):
         streams_b: Streams of the second file, in order.
         hash_distances: Perceptual hash distances.
         measurements: What aligning the pictures measured.
-        temporal: What aligning the sequences in time measured.
         bounds: The bounds the measurements were judged by.
         calibration_version: The measurement those bounds came from, if any.
         tool_versions: Extractors and decoders used, with their versions.
@@ -630,7 +713,6 @@ class PairEvidence(PassOutcome):
     streams_b: tuple[ContentDigest, ...] = ()
     hash_distances: tuple[HashDistance, ...] = ()
     measurements: PictureMeasurements | None = None
-    temporal: TemporalMeasurements | None = None
     bounds: PictureBounds | None = None
     calibration_version: Text | None = None
     tool_versions: tuple[NamedValue, ...] = ()
@@ -646,7 +728,7 @@ class PairEvidence(PassOutcome):
 
         Raises:
             ValueError: If the version is unknown, the endpoints are out of order,
-                another pass established more, or the evidence is missing.
+                another pass decides, or a pass disagrees with the evidence.
         """
         if self.schema_version != RELATION_SCHEMA_VERSION:
             raise ValueError(
@@ -655,20 +737,25 @@ class PairEvidence(PassOutcome):
             )
         if self.a >= self.b:
             raise ValueError("endpoints must be two files in order, a < b")
-        own_rank = len(_RANKS) if self.tier is None else self.tier.rank
-        if any(
-            p.tier is not None and p.tier.rank < own_rank for p in self.other_passes
-        ):
-            raise ValueError("another pass established a stronger tier")
-        if self.completeness is not completeness_of((self, *self.other_passes)):
+        passes: tuple[PassOutcome, ...] = (self, *self.other_passes)
+        if _decision_order(self) != min(map(_decision_order, passes)):
+            raise ValueError("another pass decides this pair")
+        if self.completeness is not completeness_of(passes):
             raise ValueError("completeness does not match the passes")
         self._check_snapshots()
-        if self.tier is RelationTier.IDENTICAL_BYTES:
-            self._check_bytes()
-        elif self.tier is RelationTier.IDENTICAL_CONTENT:
-            self._check_content()
-        elif self.tier is not None:
-            self._check_visual()
+        self._check_measurements(passes)
+        for outcome in passes:
+            if outcome.method is ComparisonMethod.ALIGNED_PICTURE:
+                self._check_visual(outcome)
+            elif outcome.status not in _UNFINISHED:
+                self._check_exact(outcome)
+        if (
+            self.byte_digest_a is not None
+            and self.byte_digest_a == self.byte_digest_b
+            and self.tier is not RelationTier.IDENTICAL_BYTES
+            and self.reason is not RelationReason.FILE_CHANGED
+        ):
+            raise ValueError("equal byte digests mean identical_bytes")
         return self
 
     def _check_snapshots(self) -> None:
@@ -684,55 +771,92 @@ class PairEvidence(PassOutcome):
                 if self.status not in _UNFINISHED:
                     raise ValueError("a completed comparison needs both snapshots")
                 continue
-            if snapshot_fingerprint(snapshots.before) != endpoint:
+            if _fingerprint(snapshots.before) != endpoint:
                 raise ValueError("a snapshot does not belong to its endpoint")
             if self.status not in _UNFINISHED and not snapshots.unchanged():
                 raise ValueError("a completed comparison needs unchanged files")
 
-    def _check_bytes(self) -> None:
-        """Require equal lengths and equal byte digests.
+    def _check_exact(self, outcome: PassOutcome) -> None:
+        """Hold a completed exact pass against the digests.
+
+        Args:
+            outcome: The pass.
+
+        Raises:
+            ValueError: If the digests are missing or disagree with the pass, or a
+                match lacks equal lengths or the tools that made the digests.
+        """
+        matched = outcome.tier is not None
+        by_bytes = outcome.method in _BYTE_METHODS
+        if by_bytes:
+            sides = (self.snapshots_a, self.snapshots_b)
+            sizes = [side.before.size for side in sides if side is not None]
+            one_length = len(sizes) == len(sides) and sizes[0] == sizes[1]
+            if matched and not one_length:
+                raise ValueError("identical_bytes needs two files of one length")
+            if len(set(sizes)) == len(sides):
+                return  # different lengths need no digest
+        first: object = self.streams_a
+        second: object = self.streams_b
+        if by_bytes:
+            first, second = self.byte_digest_a, self.byte_digest_b
+        elif outcome.method is ComparisonMethod.DECODED_CONTENT:
+            first, second = self.decoded_a, self.decoded_b
+        elif not matched and first and second:
+            return  # both stream methods share these fields, so equal ones prove less
+        if not (first and second) or (first == second) != matched:
+            raise ValueError(f"{outcome.status} contradicts or lacks its digests")
+        if matched and not by_bytes and not self.tool_versions:
+            raise ValueError("identical_content needs the tools that decoded it")
+
+    def _check_measurements(self, passes: tuple[PassOutcome, ...]) -> None:
+        """Require the pass that measured, and a tone map of the profile's size.
+
+        Args:
+            passes: Every pass on the pair.
 
         Raises:
             ValueError: If either is missing or differs.
         """
-        if self.byte_digest_a is None or self.byte_digest_a != self.byte_digest_b:
-            raise ValueError("identical_bytes needs two equal byte digests")
-        sizes = {s.before.size for s in (self.snapshots_a, self.snapshots_b) if s}
-        if len(sizes) != 1:
-            raise ValueError("identical_bytes needs two files of one length")
-
-    def _check_content(self) -> None:
-        """Require equal content digests of the kind the method compares.
-
-        Raises:
-            ValueError: If they are missing or differ.
-        """
-        if self.method is ComparisonMethod.DECODED_CONTENT:
-            equal = self.decoded_a is not None and self.decoded_a == self.decoded_b
-        else:
-            equal = bool(self.streams_a) and self.streams_a == self.streams_b
-        if not equal:
-            raise ValueError("identical_content needs equal content digests")
-
-    def _check_visual(self) -> None:
-        """Require the measurements and bounds of a visual match.
-
-        Raises:
-            ValueError: If they are missing, or the alignment does not fit the
-                reason given.
-        """
-        if self.bounds is None:
-            raise ValueError(f"{self.tier} needs the bounds it was judged by")
-        if self.method is ComparisonMethod.ALIGNED_SEQUENCE:
-            if self.temporal is None:
-                raise ValueError("a sequence match needs temporal measurements")
+        if self.measurements is None:
             return
-        measured = self.measurements
-        if measured is None or not (measured.complete and measured.shared_region):
-            raise ValueError(f"{self.tier} needs a completed, verified alignment")
-        outside = self.reason is RelationReason.OUTSIDE_TRANSFORM_FAMILY
-        if (measured.transform is None) != outside:
-            raise ValueError("outside_transform_family means there is no transform")
+        if all(p.method is not ComparisonMethod.ALIGNED_PICTURE for p in passes):
+            raise ValueError("measurements need the pass that made them")
+        tone_map = self.measurements.tone_map
+        if tone_map is not None and (
+            self.bounds is None
+            or len(tone_map.curves[0]) != self.bounds.tone_curve_points
+        ):
+            raise ValueError("the tone map must have the profile's number of points")
+
+    def _check_visual(self, outcome: PassOutcome) -> None:
+        """Require a visual pass to say what the same-picture rule says.
+
+        Only the screen-capture cap may differ from it. A pass that did not finish
+        may lack measurements, but not have completed ones, unless a file changed.
+
+        Args:
+            outcome: The pass.
+
+        Raises:
+            ValueError: If the pass and its measurements disagree.
+        """
+        if outcome.reason is RelationReason.FILE_CHANGED:
+            return
+        measured, bounds = self.measurements, self.bounds
+        if outcome.status in _UNFINISHED:
+            if measured is not None and measured.complete:
+                raise ValueError(f"{outcome.status} contradicts the measurements")
+            return
+        if measured is None or bounds is None:
+            raise ValueError("a completed alignment needs measurements and bounds")
+        expected = judge_picture(measured, bounds=bounds)
+        capped = (
+            expected is _SAME_PICTURE
+            and outcome.reason is RelationReason.SCREEN_CAPTURE
+        )
+        if not capped and _CLAIM(outcome) != _CLAIM(expected):
+            raise ValueError("the outcome contradicts the measurements")
 
 
 def completeness_of(outcomes: tuple[PassOutcome, ...]) -> Completeness:
@@ -780,10 +904,7 @@ class RelatedDate(BaseModel):
 
 
 __all__ = [
-    "MAX_TONE_CURVE_POINTS",
-    "METHOD_TIERS",
     "RELATION_SCHEMA_VERSION",
-    "AlignedInterval",
     "ComparisonMethod",
     "ComparisonProfile",
     "ComparisonStatus",
@@ -799,12 +920,12 @@ __all__ = [
     "PictureBounds",
     "PictureMeasurements",
     "PictureTransform",
-    "RationalTime",
     "RelatedDate",
     "RelatedDateKind",
     "RelationReason",
     "RelationTier",
-    "TemporalMeasurements",
     "ToneMap",
     "completeness_of",
+    "judge_picture",
+    "strongest_outcome",
 ]
