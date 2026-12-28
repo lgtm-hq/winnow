@@ -87,7 +87,8 @@ def test_gitleaks_config_extends_default_rules() -> None:
     """The config inherits every built-in rule and exempts nothing."""
     config = _lower_keys(tomllib.loads(_CONFIG.read_text(encoding="utf-8")))
 
-    # Exactly this table: no other config file and no disabled rule. The string    # "false" must fail too, because Gitleaks reads it as off.
+    # Exactly this table: no other config file and no disabled rule. The string
+    # "false" must fail too, because Gitleaks reads it as off.
     assert_that(_lower_keys(config.get("extend", {}))).described_as(
         "[extend]; without useDefault = true no built-in rule runs"
     ).is_equal_to({"usedefault": True})
