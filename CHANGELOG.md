@@ -21,6 +21,17 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+## [0.40.1] - 2026-12-28
+
+### Changed
+
+- generate picture copies with known relationships (#598) (841f351)
+
+### Fixed
+
+- **fs**: leave no hidden file behind when a later step moves its folder (#597)
+  (65c3382)
+
 ## [0.40.0] - 2026-12-28
 
 ### Added
