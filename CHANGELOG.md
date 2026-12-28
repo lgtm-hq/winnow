@@ -21,6 +21,18 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+## [0.40.3] - 2026-12-28
+
+### Changed
+
+- make the pull request template short on top (#606) (73716ef)
+
+### Fixed
+
+- **classify**: let live-photos look at the same files as stats (#608) (4bb2f8e)
+- **dedup**: find every pair of similar hashes without comparing them all (#607)
+  (ed9f226)
+
 ## [0.40.2] - 2026-12-28
 
 ### Fixed
