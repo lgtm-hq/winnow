@@ -21,6 +21,15 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+## [0.39.2] - 2026-12-28
+
+### Fixed
+
+- **security**: accept an allowed root reached through a symlinked parent (#578)
+  (82ac657)
+- **hash**: stop treating stat cache keys as content identity (#577) (8b2ec7d)
+- **pipeline**: validate command fields without boolean coercion (#576) (06d2119)
+
 ## [0.39.1] - 2026-12-28
 
 ### Changed
