@@ -18,6 +18,7 @@ from typing import Final
 
 from winnow.models.evidence import Precision, TimeValue
 
+_MICROSECOND: Final[timedelta] = timedelta(microseconds=1)
 _MICROSECOND_DIGITS: Final[int] = 6
 _MONTHS: Final[int] = 12
 _WALL_SLACK: Final[timedelta] = timedelta(hours=14)
@@ -48,17 +49,18 @@ class Agreement(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class Span:
-    """The half-open span ``[start, end)`` a time value states.
+    """The span a time value states, from its first to its last microsecond.
 
     Args:
         start: First moment of the span: aware UTC for an instant, naive for
             a wall clock.
-        end: First moment after the span, in the same kind.
+        last: Last microsecond of the span, in the same kind. Unlike the first
+            moment after it, this can always be represented.
         is_instant: Whether the span is of UTC instants.
     """
 
     start: datetime
-    end: datetime
+    last: datetime
     is_instant: bool
 
 
@@ -76,7 +78,7 @@ def span_of(value: TimeValue) -> Span:
     start = value.wall if instant is None else instant
     return Span(
         start=start,
-        end=_span_end(start, value),
+        last=_span_last(start, value),
         is_instant=instant is not None,
     )
 
@@ -96,7 +98,7 @@ def written_span(value: TimeValue) -> Span:
     """
     return Span(
         start=value.wall,
-        end=_span_end(value.wall, value),
+        last=_span_last(value.wall, value),
         is_instant=False,
     )
 
@@ -145,26 +147,28 @@ def written_dates_differ(first: TimeValue, second: TimeValue) -> bool:
     return first_parts[: shared + 1] != second_parts[: shared + 1]
 
 
-def _span_end(start: datetime, value: TimeValue) -> datetime:
-    """Return the first moment after the span starting at ``start``.
+def _span_last(start: datetime, value: TimeValue) -> datetime:
+    """Return the last microsecond of the span starting at ``start``.
 
     Args:
         start: The span's first moment.
         value: The value, for its precision and fraction digits.
 
     Returns:
-        The end; ``datetime.max`` (in ``start``'s zone) when the end is
-        past the representable range.
+        The microsecond; ``datetime.max`` (in ``start``'s zone) when the next
+        span would start past the representable range.
     """
     try:
         if value.precision is Precision.YEAR:
-            return start.replace(year=start.year + 1)
-        if value.precision is Precision.MONTH:
+            following = start.replace(year=start.year + 1)
+        elif value.precision is Precision.MONTH:
             year, month = divmod(start.month, _MONTHS)
-            return start.replace(year=start.year + year, month=month + 1)
-        return start + _unit(value)
+            following = start.replace(year=start.year + year, month=month + 1)
+        else:
+            following = start + _unit(value)
     except (ValueError, OverflowError):
         return datetime.max.replace(tzinfo=start.tzinfo)
+    return following - _MICROSECOND
 
 
 def _unit(value: TimeValue) -> timedelta:
@@ -201,27 +205,12 @@ def compare(first: Span, second: Span, *, tolerance: timedelta) -> Agreement:
     """
     if first.is_instant != second.is_instant:
         return Agreement.INCOMPARABLE
-    if _starts_within(first, second) and _starts_within(second, first):
+    if first.start <= second.last and second.start <= first.last:
         return Agreement.AGREE
-    gap = max(first.start, second.start) - min(first.end, second.end)
+    gap = max(first.start, second.start) - min(first.last, second.last) - _MICROSECOND
     if tolerance > timedelta(0) and gap <= tolerance:
         return Agreement.AGREE
     return Agreement.DIFFER
-
-
-def _starts_within(first: Span, second: Span) -> bool:
-    """Tell whether one span starts before another ends.
-
-    Args:
-        first: The span that starts.
-        second: The span that ends.
-
-    Returns:
-        Whether it does. An end cut to the last representable moment lies
-        after every start.
-    """
-    is_cut = second.end.replace(tzinfo=None) == datetime.max
-    return is_cut or first.start < second.end
 
 
 def states_as_much(witness: TimeValue, value: TimeValue) -> bool:

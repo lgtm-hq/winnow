@@ -354,3 +354,20 @@ def test_every_way_to_write_a_namespace_reaches_the_rule(
     decision = resolve_capture_date(evidence(field), policy=policy())
 
     assert_that(decision.chosen).is_equal_to((0,))
+
+
+def test_neighbouring_microseconds_at_the_end_of_time_differ() -> None:
+    """The last two representable moments are not taken for one."""
+    observations = [
+        dto("9999-12-31T23:59:59.999998", 0),
+        gps("9999-12-31T23:59:59.999999"),
+        dto("9999-12-31T23:59:59.999999", 0, source=SourceKind.XMP),
+    ]
+    late = policy(now=datetime.max.replace(tzinfo=UTC))
+
+    beside_gps = resolve_capture_date(evidence(*observations[:2]), policy=late)
+    beside_copy = resolve_capture_date(evidence(*observations), policy=late)
+
+    assert_that(beside_gps.certainty).is_equal_to(Certainty.PROBABLE)
+    assert_that(reasons(beside_gps)).is_equal_to({1: "gps-disagrees"})
+    assert_that(beside_copy.rule_id).is_equal_to("conflicting-capture")
