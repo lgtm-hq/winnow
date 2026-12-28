@@ -21,6 +21,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+## [0.38.4] - 2026-12-28
+
+### Fixed
+
+- **media**: record every EXIF, GPS and IPTC date of a still image as evidence (#485)
+  (ca44d84)
+- **fs**: keep the original when a move rollback meets a recreated source (#556)
+  (e16cdaf)
+- **hash**: normalize EXIF orientation before image comparison (#561) (8d154e9)
+
 ## [0.38.3] - 2026-12-28
 
 ### Fixed
