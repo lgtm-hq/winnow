@@ -18,7 +18,7 @@ from pathlib import Path
 
 from PIL import UnidentifiedImageError
 
-from winnow._image_open import ImageTooLargeError, open_image_file
+from winnow._image_open import ImageReadError, open_image_file
 
 AI_SOURCE_TYPE_MARKERS: frozenset[bytes] = frozenset(
     {
@@ -99,7 +99,7 @@ def _read_jpeg_manifest(path: Path) -> bytes | None:
     try:
         with open_image_file(path) as image:
             applist: list[tuple[str, bytes]] = list(getattr(image, "applist", ()))
-    except (OSError, UnidentifiedImageError, ValueError, ImageTooLargeError):
+    except (OSError, UnidentifiedImageError, ValueError, ImageReadError):
         return None
     boxes: dict[bytes, list[bytes]] = {}
     for segment, data in applist:

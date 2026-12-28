@@ -250,7 +250,7 @@ def test_without_a_working_heif_decoder_only_heic_fails(
     tmp_path: Path,
     module: str,
 ) -> None:
-    """A HEIC is a failed file then, and a PNG is still hashed.
+    """A HEIC is a failed file then, and other images are still hashed.
 
     Args:
         tmp_path: Working directory.
@@ -264,7 +264,7 @@ from winnow.exceptions import HashError
 from winnow.hash import ImageHasher
 from winnow.media import heif_supported
 found = []
-for name in ("sample.heic", "sample.png"):
+for name in ("sample.heic", "sample.png", "sample.tiff"):
     try:
         found.append(len(ImageHasher().hash_file(Path(sys.argv[1]) / name).digest))
     except HashError:
@@ -272,7 +272,9 @@ for name in ("sample.heic", "sample.png"):
 print(json.dumps([*found, heif_supported()]))
 """
 
-    assert_that(_run_python(code, cwd=tmp_path)).is_equal_to(["HashError", 16, False])
+    assert_that(_run_python(code, cwd=tmp_path)).is_equal_to(
+        ["HashError", 16, 16, False],
+    )
 
 
 @pytest.mark.parametrize(
@@ -307,29 +309,87 @@ def test_only_the_opener_calls_image_open() -> None:
     assert_that(found).is_equal_to(["_image_open.py"])
 
 
-def test_the_heif_decoder_is_registered_once_by_many_threads(tmp_path: Path) -> None:
-    """Threads that open the first image together do not load it twice."""
+def test_threads_that_open_the_first_heic_together_all_succeed(tmp_path: Path) -> None:
+    """Whichever thread registers the decoder, none opens a HEIC too early."""
     code = """
-import json, threading
+import json, sys, threading
 from concurrent.futures import ThreadPoolExecutor
-import pillow_heif
-from winnow._image_open import register_heif_decoder
-calls, start = [], threading.Barrier(8)
-register = pillow_heif.register_heif_opener
-def slow():
-    calls.append(1)
-    threading.Event().wait(0.05)
-    register()
-pillow_heif.register_heif_opener = slow
+from pathlib import Path
+from winnow.hash import ImageHasher
+path, start = Path(sys.argv[1]) / "sample.heic", threading.Barrier(8)
 def first():
     start.wait()
-    return register_heif_decoder()
+    return ImageHasher().hash_file(path).digest
 with ThreadPoolExecutor(8) as pool:
-    found = [job.result() for job in [pool.submit(first) for _ in range(8)]]
-print(json.dumps([len(calls), all(found)]))
+    found = {job.result() for job in [pool.submit(first) for _ in range(8)]}
+print(json.dumps([len(found)]))
 """
 
-    assert_that(_run_python(code, cwd=tmp_path)).is_equal_to([1, True])
+    assert_that(_run_python(code, cwd=tmp_path)).is_equal_to([1])
+
+
+def test_a_log_sink_may_ask_for_heif_support(tmp_path: Path) -> None:
+    """Reporting the missing decoder, once, holds nothing the sink needs."""
+    code = """
+import json, sys
+sys.modules["pillow_heif"] = None
+from loguru import logger
+from winnow.media import heif_supported
+found = []
+logger.remove()
+logger.add(lambda message: found.append(heif_supported()), catch=False)
+print(json.dumps([heif_supported(), heif_supported(), found]))
+"""
+
+    assert_that(_run_python(code, cwd=tmp_path)).is_equal_to([False, False, [False]])
+
+
+@pytest.mark.parametrize(
+    ("entry_point", "expected"),
+    [
+        (extract_image_metadata, MediaError),
+        (_thumbnail, MediaError),
+        (_hash, HashError),
+        (_open_for_classifying, MediaError),
+        (laplacian_sharpness, None),
+        (read_c2pa_manifest, None),
+    ],
+    ids=["metadata", "thumbnail", "hash", "classify", "sharpness", "c2pa"],
+)
+@pytest.mark.parametrize("error", [RuntimeError, EOFError, SyntaxError])
+def test_a_failing_decoder_is_a_documented_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entry_point: Callable[[Path], object],
+    expected: type[WinnowError] | None,
+    error: type[Exception],
+) -> None:
+    """Whatever type a decoder raises, only that file fails."""
+    path = tmp_path / "photo.jpg"
+    Image.new("RGB", (6, 6), "red").save(path)
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise error("decoder failed")
+
+    monkeypatch.setattr(Image, "open", fail)
+
+    if expected is None:
+        assert_that(entry_point(path)).is_none()
+        return
+    with pytest.raises(expected):
+        entry_point(path)
+
+
+def test_a_heif_decoder_that_fails_on_use_only_fails_heic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A decoder that loads but cannot decode does not stop the next image."""
+    options = pytest.importorskip("pillow_heif").options
+    monkeypatch.setitem(options.PREFERRED_DECODER, "HEIF", "nonexistent")
+
+    with pytest.raises(HashError):
+        _hash(_FIXTURES / "sample.heic")
+    assert_that(_hash(_FIXTURES / "sample.png")).is_not_none()
 
 
 def test_a_heic_cut_short_is_a_documented_failure(tmp_path: Path) -> None:

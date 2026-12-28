@@ -16,7 +16,7 @@ from pathlib import Path
 
 from PIL import ExifTags, Image, UnidentifiedImageError
 
-from winnow._image_open import ImageTooLargeError, open_image_file
+from winnow._image_open import ImageReadError, open_image_file
 from winnow.exceptions import MediaError
 
 _ALPHA_MODES = frozenset({"RGBA", "LA", "PA", "RGBa", "La"})
@@ -66,7 +66,7 @@ def open_image(path: Path) -> Iterator[Image.Image]:
             OSError,
             UnidentifiedImageError,
             ValueError,
-            ImageTooLargeError,
+            ImageReadError,
         ) as error:
             raise MediaError(
                 f"could not read image: {error}",

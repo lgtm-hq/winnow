@@ -122,7 +122,7 @@ WinnowError
 ├── ConfigError
 ├── MediaError
 ├── HashError
-├── ImageTooLargeError   # private to _image_open.py; each caller maps it
+├── ImageReadError       # private to _image_open.py; each caller maps it
 ├── CacheError
 ├── PipelineError
 ├── SecurityError

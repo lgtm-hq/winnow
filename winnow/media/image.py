@@ -33,7 +33,7 @@ from loguru import logger
 from PIL import Image, UnidentifiedImageError
 
 from winnow._image_open import (
-    ImageTooLargeError,
+    ImageReadError,
     open_image_file,
     register_heif_decoder,
 )
@@ -181,7 +181,7 @@ def extract_image_metadata(path: Path) -> MediaMetadata:
     except UnidentifiedImageError:
         logger.debug("Pillow could not identify {}; trying EXIF fallback", path)
         return _metadata_from_exif(path=path, tags=read_exif(path))
-    except (OSError, ValueError, ImageTooLargeError) as exc:
+    except (OSError, ValueError, ImageReadError) as exc:
         raise MediaError(
             "failed to read image",
             operation="extract_image_metadata",
@@ -497,7 +497,7 @@ def generate_thumbnail(
             thumbnail.thumbnail(size)
             destination.parent.mkdir(parents=True, exist_ok=True)
             thumbnail.save(destination)
-    except (OSError, ValueError, UnidentifiedImageError, ImageTooLargeError) as exc:
+    except (OSError, ValueError, UnidentifiedImageError, ImageReadError) as exc:
         raise MediaError(
             "failed to generate thumbnail",
             operation="generate_thumbnail",

@@ -1,10 +1,11 @@
 """The one place winnow opens an image file (#540).
 
-:func:`open_image_file` makes HEIC files readable whatever was imported before,
-and turns Pillow's refusal of an oversized image, which is neither an
-:class:`OSError` nor a :class:`ValueError`, into :class:`ImageTooLargeError`.
-Each caller maps that to its own documented result. Pillow's pixel limit is never
-changed.
+:func:`open_image_file` makes HEIC files readable whatever was imported before.
+Pillow and its plugins report most bad files as an :class:`OSError` or a
+:class:`ValueError`, but not all: an oversized image and a failing decoder raise
+other types. Those become :class:`ImageReadError`, so one file cannot stop a
+batch. Each caller maps it to its own documented result. Pillow's pixel limit is
+never changed.
 
 This module imports nothing else from winnow but its exceptions, so any package
 can use it.
@@ -16,7 +17,6 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from functools import cache
 from pathlib import Path
-from threading import Lock
 from typing import Final
 
 from loguru import logger
@@ -25,45 +25,50 @@ from PIL import Image, ImageFile
 from winnow.exceptions import WinnowError
 
 
-class ImageTooLargeError(WinnowError):
-    """Raised when an image has more pixels than Pillow agrees to decode."""
+class ImageReadError(WinnowError):
+    """Raised when an image is over the pixel limit or its decoder fails."""
 
 
-_HEIF_LOCK: Final[Lock] = Lock()
+_UNREPORTED: Final[Iterator[bool]] = iter((True,))
+"""Yields ``True`` once, so that a missing decoder is logged once."""
 
 
 def register_heif_decoder() -> bool:
-    """Let Pillow open HEIF/HEIC files, once per process.
+    """Let Pillow open HEIF/HEIC files.
 
     ``pillow-heif`` is imported here, on first use, because it is optional and
     slow to load. Any failure to load it disables HEIF/HEIC only.
 
+    No lock is held: threads that arrive together may each register the decoder,
+    which is harmless, while a lock could block a forked process or a log sink
+    that calls back.
+
     Returns:
         ``True`` when HEIF/HEIC files can be decoded.
     """
-    with _HEIF_LOCK:
-        return _load_heif_decoder()
+    failure = _load_heif_decoder()
+    if failure is not None and next(_UNREPORTED, False):
+        logger.debug("pillow-heif unavailable; HEIF/HEIC support disabled: {}", failure)
+    return failure is None
 
 
 @cache
-def _load_heif_decoder() -> bool:
+def _load_heif_decoder() -> str | None:
     """Load ``pillow-heif`` and register it, if it works.
 
-    It imports without an error when its compiled part is broken, and would then
-    fail on every image Pillow is asked to open. So that part is called first.
+    It imports without an error when its compiled part is broken; registering it
+    is what fails then.
 
     Returns:
-        ``True`` when the decoder is registered.
+        Why the decoder cannot be used, or ``None`` when it is registered.
     """
     try:
         import pillow_heif
 
-        pillow_heif.libheif_info()
         pillow_heif.register_heif_opener()
     except Exception as exc:
-        logger.debug("pillow-heif unavailable; HEIF/HEIC support disabled: {}", exc)
-        return False
-    return True
+        return repr(exc)
+    return None
 
 
 @contextmanager
@@ -74,7 +79,7 @@ def open_image_file(
 ) -> Iterator[ImageFile.ImageFile]:
     """Open an image file, and close it when the ``with`` block ends.
 
-    Everything else Pillow raises while opening or decoding passes through, so a
+    An ``OSError`` or ``ValueError`` from opening or decoding passes through, so a
     caller can still tell "not an image" (``UnidentifiedImageError``) apart. So
     does whatever is raised inside the ``with`` block.
 
@@ -87,7 +92,8 @@ def open_image_file(
         The opened image.
 
     Raises:
-        ImageTooLargeError: If the image is over Pillow's pixel limit.
+        ImageReadError: If the image is over Pillow's pixel limit, or opening or
+            decoding it fails with anything but an ``OSError`` or ``ValueError``.
     """
     register_heif_decoder()
     with ExitStack() as stack:
@@ -95,9 +101,16 @@ def open_image_file(
             image = stack.enter_context(Image.open(path))
             if load:
                 image.load()
-        except Image.DecompressionBombError as error:
-            raise ImageTooLargeError(
-                f"image is over the pixel limit: {error}",
+        except (OSError, ValueError):
+            raise
+        except Exception as error:
+            reason = (
+                "image is over the pixel limit"
+                if isinstance(error, Image.DecompressionBombError)
+                else "image decoder failed"
+            )
+            raise ImageReadError(
+                f"{reason}: {error!r}",
                 operation="open_image_file",
                 file_path=path,
             ) from error
