@@ -1,8 +1,11 @@
 """Generate the egress test reference from a trusted lgtm-ci commit.
 
-From the repository root after changing the workflow pins, run
+From the repository root, after changing the workflow pins or calling another
+lgtm-ci workflow, run (the second step only after the first succeeds, so a
+failure cannot empty the reference)
 
-    uv run python -m scripts.ci.egress_reference CHECKOUT SHA > tests/data/egress.json
+    uv run python -m scripts.ci.egress_reference CHECKOUT SHA > egress.tmp &&
+        mv egress.tmp tests/data/egress.json
 
 For every pull request changing a pin or the JSON, use a fresh lgtm-ci clone
 and paste the output of this command into the pull request:
@@ -113,7 +116,10 @@ def _compact_array(match: re.Match[str]) -> str:
 
 def main() -> None:
     """Print the reference or compare it byte for byte with the saved copy."""
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument("checkout", type=Path)
     parser.add_argument("commit")
     parser.add_argument("--check", action="store_true")

@@ -47,6 +47,21 @@ def test_both_workflow_checks_use_the_generated_data(tmp_path: Path) -> None:
     assert_that(presets.accepted).is_equal_to({"example"})
 
 
+def _git(root: Path, *args: str) -> str:
+    """Run Git in the fixture source, independent of the developer's settings."""
+    return run_script(
+        ["git", "-c", "user.name=Test", "-c", "user.email=test@example.org", *args],
+        env={
+            "PATH": os.environ["PATH"],
+            "HOME": str(root),
+            "GIT_CONFIG_NOSYSTEM": "1",
+        },
+        cwd=root / "source",
+        timeout=10,
+        check=True,
+    ).stdout.strip()
+
+
 @pytest.fixture
 def checkout(tmp_path: Path) -> str:
     """Pin one local caller to an isolated Git fixture with two presets."""
@@ -70,32 +85,10 @@ egress_preset_endpoints() {
         "  preset: ${{ inputs.egress-preset || 'python-dist' }}\n",
     )
 
-    def git(*args: str) -> str:
-        """Keep fixture history independent of the developer's Git settings."""
-        return run_script(
-            ["git", *args],
-            env={
-                "PATH": os.environ["PATH"],
-                "HOME": str(tmp_path),
-                "GIT_CONFIG_NOSYSTEM": "1",
-            },
-            cwd=source,
-            timeout=10,
-            check=True,
-        ).stdout.strip()
-
-    git("init")
-    git("add", str(_PRESETS), str(_WORKFLOW))
-    git(
-        "-c",
-        "user.name=Test",
-        "-c",
-        "user.email=test@example.org",
-        "commit",
-        "-m",
-        "v1",
-    )
-    commit = git("rev-parse", "HEAD")
+    _git(tmp_path, "init")
+    _git(tmp_path, "add", str(_PRESETS), str(_WORKFLOW))
+    _git(tmp_path, "commit", "-m", "v1")
+    commit = _git(tmp_path, "rev-parse", "HEAD")
     caller = tmp_path / ".github/workflows/caller.yaml"
     caller.parent.mkdir(parents=True)
     caller.write_text(
@@ -147,6 +140,10 @@ def test_generator_reads_the_pinned_blobs(tmp_path: Path, checkout: str) -> None
     (tmp_path / "source" / _PRESETS).write_text("exit 1\n")
     (tmp_path / "source" / _WORKFLOW).write_text("# no selectors\n")
     _generate(tmp_path, checkout, "--check")
+    # A later commit on the checked-out branch must not be read either.
+    _git(tmp_path, "commit", "-am", "v2")
+    assert_that(_git(tmp_path, "rev-parse", "HEAD")).is_not_equal_to(checkout)
+    _generate(tmp_path, checkout, "--check")
 
 
 @pytest.mark.parametrize(
@@ -176,4 +173,5 @@ def test_generator_requires_the_pinned_commit(tmp_path: Path, checkout: str) -> 
     assert_that(error).contains("pins", checkout)
     caller = tmp_path / ".github/workflows/caller.yaml"
     caller.write_text(caller.read_text().replace(checkout, missing))
-    _generate(tmp_path, missing, success=False)
+    error = _generate(tmp_path, missing, success=False)
+    assert_that(error).contains("git cat-file")
