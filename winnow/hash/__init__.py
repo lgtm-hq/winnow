@@ -9,7 +9,8 @@ Perceptual hashes have two canonical string forms:
   in-process where the algorithm is fixed by context.
 
 Writers emit one of these two forms; every reader goes through
-:func:`parse_digest`, which accepts both.
+:func:`decode_digest`, which accepts both and keeps the algorithm, or
+:func:`parse_digest`, which returns the value and width alone.
 """
 
 from __future__ import annotations
@@ -27,7 +28,12 @@ from winnow.hash.content import (
     ContentHasher,
     ContentHasherProtocol,
 )
-from winnow.hash.digest import hamming_distance, parse_digest
+from winnow.hash.digest import (
+    DecodedDigest,
+    decode_digest,
+    hamming_distance,
+    parse_digest,
+)
 from winnow.hash.hash_failure import HashFailure
 from winnow.hash.hashed_media import HashedMedia
 from winnow.hash.image_hasher import (
@@ -55,12 +61,14 @@ __all__ = [
     "CacheKey",
     "CachePolicy",
     "CacheStats",
+    "DecodedDigest",
     "HashCache",
     "ImageHasher",
     "NormalizedImage",
     "OrientationStatus",
     "PerceptualHash",
     "PerceptualHasher",
+    "decode_digest",
     "hamming_distance",
     "hash_image",
     "normalize_orientation",

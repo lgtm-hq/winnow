@@ -5,9 +5,14 @@ distance threshold. Grouping uses union-find so that transitively similar files
 (``a ~ b`` and ``b ~ c``) collapse into a single :class:`DuplicateGroup` even when
 ``a`` and ``c`` are not directly within threshold.
 
-Hashes are only compared within the same :class:`~winnow.models.media.MediaType`
-and the same bit length, so mixing hash widths or media types never produces
-cross-type matches.
+Hashes are only compared when they agree on media type, bit length, algorithm and
+hash profile. Files that differ in any of these are kept apart, never rejected, so
+one stray row cannot abort a run. A bare digest names no algorithm: it compares
+with other bare digests only, unless the caller declares ``assume_algorithm``.
+Files without a hash profile likewise compare only with each other.
+
+A match says that two perceptual hashes are close, even at distance zero. It does
+not say that the files hold the same bytes or the same picture.
 
 Near-match candidates are generated with a pigeonhole band index rather than
 all-pairs comparison: each hash is split into ``threshold + 1`` bit bands, and
@@ -21,19 +26,19 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Self
+from typing import NamedTuple, Self
 
 from winnow.dedup._band_index import candidate_pairs
 from winnow.dedup._union_find import UnionFind
 from winnow.exceptions import DuplicateError, HashError
-from winnow.hash.digest import parse_digest
-from winnow.models.config import WinnowConfig
+from winnow.hash.digest import DecodedDigest, decode_digest
+from winnow.hash.image_hasher import PERCEPTUAL_ALGORITHMS
+from winnow.models.config import DEFAULT_HASH_DISTANCE_THRESHOLD, WinnowConfig
 from winnow.models.duplicates import DuplicateGroup, DuplicatePair
+from winnow.models.enums import HashAlgorithm
 from winnow.models.media import MediaType
-
-DEFAULT_HASH_DISTANCE_THRESHOLD = 10
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,11 +50,27 @@ class HashedFile:
         perceptual_hash: Perceptual hash of the file, either the bare hex
             digest or a ``PerceptualHash.serialize()`` string.
         media_type: Media type used to partition comparisons.
+        hash_profile_id: Name of the preprocessing the hash was made with.
+            Files compare only when id and version both match; ``None`` for
+            both means a hash made without a declared profile.
+        hash_profile_version: Version of that preprocessing.
     """
 
     path: Path
     perceptual_hash: str
     media_type: MediaType
+    hash_profile_id: str | None = None
+    hash_profile_version: int | None = None
+
+
+class _PartitionKey(NamedTuple):
+    """Everything two files must share before their hashes are compared."""
+
+    media_type: MediaType
+    bit_length: int
+    algorithm: str | None
+    hash_profile_id: str | None
+    hash_profile_version: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,8 +117,9 @@ class DuplicateFinder:
 
         Args:
             config: Configuration providing
-                ``perceptual_hash_distance_threshold``. When ``None`` the module
-                default of ``10`` is used.
+                ``perceptual_hash_distance_threshold``. When ``None`` the same
+                default the configuration uses,
+                ``DEFAULT_HASH_DISTANCE_THRESHOLD``, applies.
 
         Returns:
             Configured duplicate finder.
@@ -109,32 +131,44 @@ class DuplicateFinder:
         )
         return cls(threshold=threshold)
 
-    def find(self, files: Iterable[HashedFile]) -> list[DuplicateGroup]:
+    def find(
+        self,
+        files: Iterable[HashedFile],
+        *,
+        assume_algorithm: HashAlgorithm | str | None = None,
+    ) -> list[DuplicateGroup]:
         """Group similar files into duplicate groups sorted by size.
 
         Args:
             files: Media files paired with their perceptual hashes.
+            assume_algorithm: Algorithm, or its name as in
+                :class:`~winnow.hash.digest.DecodedDigest`, the caller knows
+                every bare digest was made with. It applies to bare digests
+                only and says nothing about their hash profile. When ``None``,
+                bare digests compare only with each other.
 
         Returns:
             Duplicate groups (each with two or more members) ordered by member
             count descending, then by the lexicographically smallest path.
 
         Raises:
-            DuplicateError: If a hash cannot be parsed or a path appears twice.
+            DuplicateError: If a hash cannot be parsed, a path appears twice or
+                ``assume_algorithm`` is not a perceptual hash algorithm.
         """
+        _validate_assumed_algorithm(assume_algorithm)
         items = list(files)
         self._reject_duplicate_paths(items)
-        decoded = self._decode(items)
+        decoded = self._decode(items, assume_algorithm=assume_algorithm)
         partitions = _partition(items=items, decoded=decoded)
 
         groups: list[DuplicateGroup] = []
-        for (media_type, bit_length), indices in partitions.items():
+        for key, indices in partitions.items():
             groups.extend(
                 self._group_partition(
                     items=items,
                     decoded=decoded,
-                    media_type=media_type,
-                    bit_length=bit_length,
+                    media_type=key.media_type,
+                    bit_length=key.bit_length,
                     indices=indices,
                 ),
             )
@@ -144,44 +178,53 @@ class DuplicateFinder:
             group.group_number = number
         return groups
 
-    def _decode(self, items: list[HashedFile]) -> list[tuple[int, int]]:
-        """Decode every perceptual hash into ``(value, bit_length)``.
+    def _decode(
+        self,
+        items: list[HashedFile],
+        *,
+        assume_algorithm: HashAlgorithm | str | None,
+    ) -> list[DecodedDigest]:
+        """Decode every perceptual hash, keeping its algorithm.
 
         Args:
             items: Parsed input files.
+            assume_algorithm: Algorithm to record for bare digests, if declared.
 
         Returns:
-            Decoded ``(value, bit_length)`` pairs aligned with ``items``.
+            Decoded digests aligned with ``items``.
 
         Raises:
             DuplicateError: If any perceptual hash cannot be parsed.
         """
-        decoded: list[tuple[int, int]] = []
+        decoded: list[DecodedDigest] = []
         for item in items:
             try:
-                decoded.append(parse_digest(item.perceptual_hash))
+                digest = decode_digest(item.perceptual_hash)
             except HashError as error:
                 raise DuplicateError(
                     "failed to parse perceptual hash",
                     operation="DuplicateFinder.find",
                     file_path=item.path,
                 ) from error
+            if digest.algorithm is None and assume_algorithm is not None:
+                digest = replace(digest, algorithm=str(assume_algorithm))
+            decoded.append(digest)
         return decoded
 
     def _group_partition(
         self,
         *,
         items: list[HashedFile],
-        decoded: list[tuple[int, int]],
+        decoded: list[DecodedDigest],
         media_type: MediaType,
         bit_length: int,
         indices: list[int],
     ) -> list[DuplicateGroup]:
-        """Group a single media-type/bit-length partition.
+        """Group the files of a single partition.
 
         Args:
             items: All parsed input files.
-            decoded: Decoded ``(value, bit_length)`` pairs aligned with ``items``.
+            decoded: Decoded digests aligned with ``items``.
             media_type: Media type shared by every index in the partition.
             bit_length: Hash bit length shared by every index in the partition.
             indices: Global indices belonging to the partition.
@@ -269,50 +312,79 @@ def find_duplicates(
     files: Iterable[HashedFile],
     *,
     threshold: int = DEFAULT_HASH_DISTANCE_THRESHOLD,
+    assume_algorithm: HashAlgorithm | str | None = None,
 ) -> list[DuplicateGroup]:
     """Group similar files using a one-off :class:`DuplicateFinder`.
 
     Args:
         files: Media files paired with their perceptual hashes.
         threshold: Maximum Hamming distance (inclusive) for a match.
+        assume_algorithm: Algorithm the caller knows every bare digest was made
+            with; see :meth:`DuplicateFinder.find`.
 
     Returns:
         Duplicate groups ordered by member count descending.
     """
     finder = DuplicateFinder(threshold=threshold)
-    return finder.find(files)
+    return finder.find(files, assume_algorithm=assume_algorithm)
+
+
+def _validate_assumed_algorithm(algorithm: HashAlgorithm | str | None) -> None:
+    """Reject a declaration that cannot describe a perceptual digest.
+
+    Args:
+        algorithm: Algorithm declared for bare digests, if any.
+
+    Raises:
+        DuplicateError: If ``algorithm`` is not a perceptual hash algorithm.
+    """
+    if algorithm is not None and algorithm not in PERCEPTUAL_ALGORITHMS:
+        raise DuplicateError(
+            "assume_algorithm is not a perceptual hash algorithm",
+            operation="DuplicateFinder.find",
+            details={
+                "assume_algorithm": str(algorithm),
+                "supported": sorted(member.value for member in PERCEPTUAL_ALGORITHMS),
+            },
+        )
 
 
 def _partition(
     *,
     items: list[HashedFile],
-    decoded: list[tuple[int, int]],
-) -> dict[tuple[MediaType, int], list[int]]:
-    """Partition indices by media type and hash bit length.
+    decoded: list[DecodedDigest],
+) -> dict[_PartitionKey, list[int]]:
+    """Partition indices so that only comparable hashes share a partition.
 
     Args:
         items: Parsed input files.
-        decoded: Decoded ``(value, bit_length)`` pairs aligned with ``items``.
+        decoded: Decoded digests aligned with ``items``.
 
     Returns:
-        Mapping of ``(media_type, bit_length)`` to item indices.
+        Mapping of partition key to item indices.
     """
-    partitions: dict[tuple[MediaType, int], list[int]] = defaultdict(list)
-    for index, item in enumerate(items):
-        _value, bit_length = decoded[index]
-        partitions[(item.media_type, bit_length)].append(index)
+    partitions: dict[_PartitionKey, list[int]] = defaultdict(list)
+    for index, (item, digest) in enumerate(zip(items, decoded, strict=True)):
+        key = _PartitionKey(
+            media_type=item.media_type,
+            bit_length=digest.bit_length,
+            algorithm=digest.algorithm,
+            hash_profile_id=item.hash_profile_id,
+            hash_profile_version=item.hash_profile_version,
+        )
+        partitions[key].append(index)
     return partitions
 
 
 def _build_buckets(
     *,
-    decoded: list[tuple[int, int]],
+    decoded: list[DecodedDigest],
     indices: list[int],
 ) -> dict[int, list[int]]:
     """Bucket partition indices by decoded hash value.
 
     Args:
-        decoded: Decoded ``(value, bit_length)`` pairs aligned with the inputs.
+        decoded: Decoded digests aligned with the inputs.
         indices: Global indices belonging to the partition.
 
     Returns:
@@ -320,8 +392,7 @@ def _build_buckets(
     """
     buckets: dict[int, list[int]] = defaultdict(list)
     for index in indices:
-        value, _bits = decoded[index]
-        buckets[value].append(index)
+        buckets[decoded[index].value].append(index)
     return buckets
 
 

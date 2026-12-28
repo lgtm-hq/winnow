@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import random
-from itertools import combinations
+from itertools import combinations, permutations
 from pathlib import Path
 
 import pytest
@@ -17,10 +17,14 @@ from winnow.dedup.finder import (
     find_duplicates,
 )
 from winnow.exceptions import DuplicateError, HashError
-from winnow.hash import PerceptualHash
+from winnow.hash import PerceptualHash, decode_digest
 from winnow.models.config import WinnowConfig
+from winnow.models.duplicates import DuplicateGroup
 from winnow.models.enums import HashAlgorithm
 from winnow.models.media import MediaType
+
+_ONES = "f" * 16
+_NEAR_ONES = "f" * 15 + "e"
 
 
 def _image(path: str, perceptual_hash: str) -> HashedFile:
@@ -197,6 +201,14 @@ def test_from_config_defaults_without_config() -> None:
     assert_that(finder.threshold).is_equal_to(DEFAULT_HASH_DISTANCE_THRESHOLD)
 
 
+def test_library_and_config_default_thresholds_agree() -> None:
+    """A bare finder and a default-configured finder group files alike."""
+    configured = DuplicateFinder.from_config(WinnowConfig())
+
+    assert_that(configured.threshold).is_equal_to(8)
+    assert_that(DuplicateFinder().threshold).is_equal_to(configured.threshold)
+
+
 def test_duplicate_path_input_is_rejected() -> None:
     """Providing the same path twice raises a duplicate error."""
     with pytest.raises(DuplicateError, match="duplicate path"):
@@ -215,8 +227,20 @@ def test_invalid_hash_reports_offending_path() -> None:
     assert_that(error.value.__cause__).is_instance_of(HashError)
 
 
-def test_serialized_hashes_group_like_bare_digests() -> None:
-    """``PerceptualHash.serialize()`` strings group identical files together."""
+def _grouped_names(groups: list[DuplicateGroup]) -> list[list[str]]:
+    """Reduce groups to sorted lists of member file names.
+
+    Args:
+        groups: Duplicate groups returned by the finder.
+
+    Returns:
+        One sorted name list per group, itself sorted.
+    """
+    return sorted(sorted(path.name for path in group.files) for group in groups)
+
+
+def test_serialized_hashes_do_not_group_with_bare_digests() -> None:
+    """``serialize()`` strings group together; an equal bare digest stays out."""
     digest = "8000000000000000"
     serialized = PerceptualHash(
         algorithm=HashAlgorithm.PHASH,
@@ -226,19 +250,245 @@ def test_serialized_hashes_group_like_bare_digests() -> None:
 
     groups = find_duplicates(
         [
-            _image("/a.jpg", serialized),
-            _image("/b.jpg", serialized),
-            _image("/c.jpg", digest),
+            _image("a", serialized),
+            _image("b", serialized),
+            _image("c", digest),
         ],
         threshold=0,
     )
 
-    assert_that(groups).is_length(1)
-    assert_that(groups[0].files).contains_only(
-        Path("/a.jpg"),
-        Path("/b.jpg"),
-        Path("/c.jpg"),
+    assert_that(_grouped_names(groups)).is_equal_to([["a", "b"]])
+
+
+@pytest.mark.parametrize("threshold", [0, 2, 64])
+@pytest.mark.parametrize("order", list(permutations(range(3))))
+def test_bare_digest_does_not_bridge_algorithms(
+    order: tuple[int, ...],
+    threshold: int,
+) -> None:
+    """An equal bare digest joins neither named algorithm, in any input order."""
+    files = [
+        _image("a", f"ahash:8:{_ONES}"),
+        _image("b", _ONES),
+        _image("c", f"phash:8:{_ONES}"),
+    ]
+
+    groups = find_duplicates(
+        [files[index] for index in order],
+        threshold=threshold,
     )
+
+    assert_that(groups).is_empty()
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["forward", "reversed"])
+@pytest.mark.parametrize(
+    ("right", "threshold"),
+    [
+        (f"phash:8:{_ONES}", 0),
+        (f"phash:8:{_ONES}", 2),
+        (f"phash:8:{_NEAR_ONES}", 2),
+        (f"dhash:8:{_ONES}", 0),
+        (f"whash:8:{_ONES}", 0),
+    ],
+    ids=["equal", "equal_near", "near", "dhash", "whash"],
+)
+def test_different_algorithms_do_not_group(
+    right: str,
+    threshold: int,
+    reverse: bool,
+) -> None:
+    """Digests naming different algorithms are skipped, not grouped or raised."""
+    files = [_image("a", f"ahash:8:{_ONES}"), _image("b", right)]
+    if reverse:
+        files.reverse()
+
+    assert_that(find_duplicates(files, threshold=threshold)).is_empty()
+
+
+@pytest.mark.parametrize("order", list(permutations(range(4))))
+def test_stray_algorithm_leaves_valid_group_intact(order: tuple[int, ...]) -> None:
+    """Same-algorithm files still group when another algorithm is mixed in."""
+    files = [
+        _image("a", f"phash:8:{_ONES}"),
+        _image("b", f"phash:8:{_NEAR_ONES}"),
+        _image("c", f"ahash:8:{_ONES}"),
+        _image("d", _ONES),
+    ]
+
+    groups = find_duplicates([files[index] for index in order], threshold=1)
+
+    assert_that(_grouped_names(groups)).is_equal_to([["a", "b"]])
+    assert_that(groups[0].pairs).is_length(1)
+    assert_that(groups[0].pairs[0].similarity).is_close_to(1.0 - 1.0 / 64.0, 1e-9)
+
+
+def test_each_algorithm_forms_its_own_group() -> None:
+    """Equal digests split into one group per algorithm, bare digests included."""
+    groups = find_duplicates(
+        [
+            _image(f"{prefix}{number}", f"{serialized}{_ONES}")
+            for number in (1, 2)
+            for prefix, serialized in (("a", "ahash:8:"), ("b", ""), ("p", "phash:8:"))
+        ],
+        threshold=0,
+    )
+
+    assert_that(_grouped_names(groups)).is_equal_to(
+        [["a1", "a2"], ["b1", "b2"], ["p1", "p2"]],
+    )
+
+
+@pytest.mark.parametrize(
+    ("algorithm", "expected"),
+    [
+        (None, [["b", "c"]]),
+        (HashAlgorithm.AHASH, [["a", "b", "c"]]),
+        (HashAlgorithm.PHASH, [["b", "c", "p"]]),
+        (HashAlgorithm.DHASH, [["b", "c"]]),
+    ],
+    ids=["undeclared", "ahash", "phash", "dhash"],
+)
+@pytest.mark.parametrize("order", list(permutations(range(4))))
+def test_assume_algorithm_places_bare_digests(
+    order: tuple[int, ...],
+    algorithm: HashAlgorithm | None,
+    expected: list[list[str]],
+) -> None:
+    """A declared algorithm lets bare digests join that algorithm only."""
+    files = [
+        _image("a", f"ahash:8:{_ONES}"),
+        _image("b", _ONES),
+        _image("c", f"0x{_ONES}"),
+        _image("p", f"phash:8:{_ONES}"),
+    ]
+
+    groups = DuplicateFinder(threshold=0).find(
+        [files[index] for index in order],
+        assume_algorithm=algorithm,
+    )
+
+    assert_that(_grouped_names(groups)).is_equal_to(expected)
+
+
+def test_find_duplicates_forwards_assume_algorithm() -> None:
+    """The one-off helper accepts the same declaration as the finder."""
+    groups = find_duplicates(
+        [_image("a", f"phash:8:{_ONES}"), _image("b", _ONES)],
+        threshold=0,
+        assume_algorithm=HashAlgorithm.PHASH,
+    )
+
+    assert_that(_grouped_names(groups)).is_equal_to([["a", "b"]])
+
+
+def test_assume_algorithm_accepts_the_name_of_a_decoded_digest() -> None:
+    """The plain name in ``DecodedDigest.algorithm`` works like the enum member."""
+    name = decode_digest(f"phash:8:{_ONES}").algorithm
+
+    groups = find_duplicates(
+        [_image("a", f"phash:8:{_ONES}"), _image("b", _ONES)],
+        assume_algorithm=name,
+    )
+
+    assert_that(_grouped_names(groups)).is_equal_to([["a", "b"]])
+
+
+@pytest.mark.parametrize(
+    "algorithm",
+    [HashAlgorithm.MD5, HashAlgorithm.SHA256, "unknown"],
+)
+def test_assume_algorithm_rejects_other_algorithms(
+    algorithm: HashAlgorithm | str,
+) -> None:
+    """Only a perceptual hash algorithm can describe a perceptual digest."""
+    with pytest.raises(DuplicateError, match="not a perceptual hash algorithm"):
+        find_duplicates([_image("a", _ONES)], assume_algorithm=algorithm)
+
+
+@pytest.mark.parametrize("media_type", [MediaType.IMAGE, MediaType.VIDEO])
+@pytest.mark.parametrize(
+    ("bridge", "other"),
+    [
+        ((None, None), ("orientation", 2)),
+        (("orientation", 2), (None, None)),
+        (("frames-1fps", 1), ("frames-5fps", 1)),
+    ],
+    ids=["legacy_bridge", "legacy_end", "sampling"],
+)
+@pytest.mark.parametrize("order", list(permutations(range(3))))
+def test_different_hash_profiles_do_not_bridge(
+    order: tuple[int, ...],
+    bridge: tuple[str | None, int | None],
+    other: tuple[str | None, int | None],
+    media_type: MediaType,
+) -> None:
+    """Equal digests of one algorithm stay apart across three hash profiles."""
+    profiles = [("orientation", 1), bridge, other]
+    files = [
+        HashedFile(
+            path=Path(name),
+            perceptual_hash=f"phash:8:{_ONES}",
+            media_type=media_type,
+            hash_profile_id=profile_id,
+            hash_profile_version=profile_version,
+        )
+        for name, (profile_id, profile_version) in zip("abc", profiles, strict=True)
+    ]
+
+    groups = find_duplicates([files[index] for index in order], threshold=2)
+
+    assert_that(groups).is_empty()
+
+
+def test_assume_algorithm_does_not_declare_a_profile() -> None:
+    """A bare legacy digest joins legacy rows only, never a declared profile."""
+    declared = HashedFile(
+        path=Path("declared"),
+        perceptual_hash=f"phash:8:{_ONES}",
+        media_type=MediaType.IMAGE,
+        hash_profile_id="orientation",
+        hash_profile_version=1,
+    )
+
+    groups = find_duplicates(
+        [declared, _image("legacy", f"phash:8:{_ONES}"), _image("bare", _ONES)],
+        threshold=0,
+        assume_algorithm=HashAlgorithm.PHASH,
+    )
+
+    assert_that(_grouped_names(groups)).is_equal_to([["bare", "legacy"]])
+
+
+@pytest.mark.parametrize("media_type", [MediaType.IMAGE, MediaType.VIDEO])
+def test_same_algorithm_width_and_profile_group(media_type: MediaType) -> None:
+    """Files that agree on the whole comparison key keep their near match."""
+    groups = find_duplicates(
+        [
+            HashedFile(
+                path=Path(name),
+                perceptual_hash=f"phash:8:{digest}",
+                media_type=media_type,
+                hash_profile_id="orientation",
+                hash_profile_version=1,
+            )
+            for name, digest in (("a", _ONES), ("b", _NEAR_ONES))
+        ],
+        threshold=1,
+    )
+
+    assert_that(_grouped_names(groups)).is_equal_to([["a", "b"]])
+    assert_that(groups[0].media_type).is_equal_to(media_type)
+
+
+def test_same_algorithm_with_different_widths_does_not_group() -> None:
+    """One algorithm at two hash sizes is never compared."""
+    groups = find_duplicates(
+        [_image("a", "phash:8:" + "0" * 16), _image("b", "phash:16:" + "0" * 64)],
+        threshold=64,
+    )
+
+    assert_that(groups).is_empty()
 
 
 def test_negative_threshold_is_rejected() -> None:
