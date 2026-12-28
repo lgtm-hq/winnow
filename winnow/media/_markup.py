@@ -183,4 +183,46 @@ def element_named(data: bytes, position: int, name: bytes) -> bool:
     return follow in {b">", b"/"} or (bool(follow) and follow[0] in _WHITESPACE)
 
 
-__all__ = ["element_named", "skip_c_space", "skip_space", "skip_xml_prolog"]
+def attribute_value(data: bytes, position: int, name: bytes) -> bytes | None:
+    """Return an attribute's value from the start tag open at ``position``.
+
+    W3C XML 1.0, 3.1: values are quoted and may hold ``>``; whitespace may
+    surround the ``=``. The scan skips values whole, moving forward only.
+
+    Args:
+        data: Bytes to scan.
+        position: Any position after the tag's name and before its
+            attributes.
+        name: Attribute name, prefix included.
+
+    Returns:
+        The value as written, empty when the tag ends without the
+        attribute, or ``None`` when ``data`` ends first.
+    """
+    while True:
+        index = position
+        while index < len(data) and data[index] not in _VALUE_OR_TAG_END:
+            index += 1
+        if index == len(data):
+            return None
+        if data[index] == _TAG_END:
+            return b""
+        end = data.find(data[index : index + 1], index + 1)
+        if end < 0:
+            return None
+        before, equals, _ = data[position:index].rpartition(b"=")
+        if equals and before.split()[-1:] == [name]:
+            return data[index + 1 : end]
+        position = end + 1
+
+
+_VALUE_OR_TAG_END: Final[frozenset[int]] = _QUOTES | {_TAG_END}
+
+
+__all__ = [
+    "attribute_value",
+    "element_named",
+    "skip_c_space",
+    "skip_space",
+    "skip_xml_prolog",
+]
