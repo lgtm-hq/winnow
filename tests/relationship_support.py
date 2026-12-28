@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-import fcntl
+import sqlite3
 import tempfile
 from collections.abc import Sequence
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -82,8 +83,10 @@ def shared_cases(shared: Path) -> GeneratedCases:
     capabilities = Capabilities.detect()
     ready = shared / "ready"
     shared.mkdir(mode=0o700, exist_ok=True)
-    with (shared / "lock").open("w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    # SQLite is used for its file lock only, which works on every system.
+    lock = sqlite3.connect(shared / "lock", timeout=300, isolation_level=None)
+    with closing(lock):
+        lock.execute("BEGIN EXCLUSIVE")
         if not ready.exists():
             building = Path(tempfile.mkdtemp(dir=shared))
             generate_relationship_cases(building, capabilities=capabilities)
