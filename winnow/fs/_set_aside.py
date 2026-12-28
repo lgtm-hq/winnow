@@ -15,12 +15,15 @@ Some gaps remain:
   onto the private name right between the two is deleted.
 - An entry that a program other than this batch has moved, alone or with its folder, is
   not looked for. A commit names it if its folder is no longer where it should be.
+- A file that another program makes under a private name it has emptied, and that
+  gets the number of the removed entry, passes for that entry.
 - A volume that gives an entry another number while the batch runs makes the commit keep
   and name that entry.
 """
 
 from __future__ import annotations
 
+import stat
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -72,7 +75,9 @@ class SetAsideEntries:
         Args:
             path: Present path of the entry. Only a folder can hold what was set aside.
         """
-        if self._records and path.is_dir() and not path.is_symlink():
+        # Not ``is_dir``: that follows a link, and may raise on what it finds there.
+        identity = entry_identity(path)
+        if self._records and identity is not None and identity[2] == stat.S_IFDIR:
             self._note_place(path)
 
     def leave_out(self, folder: str, names: Iterable[str]) -> set[str]:

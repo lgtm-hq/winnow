@@ -270,6 +270,25 @@ def test_file_that_took_the_place_of_a_hidden_file_is_kept(
     assert_that(str(caught.value.context.details["errors"])).contains(str(hidden))
 
 
+def test_link_to_an_unreadable_place_can_replace_another(tmp_path: Path) -> None:
+    """Where a moved link leads does not matter, not even when it cannot be read."""
+    source, destination, closed = tmp_path / "a", tmp_path / "b", tmp_path / "b" / "f"
+    source.mkdir()
+    closed.mkdir(parents=True)
+    (source / "link").symlink_to("f/x")
+    (destination / "link").symlink_to("elsewhere")
+    closed.chmod(0)
+
+    try:
+        with FileSystemTransaction() as txn:
+            txn.move(source / "link", destination / "link")
+    finally:
+        closed.chmod(0o700)
+
+    assert_that(set_aside_files(tmp_path)).is_empty()
+    assert_that(os.readlink(destination / "link")).is_equal_to("f/x")
+
+
 def test_commit_says_when_another_program_moved_the_folder(root: Path) -> None:
     """A hidden file that is out of reach is named, not passed over."""
     transaction = FileSystemTransaction(backup=False)
