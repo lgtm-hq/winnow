@@ -97,6 +97,10 @@ def normalize_orientation(image: Image.Image) -> NormalizedImage:
     logged as a warning and the pixels are kept as stored. Samples are only moved,
     never resampled or converted.
 
+    The EXIF used is the one the image was opened with (``image.info``). A change made
+    to ``image.getexif()`` in memory is not seen until the image is saved and opened
+    again.
+
     Args:
         image: Pillow image, with its file still open if it is not loaded yet. The
             image and its file are left unchanged.
