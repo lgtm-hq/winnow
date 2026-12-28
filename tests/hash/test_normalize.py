@@ -41,8 +41,9 @@ def _mean_error(first: Image.Image, second: Image.Image) -> float:
     assert_that(first.size).is_equal_to(second.size)
     difference = ImageChops.difference(first.convert("RGB"), second.convert("RGB"))
     histogram = difference.histogram()
-    total: int = sum(count * (index % 256) for index, count in enumerate(histogram))
-    return total / (first.width * first.height * 3)
+    total = sum(count * (index % 256) for index, count in enumerate(histogram))
+    mean: float = total / (first.width * first.height * 3)
+    return mean
 
 
 def _open_normalized(path: Path) -> tuple[Image.Image, OrientationStatus]:
