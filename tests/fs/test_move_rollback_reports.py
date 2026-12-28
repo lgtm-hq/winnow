@@ -9,6 +9,7 @@ import unicodedata
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import FrameType
+from typing import Any
 
 import pytest
 from assertpy import assert_that
@@ -239,9 +240,14 @@ def test_companions_made_while_returning_a_backup_are_not_a_change(
     split_devices(monkeypatch)
     publish = recovery_module._publish_exclusive
 
-    def publish_with_companion(*, staged: Path, target: Path) -> None:
+    def publish_with_companion(
+        *,
+        staged: Path,
+        target: Path,
+        **options: Any,
+    ) -> None:
         """Publish an entry, then add companions as the system would."""
-        publish(staged=staged, target=target)
+        publish(staged=staged, target=target, **options)
         if target.suffix == ".bak":
             for path in (target, target.parent):
                 path.with_name(f"._{path.name}").write_bytes(APPLE_DOUBLE)
@@ -397,8 +403,8 @@ def test_copy_that_still_holds_a_backup_is_named_and_kept(
         assert_that(os.path.lexists(path)).described_as(str(path)).is_true()
 
 
-def _undo_calls(root: Path, *, kind: str, steps: int) -> int:
-    """Return how many function calls the undo of a number of moves makes."""
+def _undo_calls(root: Path, *, operation: str, kind: str, steps: int) -> int:
+    """Return how many function calls the undo of a number of steps makes."""
     pairs = [
         (root / "in" / str(index), root / "lib" / str(index)) for index in range(steps)
     ]
@@ -406,8 +412,9 @@ def _undo_calls(root: Path, *, kind: str, steps: int) -> int:
         for path in (source, destination):
             path.parent.mkdir(parents=True, exist_ok=True)
         if kind == "folders":
-            source.mkdir()
-            (source / "p").write_bytes(ORIGINAL)
+            made = destination if operation == "delete" else source
+            made.mkdir()
+            (made / "p").write_bytes(ORIGINAL)
         else:
             source.write_bytes(ORIGINAL)
             destination.write_bytes(LATE)
@@ -421,11 +428,15 @@ def _undo_calls(root: Path, *, kind: str, steps: int) -> int:
     transaction = FileSystemTransaction(backup=True)
     with transaction as txn:
         for source, destination in pairs:
-            txn.move(source, destination)
-            if kind == "folders":
+            if operation == "delete":
+                txn.delete(destination)
+            else:
+                getattr(txn, operation)(source, destination)
+            if kind == "folders" and operation != "delete":
                 txn.delete(destination / "p")
             if kind == "conflicts":
-                source.write_bytes(NEW_SOURCE)
+                contested = source if operation == "move" else destination
+                contested.write_bytes(NEW_SOURCE)
         previous = sys.getprofile()
         sys.setprofile(count_call)
         try:
@@ -436,11 +447,16 @@ def _undo_calls(root: Path, *, kind: str, steps: int) -> int:
     return calls
 
 
+@pytest.mark.parametrize("operation", ["move", "copy", "delete"])
 @pytest.mark.parametrize("kind", ["files", "folders", "conflicts"])
-def test_undo_work_grows_in_line_with_the_steps(tmp_path: Path, kind: str) -> None:
+def test_undo_work_grows_in_line_with_the_steps(
+    tmp_path: Path,
+    operation: str,
+    kind: str,
+) -> None:
     """Four times the steps take about four times the calls, not sixteen."""
-    few = _undo_calls(tmp_path / "few", kind=kind, steps=10)
-    many = _undo_calls(tmp_path / "many", kind=kind, steps=40)
+    few = _undo_calls(tmp_path / "few", operation=operation, kind=kind, steps=10)
+    many = _undo_calls(tmp_path / "many", operation=operation, kind=kind, steps=40)
 
     assert_that(many / few).is_less_than(4.5)
 
@@ -561,8 +577,10 @@ def test_aborted_folder_move_finds_a_backup_listed_in_another_unicode_form(
         transaction.move(source, destination)
         log = transaction.delete(destination / name)
         ledger.logs.extend(transaction.logs)
+        (backup,) = log.backups
+        ledger.record_backup(backup)
 
-        found = ledger.backups_in(destination)
+        (found,) = ledger.backups_in(destination)
 
-    assert_that(list(found)).is_equal_to(list(log.backups))
-    assert_that(found).is_length(1)
+    assert_that(found.name).is_not_equal_to(backup.name)
+    assert_that(found.samefile(backup)).is_true()

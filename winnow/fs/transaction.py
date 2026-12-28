@@ -19,10 +19,8 @@ from typing import Literal, Self
 
 from winnow.exceptions import WinnowError
 from winnow.fs import _cleanup, _path_ops
-from winnow.fs._compare import entry_present
 from winnow.fs._ledger import RecoveryLedger
 from winnow.fs._operation import AppliedOperation
-from winnow.fs._recovery import RecoveryReport
 from winnow.fs.backup_options import BackupOptions, coerce_backup_options
 from winnow.fs.errors import (
     FileSystemOperationError,
@@ -40,7 +38,7 @@ _LOGGER = logging.getLogger(__name__)
 copy_path = _path_ops.copy_path
 _cleanup_path = _cleanup.cleanup_path
 _commit_tombstones = _cleanup.commit_tombstones
-_missing_directories = _cleanup.missing_directories
+_missing_directories = _path_ops.missing_directories
 _restore_tombstone = _cleanup.restore_tombstone
 _run_cleanups = _cleanup.run_cleanups
 
@@ -159,6 +157,7 @@ class FileSystemTransaction:
                 source=Path(source),
                 destination=Path(destination),
                 backup_options=self._backup_options,
+                ledger=self._ledger,
             ),
         )
 
@@ -182,6 +181,7 @@ class FileSystemTransaction:
             lambda: _delete.apply_delete(
                 path=Path(path),
                 backup_options=self._backup_options,
+                ledger=self._ledger,
             ),
         )
 
@@ -241,6 +241,7 @@ class FileSystemTransaction:
                 source=Path(source),
                 destination=Path(destination),
                 backup_options=self._backup_options,
+                ledger=self._ledger,
             ),
         )
 
@@ -279,7 +280,8 @@ class FileSystemTransaction:
 
         A step that cannot restore prior state without losing data leaves that
         data on disk and reports where. Its log keeps its status and lists the
-        paths, and earlier steps that would remove them are skipped.
+        paths, and earlier steps that would remove them are skipped. A log no
+        longer names a backup that went away with a folder the rollback removed.
 
         Returns:
             Rollback errors encountered while attempting to restore prior state.
@@ -294,15 +296,15 @@ class FileSystemTransaction:
                 errors.append(step)
                 continue
             try:
-                self._require_undoable(step)
                 step.rollback(self._ledger)
             except (OSError, shutil.Error, WinnowError) as error:
                 step.log.retained_paths = self._ledger.retain(
-                    *_paths_left_behind(step, error),
+                    *_paths_left_behind(step.log, error),
                 )
                 errors.append(error)
             else:
                 step.log.status = OperationStatus.ROLLED_BACK
+        self._ledger.drop_vanished_backups()
         self._steps.clear()
         self._closed = True
         self._active = False
@@ -349,31 +351,6 @@ class FileSystemTransaction:
         self._steps.append(applied)
         return applied.log
 
-    def _require_undoable(self, applied: AppliedOperation) -> None:
-        """Refuse a rollback step that would lose data or restore nothing.
-
-        Args:
-            applied: Applied operation about to be rolled back.
-
-        Raises:
-            FileSystemRecoveryError: When a path the step clears overlaps a
-                retained path, or when content it staged is no longer there.
-        """
-        report = RecoveryReport(ledger=self._ledger)
-        report.watch(*applied.clears, *applied.staged, *applied.log.backups)
-        for path in applied.clears:
-            if self._ledger.holds(path):
-                report.add(f"kept {path} because it holds retained data", path)
-        for path in applied.staged:
-            if not entry_present(path):
-                report.add(f"staged content is missing: {path}")
-        if report.problems:
-            raise report.to_error(
-                "skipped a rollback step to keep retained data",
-                operation=f"fs.{applied.log.operation.value}.rollback",
-                file_path=applied.clears[0],
-            )
-
     def _require_active(self) -> None:
         """Ensure the transaction is active before mutating the filesystem.
 
@@ -388,19 +365,20 @@ class FileSystemTransaction:
             )
 
 
-def _paths_left_behind(applied: AppliedOperation, error: Exception) -> list[Path]:
+def _paths_left_behind(log: OperationLog, error: Exception) -> list[Path]:
     """Return every path that may hold data after a rollback step failed.
 
     Args:
-        applied: Applied operation whose rollback failed.
+        log: Log of the step whose rollback failed.
         error: Failure raised by the rollback.
 
     Returns:
-        Paths the error names, or else every path the step works on.
+        Paths the error names, or else every path the log names.
     """
     if isinstance(error, FileSystemRecoveryError):
         return list(error.retained_paths)
-    return [*applied.clears, *applied.staged, *applied.log.backups]
+    paths = (log.source, log.destination, *log.created_paths, *log.backups)
+    return [path for path in paths if path is not None]
 
 
 def atomic_copy(

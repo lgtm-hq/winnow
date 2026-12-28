@@ -9,21 +9,46 @@ path that was once named is still there when the rollback ends, whatever it hold
 from __future__ import annotations
 
 import os
+import stat
 import unicodedata
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath
 
 from winnow.fs._compare import (
+    EntryRecord,
     Identity,
+    Level,
+    Snapshot,
+    entry_folder,
     entry_identity,
     entry_lineage,
     entry_present,
+    is_empty_file,
     locate_entry,
+    matches_snapshot,
+    take_snapshot,
 )
 from winnow.fs.operation_log import OperationLog
 
 _Marks = set[Path | Identity]
+
+
+@dataclass(frozen=True, slots=True)
+class _BackupRecord:
+    """What a step wrote as a backup.
+
+    Attributes:
+        folder: Identity of the folder the backup is in. Together with the unique
+            name it tells the backup from a copy of it that lies elsewhere.
+        snapshot: Description of the backup and everything beneath it.
+        identities: Identity of each entry of the backup. Empty files are left out,
+            because a volume may number them anew.
+    """
+
+    folder: Identity | None
+    snapshot: Snapshot | None
+    identities: dict[PurePath, Identity | None]
 
 
 @dataclass(slots=True)
@@ -38,10 +63,17 @@ class RecoveryLedger:
             complete before the first question about them.
         retained: Paths named by a step that could not restore prior state, as
             keys in the order they were named.
+        stand_ins: Identity of a staged copy by the identity of the file it was
+            restored for. Earlier steps recorded that file, not the copy.
+        remade: Identity of each folder that the rollback made again, because
+            nothing was left where an entry had to return to.
     """
 
     logs: list[OperationLog] = field(default_factory=list)
     retained: dict[Path, None] = field(default_factory=dict)
+    stand_ins: dict[Identity, Identity] = field(default_factory=dict)
+    remade: set[Identity | None] = field(default_factory=set)
+    _backup_records: dict[str, _BackupRecord] = field(default_factory=dict)
     _retained_marks: _Marks = field(default_factory=set)
     _enclosing_marks: _Marks = field(default_factory=set)
     _logs_by_backup_name: dict[str, OperationLog] | None = None
@@ -86,7 +118,114 @@ class RecoveryLedger:
             and self._retained_marks.isdisjoint(_marks(lineage))
         )
 
-    def backups_in(self, root: Path) -> dict[Path, PurePath]:
+    def is_folder(self, path: Path, folder: Level) -> bool:
+        """Return whether a path still lies in the folder a step worked in.
+
+        Args:
+            path: Path of an entry, present or not.
+            folder: Result of :func:`entry_folder` when the step was applied.
+
+        Returns:
+            Whether it is that folder, or the one the rollback made in its place.
+        """
+        location, identity = entry_folder(path)
+        return location == folder[0] and (
+            identity == folder[1] or identity in self.remade
+        )
+
+    def recognizes(self, path: Path, record: EntryRecord) -> bool:
+        """Return whether a path still leads to the entry a step recorded.
+
+        The folder has to be the one the step worked in, or a link that took its
+        place would lead to a file of the same name elsewhere. This says nothing
+        about what was written to the entry since.
+
+        Args:
+            path: Recorded path, or a private name in the same folder.
+            record: Evidence taken when the step was applied.
+
+        Returns:
+            Whether it is that entry, or the staged copy restored for it.
+        """
+        if not self.is_folder(path, record.folder):
+            return False
+        if record.renumbered:
+            # Its number says nothing on this volume, and it holds no bytes.
+            try:
+                info = path.lstat()
+            except OSError:
+                return False
+            return stat.S_ISREG(info.st_mode) and info.st_size == 0
+        return self.is_same(path, record.identity)
+
+    def is_same(self, path: Path, expected: Identity | None) -> bool:
+        """Return whether an entry has a recorded identity, in whatever folder.
+
+        Args:
+            path: Path of the entry.
+            expected: Identity the entry had when a step was applied.
+
+        Returns:
+            Whether it is that entry, or the staged copy restored for it.
+        """
+        current, seen = entry_identity(path), set[Identity]()
+        while expected is not None and expected not in seen:
+            if expected == current:
+                return True
+            seen.add(expected)
+            expected = self.stand_ins.get(expected)
+        return False
+
+    def record_backup(self, backup: Path) -> None:
+        """Record a backup that a step has just made, or put in another folder.
+
+        Args:
+            backup: Path of the backup.
+        """
+        snapshot = take_snapshot(backup)
+        self._backup_records[_lookup_name(backup.name)] = _BackupRecord(
+            folder=entry_identity(backup.parent),
+            snapshot=snapshot,
+            identities={
+                inner: entry_identity(backup / inner)
+                for inner, detail in (snapshot or {}).items()
+                if not is_empty_file(detail)
+            },
+        )
+
+    def unchanged_backups(
+        self,
+        root: Path,
+        entries: Iterable[PurePath],
+    ) -> Iterator[PurePath]:
+        """Pick what steps wrote as backups and nobody has changed since.
+
+        Args:
+            root: Directory that holds the entries.
+            entries: Paths relative to ``root``.
+
+        Yields:
+            Each entry that is an unchanged backup, with all that is in it.
+        """
+        for relative in entries:
+            path = root / relative
+            record = self._backup_record(path)
+            if (
+                record is not None
+                and matches_snapshot(path, record.snapshot)
+                and all(
+                    self.is_same(path / inner, identity)
+                    for inner, identity in record.identities.items()
+                )
+            ):
+                yield relative
+
+    def drop_vanished_backups(self) -> None:
+        """Stop logging backups that went away with a folder a step had made."""
+        for log in self.logs:
+            log.backups = tuple(path for path in log.backups if entry_present(path))
+
+    def backups_in(self, root: Path) -> list[Path]:
         """Return this transaction's backups stored beneath a directory.
 
         Backup names are unique, so the directory is searched for known names
@@ -96,49 +235,55 @@ class RecoveryLedger:
             root: Directory a later step may have written backups into.
 
         Returns:
-            Path of each backup relative to ``root``, by its logged path.
+            Where each of them is now.
         """
-        found: dict[Path, PurePath] = {}
-        logs = self._backup_index()
-        if not logs or root.is_symlink() or not root.is_dir():
-            return found
-        for folder, folders, files in os.walk(root):
-            for name in (*folders, *files):
-                log = logs.get(_plain_name(name))
-                if log is None:
-                    continue
-                path = Path(folder, name)
-                identity = entry_identity(path)
-                for backup in log.backups:
-                    if identity is not None and identity == entry_identity(backup):
-                        found[backup] = path.relative_to(root)
-        return found
+        if not self._backup_index() or root.is_symlink() or not root.is_dir():
+            return []
+        return [
+            Path(folder, name)
+            for folder, folders, files in os.walk(root)
+            for name in (*folders, *files)
+            if self._backup_record(Path(folder, name)) is not None
+        ]
 
-    def relocate_backups(self, backups: Mapping[Path, PurePath], root: Path) -> None:
-        """Log the new place of backups that moved along with their directory.
+    def relocate_backups(self, root: Path) -> None:
+        """Log where backups are that moved along with their directory.
 
         Args:
-            backups: Result of :meth:`backups_in` from before the move.
             root: Directory that holds the backups now.
         """
-        for backup, relative in backups.items():
-            log = self._backup_index()[_plain_name(backup.name)]
+        for path in self.backups_in(root):
+            name = _lookup_name(path.name)
+            log = self._backup_index()[name]
             log.backups = tuple(
-                root / relative if path == backup else path for path in log.backups
+                (
+                    path.with_name(backup.name)
+                    if _lookup_name(backup.name) == name
+                    else backup
+                )
+                for backup in log.backups
             )
+
+    def _backup_record(self, path: Path) -> _BackupRecord | None:
+        """Return the record of a logged backup if a path leads to that backup."""
+        name = _lookup_name(path.name)
+        record = self._backup_records.get(name)
+        if record is None or name not in self._backup_index():
+            return None
+        return record if entry_identity(path.parent) == record.folder else None
 
     def _backup_index(self) -> dict[str, OperationLog]:
         """Return the log of each backup by the name of the backup."""
         if self._logs_by_backup_name is None:
             self._logs_by_backup_name = {
-                _plain_name(backup.name): log
+                _lookup_name(backup.name): log
                 for log in self.logs
                 for backup in log.backups
             }
         return self._logs_by_backup_name
 
 
-def _plain_name(name: str) -> str:
+def _lookup_name(name: str) -> str:
     """Return a name in the one form used to look it up.
 
     A volume may list an accented name in another Unicode form than it was given.
@@ -146,6 +291,6 @@ def _plain_name(name: str) -> str:
     return unicodedata.normalize("NFC", name)
 
 
-def _marks(lineage: Iterable[tuple[Path, Identity | None]]) -> _Marks:
+def _marks(lineage: Iterable[Level]) -> _Marks:
     """Return the known locations and identities of some levels of a lineage."""
     return {mark for level in lineage for mark in level if mark is not None}

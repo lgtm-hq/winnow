@@ -8,8 +8,10 @@ for private helpers.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
+import stat
 from pathlib import Path
 from uuid import uuid4
 
@@ -35,12 +37,61 @@ def path_exists(path: Path) -> bool:
     return path.exists() or path.is_symlink()
 
 
+def missing_directories(path: Path) -> list[Path]:
+    """Return missing directories from highest parent to leaf.
+
+    Args:
+        path: Directory path whose missing ancestors should be collected.
+
+    Returns:
+        Missing directories ordered so they can be created top-down.
+    """
+    missing_paths: list[Path] = []
+    cursor = path
+    while not path_exists(cursor):
+        missing_paths.append(cursor)
+        parent = cursor.parent
+        if parent == cursor:
+            break
+        cursor = parent
+    missing_paths.reverse()
+    return missing_paths
+
+
 def remove_path(path: Path) -> None:
-    """Remove a file, directory, or symlink path."""
-    if path.is_dir() and not path.is_symlink():
-        shutil.rmtree(path)
+    """Remove a file, directory, or symlink path.
+
+    A copy of a read-only directory is read-only too, and has to be made writable
+    before anything in it can be removed. If that does not help, the directories
+    that are left get their modes back.
+    """
+    if not path.is_dir() or path.is_symlink():
+        path.unlink()
         return
-    path.unlink()
+    try:
+        shutil.rmtree(path)
+    except PermissionError:
+        modes: list[tuple[str, int]] = []
+
+        def unlock(folder: str) -> None:
+            """Open a folder to its owner, and note the mode it had."""
+            modes.append((folder, os.stat(folder).st_mode))
+            os.chmod(folder, stat.S_IRWXU)
+
+        try:
+            # Each folder is opened before the walk lists it.
+            unlock(str(path))
+            for folder, names, _ in os.walk(path):
+                for name in names:
+                    child = os.path.join(folder, name)
+                    if not os.path.islink(child):
+                        unlock(child)
+            shutil.rmtree(path)
+        except OSError:
+            for folder, mode in reversed(modes):
+                with contextlib.suppress(OSError):
+                    os.chmod(folder, stat.S_IMODE(mode))
+            raise
 
 
 def temporary_path(path: Path) -> Path:

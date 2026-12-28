@@ -13,7 +13,8 @@ from __future__ import annotations
 
 import os
 import stat
-from collections.abc import Iterable
+from collections.abc import Callable, Collection, Iterable
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePath
 
 _COMPARE_CHUNK_BYTES = 1024 * 1024
@@ -22,7 +23,43 @@ _COMPANION_MAGIC = b"\x00\x05\x16\x07"
 _ROOT = PurePath()
 
 Snapshot = dict[PurePath, str]
-Identity = tuple[int, int]
+Identity = tuple[int, int, int]
+Level = tuple[Path, Identity | None]
+# Picks, from entries beneath a root that were not expected there, those that are fine.
+Additions = Callable[[Path, Iterable[PurePath]], Iterable[PurePath]]
+
+
+@dataclass(frozen=True, slots=True)
+class EntryRecord:
+    """What a step put on disk, recorded so that its undo can recognize it.
+
+    Attributes:
+        folder: Location and identity of the folder the entry is in.
+        identity: Identity of the entry itself.
+        snapshot: Description of the entry and everything beneath it.
+        renumbered: Whether the entry is an empty file that got another identity
+            when the step renamed it, as on exFAT.
+    """
+
+    folder: Level
+    identity: Identity | None
+    snapshot: Snapshot | None
+    renumbered: bool = False
+
+    def published_at(self, path: Path) -> EntryRecord:
+        """Note what the rename to its public path did to the entry.
+
+        Args:
+            path: Path the entry was just renamed to.
+
+        Returns:
+            Evidence that also tells whether the identity outlives a rename.
+        """
+        empty = is_empty_file((self.snapshot or {}).get(_ROOT, ""))
+        return replace(
+            self,
+            renumbered=empty and entry_identity(path) != self.identity,
+        )
 
 
 def entry_present(path: Path) -> bool:
@@ -57,7 +94,10 @@ def locate_entry(path: Path) -> Path:
 
 
 def entry_identity(path: Path) -> Identity | None:
-    """Return the device and inode number of an entry.
+    """Return the device, inode number and type of an entry.
+
+    Linux may give the number of a removed entry to the next one that is made. With
+    the type, a file at least never passes for a folder or a link.
 
     Args:
         path: Path of the entry. The entry itself is not followed.
@@ -69,10 +109,39 @@ def entry_identity(path: Path) -> Identity | None:
         info = path.lstat()
     except OSError:
         return None
-    return info.st_dev, info.st_ino
+    return info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode)
 
 
-def entry_lineage(path: Path) -> list[tuple[Path, Identity | None]]:
+def entry_folder(path: Path) -> Level:
+    """Return where the folder of an entry really is and what it is.
+
+    Args:
+        path: Path of the entry. The entry itself is not followed.
+
+    Returns:
+        Location and identity of the folder with every symlink resolved.
+    """
+    folder = locate_entry(path).parent
+    return folder, entry_identity(folder)
+
+
+def record_entry(path: Path) -> EntryRecord:
+    """Record an entry that a step made, before or after it is published.
+
+    Args:
+        path: Path of the entry, or of its staged form in the same folder.
+
+    Returns:
+        Evidence that identifies the entry later.
+    """
+    return EntryRecord(
+        folder=entry_folder(path),
+        identity=entry_identity(path),
+        snapshot=take_snapshot(path),
+    )
+
+
+def entry_lineage(path: Path) -> list[Level]:
     """Return where an entry is and what it is, followed by its parents.
 
     Identities see through case-insensitive names, and resolved locations through
@@ -119,7 +188,17 @@ def same_entry(left: Path, right: Path) -> bool:
         return True
 
 
-def take_snapshot(path: Path, *, strict: bool = False) -> Snapshot | None:
+def is_empty_file(detail: str) -> bool:
+    """Return whether a snapshot describes an entry as an empty regular file."""
+    return detail.startswith(f"{stat.S_IFREG} 0 ")
+
+
+def take_snapshot(
+    path: Path,
+    *,
+    strict: bool = False,
+    known: Iterable[PurePath] = (),
+) -> Snapshot | None:
     """Describe an entry and everything beneath it without reading file bytes.
 
     The default covers kinds, names, raw symlink targets, and file sizes and
@@ -131,11 +210,16 @@ def take_snapshot(path: Path, *, strict: bool = False) -> Snapshot | None:
         path: File, directory, or symlink to describe.
         strict: Also cover inode numbers, change times, and directory times, to
             notice any write between two snapshots of an entry left in place.
+        known: Relative paths whose spelling is used for the same entries.
 
     Returns:
         Description of each entry by relative path, or ``None`` when the path
         itself cannot be inspected.
     """
+    spellings: dict[PurePath, set[str]] = {}
+    for entry in known:
+        if entry != _ROOT:
+            spellings.setdefault(entry.parent, set()).add(entry.name)
     snapshot: Snapshot = {}
     pending = [_ROOT]
     while pending:
@@ -151,6 +235,7 @@ def take_snapshot(path: Path, *, strict: bool = False) -> Snapshot | None:
                 return None
             detail, names = "uninspectable", []
         snapshot[relative] = detail
+        names = _spelled_as(spellings.get(relative, set()), names, path / relative)
         pending.extend(relative / name for name in names)
     return snapshot
 
@@ -159,20 +244,22 @@ def matches_snapshot(
     path: Path,
     expected: Snapshot | None,
     *,
-    additions: Iterable[PurePath] = (),
+    additions: Additions | None = None,
 ) -> bool:
     """Return whether an entry still is what a snapshot described.
 
     Args:
         path: Entry to check.
         expected: Earlier default snapshot of the entry.
-        additions: Relative paths that may have been added since.
+        additions: Picks the entries that may have been added since.
 
     Returns:
         Whether nothing but the additions and new companion files differs.
     """
-    current = take_snapshot(path)
-    if current is None or expected is None:
+    if expected is None:
+        return False
+    current = take_snapshot(path, known=expected)
+    if current is None:
         return False
     if any(current.get(relative) != detail for relative, detail in expected.items()):
         return False
@@ -183,14 +270,18 @@ def same_content(
     left: Path,
     right: Path,
     *,
-    additions: Iterable[PurePath] = (),
+    additions: Additions | None = None,
+    contained: bool = False,
 ) -> bool:
     """Return whether two entries are proven to hold the same bytes.
 
     Args:
         left: First file, directory, or symlink.
         right: Second file, directory, or symlink.
-        additions: Relative paths that only ``left`` may hold.
+        additions: Picks the entries that only ``left`` may hold.
+        contained: Accept anything that only ``right`` holds, because it is
+            enough to know that no file in ``left`` is unique. Attributes in
+            companion files are not compared, as on a volume that stores them.
 
     Returns:
         ``True`` only when kinds, names, raw symlink targets, and file bytes all
@@ -208,13 +299,19 @@ def same_content(
                 return False
             if kind == stat.S_IFDIR:
                 names, expected = set(os.listdir(first)), set(os.listdir(second))
-                if not all(_is_companion(second / name) for name in expected - names):
+                names = set(_spelled_as(expected, names, first))
+                expected = set(_spelled_as(names, expected, second))
+                if not contained and not all(
+                    _is_companion(second / name) for name in expected - names
+                ):
                     return False
                 pending.extend(relative / name for name in expected & names)
                 for name in names - expected:
                     extra = take_snapshot(first / name) or {_ROOT: ""}
                     added.update(relative / name / child for child in extra)
-            elif not _same_leaf(first, second, kind=kind):
+            elif not _same_leaf(first, second, kind=kind) and not (
+                contained and _is_companion(first) and _is_companion(second)
+            ):
                 return False
     except OSError:
         return False
@@ -223,14 +320,14 @@ def same_content(
 
 def _all_added(
     root: Path,
-    extra: Iterable[PurePath],
-    additions: Iterable[PurePath],
+    extra: Collection[PurePath],
+    additions: Additions | None,
 ) -> bool:
     """Return whether extra entries beneath a root are all accounted for.
 
     They may be additions, parents or contents of those, or companion files.
     """
-    allowed = set(additions)
+    allowed = set(additions(root, extra)) if additions is not None and extra else set()
     parents = {parent for addition in allowed for parent in addition.parents}
     return all(
         relative in allowed
@@ -239,6 +336,28 @@ def _all_added(
         or _is_companion(root / relative)
         for relative in extra
     )
+
+
+def _spelled_as(known: set[str], listed: Iterable[str], folder: Path) -> list[str]:
+    """Return listed names of a folder, in a known spelling where there is one.
+
+    A volume may list an entry in another case or accent form than it was given. It
+    finds the entry by both, so the volume is asked instead of comparing letters.
+    Each known name is given to one entry at most.
+    """
+    names = list(listed)
+    spellings: dict[Identity, list[str]] = {}
+    for name in known.difference(names):
+        identity = entry_identity(folder / name)
+        if identity is not None:
+            spellings.setdefault(identity, []).append(name)
+    if not spellings:
+        return names
+    for index, name in enumerate(names):
+        identity = None if name in known else entry_identity(folder / name)
+        if identity is not None and spellings.get(identity):
+            names[index] = spellings[identity].pop()
+    return names
 
 
 def _is_companion(path: Path) -> bool:

@@ -9,6 +9,7 @@ from collections.abc import Callable
 from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from assertpy import assert_that
@@ -942,9 +943,9 @@ def test_edit_after_the_comparison_keeps_the_copy(
     shutil.copy2(original, copy)
     written = copy if edited == "copy" else original
 
-    def compare_then_edit(left: Path, right: Path) -> bool:
+    def compare_then_edit(left: Path, right: Path, **options: Any) -> bool:
         """Compare, then write as a program with the file open would."""
-        result = same_content(left, right)
+        result = same_content(left, right, **options)
         info = written.stat()
         written.write_bytes(LATE[: len(ORIGINAL)].ljust(len(ORIGINAL)))
         os.utime(written, ns=(info.st_atime_ns, info.st_mtime_ns))
@@ -1050,14 +1051,14 @@ def test_staged_content_of_a_failed_undo_is_named_and_kept(
     replacement = tmp_path / "new.jpg"
     replacement.write_bytes(NEW_SOURCE)
     destination = album / "b.jpg"
-    working_replace = Path.replace
+    working_publish = recovery_module._publish_exclusive
     failures = count()
 
-    def refuse_restore(self: Path, target: str | Path) -> Path:
-        """Fail the first rename onto the destination."""
-        if Path(target) == destination and next(failures) == 0:
+    def refuse_restore(*, staged: Path, target: Path, **options: Any) -> None:
+        """Fail the first attempt to publish at the destination."""
+        if target == destination and next(failures) == 0:
             raise OSError(errno.EIO, "injected")
-        return working_replace(self, target)
+        working_publish(staged=staged, target=target, **options)
 
     transaction = FileSystemTransaction(backup=False)
     with pytest.raises(RuntimeError, match="abort"):
@@ -1065,7 +1066,11 @@ def test_staged_content_of_a_failed_undo_is_named_and_kept(
             txn.copy(template, album)
             txn.move(source, destination)
             overwritten = txn.copy(replacement, destination)
-            monkeypatch.setattr(Path, "replace", refuse_restore)
+            monkeypatch.setattr(
+                recovery_module,
+                "_publish_exclusive",
+                refuse_restore,
+            )
             raise RuntimeError("abort")
 
     assert_that(file_versions(tmp_path)).contains(ORIGINAL)

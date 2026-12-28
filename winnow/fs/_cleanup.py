@@ -13,7 +13,9 @@ import shutil
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 
+from winnow.fs._compare import entry_folder, locate_entry
 from winnow.fs._path_ops import path_exists, remove_path
+from winnow.fs._recovery import RecoveryReport, restore_entry
 from winnow.fs.errors import FileSystemOperationError
 
 CleanupStep = Callable[[], object]
@@ -96,27 +98,6 @@ def commit_tombstones(*tombstones: Path | None) -> None:
             remove_path(tombstone)
 
 
-def missing_directories(path: Path) -> list[Path]:
-    """Return missing directories from highest parent to leaf.
-
-    Args:
-        path: Directory path whose missing ancestors should be collected.
-
-    Returns:
-        Missing directories ordered so they can be created top-down.
-    """
-    missing_paths: list[Path] = []
-    cursor = path
-    while not path_exists(cursor):
-        missing_paths.append(cursor)
-        parent = cursor.parent
-        if parent == cursor:
-            break
-        cursor = parent
-    missing_paths.reverse()
-    return missing_paths
-
-
 def restore_tombstone(
     *,
     tombstone: Path,
@@ -124,36 +105,29 @@ def restore_tombstone(
 ) -> None:
     """Restore a tombstoned destination if the tombstone was created.
 
-    Every step is attempted even when an earlier one fails: secondary
-    failures are attached to the first failure via ``add_note`` and the first
-    failure is re-raised, so a partial restore never fails silently.
+    An entry that took the destination since is newer and stays. The tombstone
+    then stays as well, and the error says where.
 
     Args:
         tombstone: Staged tombstone path holding the prior destination.
         destination: Destination path to restore the tombstone to.
 
     Raises:
-        OSError: When clearing the destination or moving the tombstone back
-            fails. Secondary failures are attached as notes.
-        shutil.Error: When removing the stale destination tree fails.
+        OSError: When the destination is occupied or the tombstone cannot be
+            moved back.
     """
     if not path_exists(tombstone):
         return
-    errors: list[Exception] = []
-    if path_exists(destination):
-        try:
-            remove_path(destination)
-        except (OSError, shutil.Error) as cleanup_error:
-            errors.append(cleanup_error)
-    try:
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        tombstone.replace(destination)
-    except OSError as cleanup_error:
-        errors.append(cleanup_error)
-    if errors:
-        for secondary_error in errors[1:]:
-            errors[0].add_note(f"tombstone restore failed: {secondary_error}")
-        raise errors[0]
+    report = RecoveryReport()
+    restore_entry(
+        tombstone,
+        locate_entry(destination),
+        folder=entry_folder(destination),
+        report=report,
+    )
+    if report.problems:
+        kept = ", ".join(str(path) for path in report.retained)
+        raise OSError(f"{'; '.join(report.problems)} (data is kept at {kept})")
 
 
 def run_cleanups(

@@ -10,12 +10,13 @@ from winnow.fs._cleanup import (
     CleanupStep,
     cleanup_path,
     drop_empty_directories,
-    missing_directories,
     restore_tombstone,
     run_cleanups,
 )
+from winnow.fs._compare import locate_entry
 from winnow.fs._path_ops import (
     copy_path,
+    missing_directories,
     path_exists,
     remove_path,
     sync_path,
@@ -40,8 +41,8 @@ def create_backup(
             creates it, so a caller that fails later can remove it again.
 
     Returns:
-        Path to the backup, or ``None`` when backups are disabled or the source
-        path does not exist.
+        Path to the backup with parent links resolved, or ``None`` when backups
+        are disabled or the source path does not exist.
     """
     backup_options = options or BackupOptions()
     if not backup_options.enabled or not path_exists(path):
@@ -71,7 +72,8 @@ def create_backup(
         raise
     if is_new and created_directories is not None:
         created_directories.append(backup_directory)
-    return backup_path
+    # A step that is undone later may remove a link that this path goes through.
+    return locate_entry(backup_path)
 
 
 def restore_backup(

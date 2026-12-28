@@ -9,6 +9,7 @@ result type and the small validation helpers those modules share.
 
 from __future__ import annotations
 
+import errno
 import shutil
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -34,16 +35,11 @@ class AppliedOperation:
         rollback: Callable that restores the pre-operation state. It receives
             the ledger of paths the whole rollback has to keep.
         commit: Callable that discards staging artifacts after commit.
-        clears: Paths the rollback removes without asking the ledger itself. The
-            transaction asks for it, and skips the rollback if one is retained.
-        staged: Staging paths that hold prior content until the rollback runs.
     """
 
     log: OperationLog
     rollback: UndoStep
     commit: CommitStep
-    clears: tuple[Path, ...] = ()
-    staged: tuple[Path, ...] = ()
 
 
 def operation_error(
@@ -70,15 +66,26 @@ def operation_error(
     )
 
 
+def _require_name(path: Path) -> None:
+    """Refuse a path without a name of its own, which no volume can rename."""
+    if not path.name:
+        raise OSError(errno.EINVAL, "cannot replace or remove this folder", str(path))
+
+
 def validate_destination_parent(destination: Path) -> None:
-    """Ensure a destination parent directory exists.
+    """Ensure a destination has a name and its parent directory exists.
+
+    The path has to be checked as the caller gave it: resolving it first could
+    make a path valid that the volume refuses.
 
     Args:
         destination: Destination path whose parent must exist.
 
     Raises:
         FileNotFoundError: When the destination parent is not a directory.
+        OSError: When the destination is the working folder or the root.
     """
+    _require_name(destination)
     if not destination.parent.is_dir():
         raise FileNotFoundError(destination.parent)
 
@@ -88,7 +95,9 @@ def validate_source(
     source: Path,
     operation: FileOperation,
 ) -> None:
-    """Ensure a source path exists before applying an operation.
+    """Ensure a source path exists, and has a name unless it is only read.
+
+    Like a destination, it has to be checked as the caller gave it.
 
     Args:
         source: Source path the operation reads from.
@@ -96,6 +105,9 @@ def validate_source(
 
     Raises:
         FileNotFoundError: When the source path does not exist.
+        OSError: When the working folder or the root would be moved or deleted.
     """
+    if operation is not FileOperation.COPY:
+        _require_name(source)
     if not path_exists(source):
         raise FileNotFoundError(f"{operation.value} source not found: {source}")
