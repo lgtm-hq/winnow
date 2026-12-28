@@ -47,8 +47,11 @@ jobs:
       # read: check out the repository
       contents: read
     steps:
+      # The one line-length exception approved in #367: lgtm-ci's generated
+      # hardening steps, at both ends of the job, are copied unchanged and must
+      # not be rewrapped.
+      # yamllint disable rule:line-length
       - name: Harden Runner
-        # yamllint disable-line rule:line-length
         uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: block
@@ -63,9 +66,6 @@ jobs:
             releases.astral.sh:443
             pypi.org:443
             files.pythonhosted.org:443
-      # lgtm-ci's generated harden-runner steps, copied unchanged: some lines
-      # exceed 88 characters and must not be rewrapped.
-      # yamllint disable rule:line-length
       - name: Verify harden-runner agent
         id: verify-harden-runner
         # Every runner (#1203): rejects non-block egress; checks the agent on hosted Linux.
@@ -391,7 +391,6 @@ jobs:
           fi
           echo "harden-runner agent is active and initialized with egress-policy block"
           # lgtm-ci-inline:end verify-harden-runner-agent
-      # yamllint enable rule:line-length
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -408,9 +407,6 @@ jobs:
         run: uv sync --frozen --dev
       - name: Run mypy
         run: uv run --frozen mypy
-      # lgtm-ci's generated harden-runner steps, copied unchanged: some lines
-      # exceed 88 characters and must not be rewrapped.
-      # yamllint disable rule:line-length
       - name: Recheck harden-runner agent
         # Last step (#1203): fails the job if the agent stopped enforcing mid-job.
         if: ${{ !cancelled() && steps.verify-harden-runner.outcome == 'success' }}
