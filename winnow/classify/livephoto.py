@@ -19,9 +19,17 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Final
 
+from loguru import logger
+
+from winnow.exceptions import MediaError
 from winnow.fs.walk import WalkEventKind, WalkPolicy
 from winnow.media.image import read_maker_note_tags
-from winnow.media.inventory import WalkEventTally, iter_inventory
+from winnow.media.inventory import (
+    InventoryEntry,
+    WalkEventTally,
+    decided_by_name,
+    iter_inventory,
+)
 from winnow.media.video import read_video_tags
 from winnow.models.enums import SymlinkPolicy
 from winnow.models.media import MediaType
@@ -111,12 +119,15 @@ def video_content_identifier(path: Path) -> str | None:
         path: Filesystem path to the video.
 
     Returns:
-        The identifier string, or ``None`` when absent, blank, or ffprobe is
-        missing.
+        The identifier string, or ``None`` when absent or blank, when ffprobe is
+        missing, or when the file is gone, as for a still.
     """
-    return _normalize_identifier(
-        read_video_tags(path).get(QUICKTIME_CONTENT_IDENTIFIER_KEY),
-    )
+    try:
+        tags = read_video_tags(path)
+    except MediaError as error:
+        logger.debug("no content identifier for {}: {}", path, error)
+        return None
+    return _normalize_identifier(tags.get(QUICKTIME_CONTENT_IDENTIFIER_KEY))
 
 
 def _normalize_identifier(value: str | None) -> str | None:
@@ -210,14 +221,7 @@ def detect_live_photos(
             policy=policy,
             on_event=events.record,
         )
-        if (
-            entry.media_type is MediaType.IMAGE
-            and entry.path.suffix.lower() in STILL_SUFFIXES
-        )
-        or (
-            entry.media_type is MediaType.VIDEO
-            and entry.path.suffix.lower() in VIDEO_SUFFIXES
-        )
+        if _is_candidate(entry)
     ]
     summary = events.summary()
     return replace(
@@ -229,6 +233,24 @@ def detect_live_photos(
         skipped_by_reason=summary.skipped_by_reason,
         refused_link_count=summary.refused_link_count,
     )
+
+
+def _is_candidate(entry: InventoryEntry) -> bool:
+    """Tell whether a file can be half of a Live Photo.
+
+    Args:
+        entry: File read by the inventory.
+
+    Returns:
+        Whether its content, not only its name, is a still or a video, and its name
+        has a suffix of that kind.
+    """
+    if entry.detection is None or decided_by_name(entry.detection):
+        return False
+    suffix = entry.path.suffix.lower()
+    if entry.media_type is MediaType.IMAGE:
+        return suffix in STILL_SUFFIXES
+    return entry.media_type is MediaType.VIDEO and suffix in VIDEO_SUFFIXES
 
 
 def _read_candidates(

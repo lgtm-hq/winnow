@@ -35,7 +35,7 @@ from winnow.classify.livephoto import (
 )
 from winnow.fs.walk import WalkPolicy
 from winnow.media import inventory
-from winnow.media.image import heif_encoding_supported
+from winnow.media.image import heif_encoding_supported, read_maker_note_tags
 from winnow.media.inventory import collect_directory_stats
 from winnow.models.enums import SymlinkPolicy
 from winnow.models.media import MediaType
@@ -376,10 +376,9 @@ def test_detect_live_photos_non_recursive_skips_subdirectories(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Non-recursive scans only consider the top-level directory."""
-    (tmp_path / "top.jpg").write_bytes(b"")
     nested = tmp_path / "nested"
-    nested.mkdir()
-    (nested / "deep.jpg").write_bytes(b"")
+    _jpg(tmp_path / "top.jpg")
+    _jpg(nested / "deep.jpg")
     monkeypatch.setattr(
         "winnow.classify.livephoto.read_maker_note_tags",
         lambda path: {},
@@ -416,6 +415,8 @@ def test_detect_live_photos_matches_stats_on_mixed_folder(tmp_path: Path) -> Non
     _jpg(lib / "image_as.mov")
     for name in ("fake.jpg", "fake.mov"):
         (lib / name).write_text("plain text\n")
+    for name in ("empty.jpg", "empty.mov"):
+        (lib / name).touch()
     for rel in (".hidden.jpg", ".winnow-backups/b.jpg", "draft_1.jpg", "a/b/deep.jpg"):
         _jpg(lib / rel)
     (lib / "link_out.jpg").symlink_to(_jpg(tmp_path / "outside" / "secret.jpg"))
@@ -426,6 +427,7 @@ def test_detect_live_photos_matches_stats_on_mixed_folder(tmp_path: Path) -> Non
     assert_that((scan.pairs, scan.complete)).is_equal_to(((), True))
     assert_that(scan.unpaired_stills).is_equal_to((real_jpg,))
     assert_that(scan.unpaired_videos).is_equal_to((mov,))
+    assert_that(stats.counts_by_type[MediaType.IMAGE]).is_equal_to(3)
     assert_that(scan.skipped_by_reason).is_equal_to(stats.skipped_by_reason)
 
 
@@ -456,6 +458,26 @@ def test_detect_live_photos_reports_unreadable_directory_and_file(
     assert_that((scan.complete, scan.unpaired_stills)).is_equal_to((False, (keep,)))
     assert_that(scan.unreadable_directory_examples).is_equal_to((locked,))
     assert_that(scan.unreadable_examples).is_equal_to((doomed,))
+
+
+def test_video_that_vanished_after_typing_does_not_stop_the_scan(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A video that is gone when its tags are read has no identifier, like a still."""
+    still, video = _jpg(tmp_path / "a.jpg"), tmp_path / "b.mov"
+    shutil.copyfile(_FIXTURE_DIR / "sample.mp4", video)
+
+    def _vanish(path: Path) -> dict[str, str]:
+        video.unlink()
+        return read_maker_note_tags(path)
+
+    monkeypatch.setattr("winnow.classify.livephoto.read_maker_note_tags", _vanish)
+
+    scan = detect_live_photos(tmp_path)
+
+    assert_that(scan.unpaired_stills).is_equal_to((still,))
+    assert_that(scan.unpaired_videos).is_equal_to((video,))
 
 
 @pytest.mark.parametrize("symlink_policy", list(SymlinkPolicy))
