@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import io
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import BinaryIO, Final
 
@@ -79,6 +79,9 @@ _POINTERS: Final[Mapping[int, str]] = {
     0x8825: "GPSInfo",
     0xA005: "InteroperabilityOffset",
 }
+
+_Directory = tuple[str, Mapping[int, Sequence[_Entry]]]
+"""exifread's name for a directory, and its entries."""
 
 
 def find_exif(handle: BinaryIO) -> tuple[list[BinaryIO], list[str]]:
@@ -152,20 +155,14 @@ def named_tags(structure: BinaryIO) -> tuple[dict[str, str], list[str]]:
         return {}, [opened]
     walk, first = opened
     copy = _TagCopy(walk)
-    directories = copy.pages(first)
-    exif = walk.pointers("ExifIFD", directories[0][1].get(_EXIF_POINTER, ()))
+    pages = copy.pages(first)
+    # All of the first image comes first: the pages after it may use up the limits.
+    primary = [next(pages)]
+    exif = walk.pointers("ExifIFD", primary[0][1].get(_EXIF_POINTER, ()))
     if exif:
-        directories.insert(1, ("EXIF", walk.entries("ExifIFD", exif[-1])))
-    # The first image's own tags come first: the pages after it may use up the work.
-    primary = 2 if exif else 1
-    for name, entries in directories[:primary]:
-        copy.render(name, entries)
-    for name, tag in _LINKED:
-        links = [link for _, entries in directories for link in entries.get(tag, ())]
-        for offset in walk.pointers(name, links):
-            copy.render(name, walk.entries(name, offset))
-    for name, entries in directories[primary:]:
-        copy.render(name, entries)
+        primary.append(("EXIF", walk.entries("ExifIFD", exif[-1])))
+    copy.render_linked(primary)
+    copy.render_linked(list(pages))
     return copy.tags, [detail for _, detail in walk.problems]
 
 
@@ -177,37 +174,53 @@ class _TagCopy:
         walk: Bounded reads of the structure.
         work: Tags and numbers copied so far.
         tags: Tag name to rendered value.
+        linked: Offsets of the linked directories rendered so far.
     """
 
     walk: _TiffWalk
     work: int = 0
     tags: dict[str, str] = field(default_factory=dict)
+    linked: set[tuple[str, int]] = field(default_factory=set)
 
-    def pages(self, first: int) -> list[tuple[str, Mapping[int, Sequence[_Entry]]]]:
-        """Read the directory of each image, each once.
+    def pages(self, first: int) -> Iterator[_Directory]:
+        """Read the directory of each image, each once and when it is asked for.
 
         Args:
             first: Offset of IFD0.
 
-        Returns:
+        Yields:
             exifread's name for each directory, and its entries; at least IFD0's.
         """
-        found: list[tuple[str, Mapping[int, Sequence[_Entry]]]] = []
         seen: set[int] = set()
         offset = first
-        while not found or (offset and offset not in seen):
-            if len(found) == MAX_PAGES:
+        while not seen or (offset and offset not in seen):
+            number = len(seen)
+            if number == MAX_PAGES:
                 self._report(f"only the first {MAX_PAGES} images were read")
-                break
+                return
             seen.add(offset)
-            names = ("Image", "Thumbnail")
-            name = names[len(found)] if len(found) < 2 else f"IFD {len(found)}"
+            name = ("Image", "Thumbnail")[number] if number < 2 else f"IFD {number}"
             damage = len(self.walk.problems)
-            found.append((name, self.walk.entries(name, offset)))
-            if len(self.walk.problems) > damage:
-                break
-            offset = self._next_page()
-        return found
+            entries = self.walk.entries(name, offset)
+            damaged = len(self.walk.problems) > damage
+            # Read now: the next offset follows the directory just read.
+            offset = 0 if damaged else self._next_page()
+            yield name, entries
+
+    def render_linked(self, directories: Sequence[_Directory]) -> None:
+        """Render directories, then the GPS and interoperability ones they name.
+
+        Args:
+            directories: The directories.
+        """
+        for name, entries in directories:
+            self.render(name, entries)
+        for name, tag in _LINKED:
+            links = [link for _, found in directories for link in found.get(tag, ())]
+            for offset in self.walk.pointers(name, links):
+                if (name, offset) not in self.linked:
+                    self.linked.add((name, offset))
+                    self.render(name, self.walk.entries(name, offset))
 
     def render(self, name: str, entries: Mapping[int, Sequence[_Entry]]) -> None:
         """Render the tags of one directory.

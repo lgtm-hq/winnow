@@ -6,12 +6,13 @@ import io
 import struct
 import zlib
 from collections.abc import Sequence
+from types import ModuleType
 
 import exifread
 import pytest
 from assertpy import assert_that
 
-from winnow.media.readers import _exif_tags
+from winnow.media.readers import _exif_tags, _segments
 from winnow.media.readers._exif_tags import find_exif, named_tags
 from winnow.media.readers._segments import MAX_COPIES
 
@@ -216,15 +217,27 @@ def test_the_numbers_exifread_decodes_are_limited(
     )
 
 
-def test_later_images_do_not_use_up_the_work_of_the_first(
+@pytest.mark.parametrize(
+    ("limited", "limit", "problem"),
+    [
+        ((_exif_tags, "MAX_WORK"), 1000, "only 1000 tags and numbers were read"),
+        ((_segments, "SCAN_BUDGET"), 2500, "cut short"),
+    ],
+    ids=["work", "bytes"],
+)
+def test_later_images_do_not_use_up_the_limits_of_the_first(
     monkeypatch: pytest.MonkeyPatch,
+    limited: tuple[ModuleType, str],
+    limit: int,
+    problem: str,
 ) -> None:
-    """The capture date and place are read before the tags of other pages."""
-    monkeypatch.setattr(_exif_tags, "MAX_WORK", 1000)
+    """The capture date and place are read before anything of the other pages."""
+    monkeypatch.setattr(*limited, limit)
     page = [(0x0140, _SHORT, b"\1\0" * 768)]
+    page += [(0x1000 + tag, _SHORT, b"\1\0") for tag in range(100)]
     data = _structure(
         "<",
-        [*page, (0x8769, _LONG, "@4"), (0x8825, _LONG, "@5")],
+        [page[0], (0x8769, _LONG, "@4"), (0x8825, _LONG, "@5")],
         *[page] * 3,
         [(0x9003, _TEXT, b"2020:03:01 12:34:56\0")],
         [(0x0001, _TEXT, b"N\0")],
@@ -235,10 +248,7 @@ def test_later_images_do_not_use_up_the_work_of_the_first(
 
     assert_that(tags["EXIF DateTimeOriginal"]).is_equal_to("2020:03:01 12:34:56")
     assert_that(tags["GPS GPSLatitudeRef"]).is_equal_to("N")
-    assert_that(problems).is_equal_to(
-        ["TIFF: IFD 2: only 1000 tags and numbers were read"]
-        + ["TIFF: IFD 3: only 1000 tags and numbers were read"],
-    )
+    assert_that("; ".join(problems)).contains(problem)
 
 
 @pytest.mark.parametrize("data", [b"", b"II", b"hello world, no image", b"MM\0*"])
