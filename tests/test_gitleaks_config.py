@@ -15,6 +15,7 @@ import shutil
 import string
 import tomllib
 from pathlib import Path
+from typing import Any
 
 import pytest
 from assertpy import assert_that
@@ -70,18 +71,27 @@ def _scan(source: Path, *args: str) -> tuple[int, str]:
     return result.returncode, result.stderr
 
 
+def _lower_keys(table: dict[str, Any]) -> dict[str, Any]:
+    """Lower-case a table's keys, as Gitleaks reads them.
+
+    Args:
+        table: Parsed TOML table.
+
+    Returns:
+        The table with lower-case keys at its top level.
+    """
+    return {key.lower(): value for key, value in table.items()}
+
+
 def test_gitleaks_config_extends_default_rules() -> None:
     """The config inherits every built-in rule and exempts nothing."""
-    config = tomllib.loads(_CONFIG.read_text(encoding="utf-8"))
-    extend = config.get("extend", {})
+    config = _lower_keys(tomllib.loads(_CONFIG.read_text(encoding="utf-8")))
 
-    assert_that(extend.get("useDefault")).described_as(
-        "[extend] useDefault; without it no built-in rule runs"
-    ).is_true()
-    assert_that(extend).described_as(
-        "built-in rules switched off"
-    ).does_not_contain_key("disabledRules")
-    for scope in (config, *config.get("rules", [])):
+    # Exactly this table: no other config file and no disabled rule. The string    # "false" must fail too, because Gitleaks reads it as off.
+    assert_that(_lower_keys(config.get("extend", {}))).described_as(
+        "[extend]; without useDefault = true no built-in rule runs"
+    ).is_equal_to({"usedefault": True})
+    for scope in (config, *map(_lower_keys, config.get("rules", []))):
         assert_that(scope).described_as(
             "allowlists; a new one needs a narrow, existing path and a reason"
         ).does_not_contain_key("allowlist", "allowlists")
