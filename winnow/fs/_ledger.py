@@ -9,6 +9,7 @@ path that was once named is still there when the rollback ends, whatever it hold
 from __future__ import annotations
 
 import os
+import unicodedata
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath
@@ -103,11 +104,12 @@ class RecoveryLedger:
             return found
         for folder, folders, files in os.walk(root):
             for name in (*folders, *files):
-                if name not in logs:
+                log = logs.get(_plain_name(name))
+                if log is None:
                     continue
                 path = Path(folder, name)
                 identity = entry_identity(path)
-                for backup in logs[name].backups:
+                for backup in log.backups:
                     if identity is not None and identity == entry_identity(backup):
                         found[backup] = path.relative_to(root)
         return found
@@ -120,7 +122,7 @@ class RecoveryLedger:
             root: Directory that holds the backups now.
         """
         for backup, relative in backups.items():
-            log = self._backup_index()[backup.name]
+            log = self._backup_index()[_plain_name(backup.name)]
             log.backups = tuple(
                 root / relative if path == backup else path for path in log.backups
             )
@@ -129,9 +131,19 @@ class RecoveryLedger:
         """Return the log of each backup by the name of the backup."""
         if self._logs_by_backup_name is None:
             self._logs_by_backup_name = {
-                backup.name: log for log in self.logs for backup in log.backups
+                _plain_name(backup.name): log
+                for log in self.logs
+                for backup in log.backups
             }
         return self._logs_by_backup_name
+
+
+def _plain_name(name: str) -> str:
+    """Return a name in the one form used to look it up.
+
+    A volume may list an accented name in another Unicode form than it was given.
+    """
+    return unicodedata.normalize("NFC", name)
 
 
 def _marks(lineage: Iterable[tuple[Path, Identity | None]]) -> _Marks:

@@ -5,7 +5,8 @@ from __future__ import annotations
 import errno
 import os
 import sys
-from collections.abc import Callable
+import unicodedata
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import FrameType
 
@@ -20,6 +21,7 @@ from winnow.fs import (
     OperationStatus,
 )
 from winnow.fs import _recovery as recovery_module
+from winnow.fs._ledger import RecoveryLedger
 from winnow.fs._path_ops import remove_path
 
 ORIGINAL = b"ONLY-ORIGINAL"
@@ -528,3 +530,39 @@ def test_failed_step_keeps_a_backup_folder_that_was_already_there(
     assert_that(transaction.rollback_errors).is_empty()
     assert_that((source / "p.jpg").read_bytes()).is_equal_to(ORIGINAL)
     assert_that(list((source / ".winnow-backups").iterdir())).is_empty()
+
+
+def test_aborted_folder_move_finds_a_backup_listed_in_another_unicode_form(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An accented backup name is recognized however the volume spells it."""
+    name = unicodedata.normalize("NFC", "r\u00e9sum\u00e9.jpg")
+    source, destination = tmp_path / "album", tmp_path / "library"
+    source.mkdir()
+    (source / name).write_bytes(ORIGINAL)
+    list_folder = os.walk
+
+    def list_decomposed(top: Path) -> Iterator[tuple[str, list[str], list[str]]]:
+        for folder, folders, files in list_folder(top):
+            for file in files:
+                other = Path(folder, unicodedata.normalize("NFD", file))
+                if not other.exists():
+                    os.link(Path(folder, file), other)
+            yield (
+                folder,
+                folders,
+                [unicodedata.normalize("NFD", file) for file in files],
+            )
+
+    monkeypatch.setattr("winnow.fs._ledger.os.walk", list_decomposed)
+    ledger = RecoveryLedger()
+    with FileSystemTransaction(backup=True) as transaction:
+        transaction.move(source, destination)
+        log = transaction.delete(destination / name)
+        ledger.logs.extend(transaction.logs)
+
+        found = ledger.backups_in(destination)
+
+    assert_that(list(found)).is_equal_to(list(log.backups))
+    assert_that(found).is_length(1)
