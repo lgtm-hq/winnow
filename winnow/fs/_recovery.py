@@ -48,6 +48,17 @@ Some gaps remain, because no portable call checks an entry and acts on it at onc
   goes unnoticed, and the backup is deleted along with the folder. For an empty file
   the number is not compared.
 
+These gaps could be closed by checking more before the first change (#569):
+
+- A file named like a companion file of macOS, and in its format, is taken for one. If
+  another program added it to a copied folder or to a backup, it is deleted with that.
+- A set-aside file is found by its private name. Another file put at that name is
+  restored in its place.
+- Only the folder an entry was in is checked. If that folder is gone and a folder above
+  it was replaced, the missing folder is made again inside the replacement.
+- Undoing a move between two devices can write a backup into a folder that replaced the
+  one of the source, before the replacement is noticed.
+
 The original returns to its public path only after that delete. A program that writes
 to it there has made a normal write to a restored file, even while the rollback is
 still busy elsewhere, and this module does not guard against that.

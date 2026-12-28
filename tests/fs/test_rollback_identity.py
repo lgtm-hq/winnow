@@ -172,8 +172,9 @@ def test_copy_of_a_backup_is_not_taken_for_the_backup(
     cross_device: bool,
 ) -> None:
     """A folder that holds copied backups may come back onto the first one."""
-    first, second, third = (tmp_path / name for name in ("a", "b", "d"))
+    first, second, third = (tmp_path / name for name in ("a", "b", "far/d"))
     first.mkdir()
+    third.parent.mkdir()
     (first / "x").write_bytes(content)
     (first / "y").write_bytes(B)
     before = describe_tree(tmp_path)
