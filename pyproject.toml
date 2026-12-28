@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "winnow-media"
-version = "0.38.0"
+version = "0.38.1"
 description = "Winnow your media library — organize photos and videos, detect duplicates, and keep the best copies."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -84,6 +84,7 @@ dev = [
   "pytest-cov>=7.1.0",
   "pyyaml>=6.0.4",
   "ruff>=0.17.6",
+  "types-pyyaml>=6.0.12.20261223",
   "yamllint>=1.38.0",
 ]
 
@@ -109,6 +110,11 @@ skip_covered = false
 [tool.mypy]
 python_version = "3.11"
 strict = true
+# A plain ``uv run mypy`` checks what CI checks. Test directories are not
+# packages, so module names come from the repository root.
+files = ["winnow", "tests"]
+mypy_path = "."
+explicit_package_bases = true
 
 # numpy (pulled in transitively by imagehash) ships PEP 695 ``type`` aliases in
 # its stubs, which mypy rejects when type-checking against Python 3.11. Skip
