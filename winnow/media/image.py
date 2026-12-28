@@ -6,29 +6,38 @@ a best-effort basis: when Pillow cannot decode the pixels, dimensions are
 recovered from embedded EXIF tags where possible.
 
 Capture dates are read through Pillow's ``Image.getexif()`` for every format
-Pillow can open (including HEIF/HEIC via ``pillow-heif``); ``exifread`` is only
-consulted for files Pillow cannot decode. Only the naive ``DateTimeOriginal`` /
+Pillow can open (including HEIF/HEIC via ``pillow-heif``); :func:`read_exif` is
+only consulted for files Pillow cannot decode. Only the naive ``DateTimeOriginal`` /
 ``DateTime`` strings are read; the ``OffsetTimeOriginal`` timezone tag is not.
 
 Apple MakerNote tags (which carry the Live Photo content identifier) are likewise
 read from Pillow's EXIF first and parsed in-process; ``exifread`` is the fallback.
+
+``exifread`` is never given a file made of ISO-BMFF boxes (HEIC, AVIF, CR3, JPEG
+XL): it can follow a damaged box forever (#559). winnow's own bounded reader finds
+the EXIF of those.
 """
 
 from __future__ import annotations
 
 import io
 import struct
+from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 import exifread
+from exifread.tags.exif import EXIF_TAGS, GPS_TAGS
 from loguru import logger
 from PIL import Image, UnidentifiedImageError
 
 from winnow.exceptions import MediaError
 from winnow.media._dates import parse_exif_datetime
 from winnow.models.media import MediaMetadata
+
+if TYPE_CHECKING:
+    from winnow.media.readers._segments import TiffBlock
 
 _HEIF_AVAILABLE: bool = False
 try:
@@ -57,6 +66,22 @@ _EXIF_IFD_POINTER: Final[int] = 0x8769
 _EXIF_TAG_DATETIME_ORIGINAL: Final[int] = 0x9003
 _EXIF_TAG_DATETIME: Final[int] = 0x0132
 _EXIF_TAG_MAKER_NOTE: Final[int] = 0x927C
+_BINARY_OR_POINTER_TAGS: Final[frozenset[int]] = frozenset(
+    {0x014A, 0x02BC, 0x8769, 0x8825, 0x9286, 0xA005, _EXIF_TAG_MAKER_NOTE},
+)
+"""Tags left out of :func:`read_exif` for ISO-BMFF files: directory offsets, which
+mean nothing outside the file, and the blobs exifread skips."""
+
+_BMFF_TAGS: Final[tuple[tuple[str, int], ...]] = (
+    *(
+        (directory, tag)
+        for directory in ("IFD0", "ExifIFD")
+        for tag in EXIF_TAGS
+        if tag not in _BINARY_OR_POINTER_TAGS
+    ),
+    *(("GPS", tag) for tag in GPS_TAGS),
+)
+_MAX_NAMED_PROBLEMS: Final[int] = 16
 _APPLE_MAKER_NOTE_SIGNATURE: Final[bytes] = b"Apple iOS\x00"
 _APPLE_MAKER_NOTE_IFD_OFFSET: Final[int] = 14
 _TIFF_TYPE_ASCII: Final[int] = 2
@@ -175,9 +200,9 @@ def read_exif(path: Path) -> dict[str, str]:
     JSON-friendly. Failures degrade to an empty mapping rather than raising, so
     callers can treat missing EXIF as a normal, expected outcome.
 
-    HEIF/HEIC: exifread's HEIF support is best-effort and may fail on files
-    Pillow reads fine; prefer Pillow's ``getexif()`` (see
-    :func:`_captured_at_from_pillow`) for anything Pillow can open.
+    HEIC, AVIF and JPEG XL: the tags exifread knows by name in IFD0, the ExifIFD
+    and the GPS directory of the first EXIF item, found by winnow's bounded
+    reader. EXIF that is damaged there is logged as a warning.
 
     Args:
         path: Filesystem path to the image.
@@ -187,8 +212,12 @@ def read_exif(path: Path) -> dict[str, str]:
         has no EXIF or cannot be parsed.
     """
     try:
-        with path.open("rb") as handle:
-            tags = exifread.process_file(handle, details=False)
+        blocks = _bmff_blocks(path, _BMFF_TAGS)
+        if blocks is None:
+            with path.open("rb") as handle:
+                tags = exifread.process_file(handle, details=False)
+        else:
+            tags = _named_tags(blocks)
     except Exception as exc:  # noqa: BLE001 - exifread may raise struct.error etc.
         logger.debug("EXIF read failed for {}: {}", path, exc)
         return {}
@@ -198,6 +227,62 @@ def read_exif(path: Path) -> dict[str, str]:
         for name, value in tags.items()
         if name != "JPEGThumbnail" and not name.startswith("MakerNote")
     }
+
+
+def _bmff_blocks(
+    path: Path,
+    wanted: Sequence[tuple[str, int]],
+) -> list[TiffBlock] | None:
+    """Read tags from the EXIF items of a file made of ISO-BMFF boxes.
+
+    Logs a warning when EXIF is damaged or kept in a way that is not supported.
+
+    Args:
+        path: Filesystem path to the image.
+        wanted: ``(directory name, tag)`` pairs to read.
+
+    Returns:
+        One block per EXIF item; ``None`` when the file is not made of boxes.
+    """
+    # Imported here because the readers package itself imports this module.
+    from winnow.media.readers._bmff import is_bmff, scan_bmff
+    from winnow.media.readers._segments import read_tiff_block
+
+    with path.open("rb") as handle:
+        if not is_bmff(handle.read(8)):
+            return None
+        found, problems = scan_bmff(handle)
+    blocks = [read_tiff_block(io.BytesIO(data), wanted) for data in found]
+    damage = [*problems, *(detail for block in blocks for _, detail in block.problems)]
+    if damage:
+        state = "may be incomplete" if found else "could not be read"
+        named = "; ".join(damage[:_MAX_NAMED_PROBLEMS])
+        logger.warning("EXIF of {} {}: {}", path, state, named)
+    return blocks
+
+
+def _named_tags(blocks: Sequence[TiffBlock]) -> dict[str, object]:
+    """Name and render the tags of the first EXIF block the way exifread does.
+
+    Args:
+        blocks: The blocks of one file.
+
+    Returns:
+        exifread's tags, read from a small clean copy of the values.
+    """
+    from winnow.media.readers._segments import tiff_block_bytes
+
+    if not blocks:
+        return {}
+    directories = {
+        directory.name: {
+            tag: copies[0] for tag, copies in directory.values.items() if copies
+        }
+        for directory in reversed(blocks[0].directories)
+    }
+    clean = io.BytesIO(tiff_block_bytes(blocks[0].endian, directories))
+    tags: dict[str, object] = exifread.process_file(clean, details=False)
+    return tags
 
 
 _MAKER_NOTE_PREFIX: Final[str] = "MakerNote "
@@ -210,9 +295,11 @@ def read_maker_note_tags(path: Path) -> dict[str, str]:
     ``Tag 0x0011``) is read through Pillow's ``getexif()`` first, so every
     format Pillow can open, HEIF/HEIC included, is covered. When Pillow cannot
     open the file or finds no Apple MakerNote, exifread runs with
-    ``details=True`` so vendor MakerNote IFDs are decoded. Only MakerNote keys
-    are returned, with the ``"MakerNote "`` prefix stripped. Failures degrade to
-    an empty mapping, matching the :func:`read_exif` policy.
+    ``details=True`` so vendor MakerNote IFDs are decoded. A file made of
+    ISO-BMFF boxes, such as a HEIC, is read by winnow's bounded reader instead,
+    which decodes Apple's MakerNote only. Only MakerNote keys are returned, with
+    the ``"MakerNote "`` prefix stripped. Failures degrade to an empty mapping,
+    matching the :func:`read_exif` policy.
 
     Args:
         path: Filesystem path to the image.
@@ -235,6 +322,9 @@ def read_maker_note_tags(path: Path) -> dict[str, str]:
         return tags
 
     try:
+        blocks = _bmff_blocks(path, (("ExifIFD", _EXIF_TAG_MAKER_NOTE),))
+        if blocks is not None:
+            return _apple_tags(blocks)
         with path.open("rb") as handle:
             raw = exifread.process_file(handle, details=True)
     except Exception as exc:  # noqa: BLE001 - exifread may raise struct.error etc.
@@ -246,6 +336,23 @@ def read_maker_note_tags(path: Path) -> dict[str, str]:
         for name, value in raw.items()
         if name.startswith(_MAKER_NOTE_PREFIX)
     }
+
+
+def _apple_tags(blocks: Sequence[TiffBlock]) -> dict[str, str]:
+    """Decode the first Apple MakerNote of a file's EXIF blocks.
+
+    Args:
+        blocks: The blocks.
+
+    Returns:
+        Its tags; empty when no block holds one.
+    """
+    decoded = (
+        decode_apple_maker_note(value.data)
+        for block in blocks
+        for _, value in block.copies("ExifIFD", _EXIF_TAG_MAKER_NOTE)
+    )
+    return next((tags for tags in decoded if tags is not None), {})
 
 
 def _maker_note_tags_from_pillow(image: Image.Image) -> dict[str, str] | None:

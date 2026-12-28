@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import random
 import struct
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from winnow.media._detect import CANON_UUID, TRACK_BOX
@@ -141,3 +143,180 @@ def write_ftyp(
     data += box(b"mdat", b"\x00" * 16)
     path.write_bytes(data)
     return path
+
+
+@dataclass(frozen=True)
+class Heic:
+    """A hand-made HEIC that holds an EXIF item and no picture.
+
+    Nothing can decode it, so every reader takes its fallback path.
+
+    Args:
+        item: The EXIF item: four bytes of TIFF header offset, then its data.
+        item_id: Its id.
+        infe_version: 2 for 16-bit item ids, 3 for 32-bit ones.
+        iloc_version: 0 to 2.
+        method: Construction method: 0 puts the item in ``mdat``, 1 in ``idat``.
+        reference: Its data reference index.
+        protection: Its protection index.
+        extents: How many pieces it is split into, stored last piece first.
+        field_size: Size of the offset, length, base offset and, where the
+            version has one, index fields: 4 or 8.
+        base: Part of each offset stored as the base offset.
+        brand: The major brand.
+    """
+
+    item: bytes
+    item_id: int = 2
+    infe_version: int = 2
+    iloc_version: int = 0
+    method: int = 0
+    reference: int = 0
+    protection: int = 0
+    extents: int = 1
+    field_size: int = 4
+    base: int = 0
+    brand: str = "heic"
+
+    def build(self) -> bytes:
+        """Encode the file.
+
+        Returns:
+            Its bytes.
+        """
+        head = ftyp(self.brand, ("mif1", "heic"))
+        start = 0
+        if self.method == 0:
+            start = len(head) + len(self._meta(0)) + 8
+        data = head + self._meta(start)
+        return data if self.method == 1 else data + box(b"mdat", self._stored())
+
+    def _pieces(self) -> list[bytes]:
+        """Split the item into its extents.
+
+        Returns:
+            The pieces, in item order.
+        """
+        size = -(-len(self.item) // self.extents)
+        return [self.item[n * size : (n + 1) * size] for n in range(self.extents)]
+
+    def _stored(self) -> bytes:
+        """Lay the pieces out, last first.
+
+        Returns:
+            The bytes.
+        """
+        return b"".join(reversed(self._pieces()))
+
+    def _number(self, value: int) -> bytes:
+        """Encode an ``iloc`` offset, length or index.
+
+        Args:
+            value: The number.
+
+        Returns:
+            Its bytes.
+        """
+        return value.to_bytes(self.field_size, "big")
+
+    def _iloc(self, start: int) -> bytes:
+        """Build the ``iloc`` box: a picture item without extents, then EXIF.
+
+        Args:
+            start: Where the pieces begin.
+
+        Returns:
+            The encoded box.
+        """
+        wide = 4 if self.iloc_version == 2 else 2
+        method = struct.pack(">H", self.method) if self.iloc_version else b""
+        size = self.field_size
+        body = bytes([self.iloc_version, 0, 0, 0, size << 4 | size])
+        body += bytes([size << 4 | (size if self.iloc_version else 0)])
+        body += (2).to_bytes(wide, "big")
+        body += (1).to_bytes(wide, "big") + bytes(len(method) + 2) + self._number(0)
+        body += b"\0\0"
+        body += self.item_id.to_bytes(wide, "big") + method
+        body += struct.pack(">H", self.reference) + self._number(self.base)
+        body += struct.pack(">H", self.extents)
+        at = start + len(self.item)
+        for number, piece in enumerate(self._pieces()):
+            at -= len(piece)
+            if self.iloc_version:
+                body += self._number(number)
+            body += self._number(at - self.base if start else at)
+            body += self._number(len(piece))
+        return box(b"iloc", body)
+
+    def _meta(self, start: int) -> bytes:
+        """Build the ``meta`` box.
+
+        Args:
+            start: Where the pieces begin, in the file or in ``idat``.
+
+        Returns:
+            The encoded box.
+        """
+        entries = b""
+        for item_id, kind in ((1, b"hvc1"), (self.item_id, b"Exif")):
+            wide = 4 if self.infe_version == 3 else 2
+            protection = self.protection if kind == b"Exif" else 0
+            entries += box(
+                b"infe",
+                bytes([self.infe_version, 0, 0, 0])
+                + item_id.to_bytes(wide, "big")
+                + struct.pack(">H", protection)
+                + kind
+                + b"\0",
+            )
+        body = b"\0" * 4 + hdlr("pict") + self._iloc(start)
+        body += box(b"iinf", struct.pack(">IH", 0, 2) + entries)
+        return box(
+            b"meta", body + (box(b"idat", self._stored()) if self.method else b"")
+        )
+
+
+def looping_heic(item: bytes) -> bytes:
+    """Build a HEIC whose ``hdlr`` box declares a 64-bit size of 0 (#559).
+
+    exifread follows such a box to its own start, again and again.
+
+    Args:
+        item: The EXIF item.
+
+    Returns:
+        The file.
+    """
+    data = Heic(item).build()
+    at = data.index(b"hdlr") - 4
+    return data[:at] + struct.pack(">I", 1) + data[at + 4 :]
+
+
+def damaged(data: bytes, count: int, seed: int) -> Iterator[bytes]:
+    """Damage a file in many ways: changed bytes, box sizes and cuts.
+
+    Args:
+        data: The healthy file.
+        count: How many damaged copies to make.
+        seed: Seed of the random choices.
+
+    Yields:
+        The copies.
+    """
+    rng = random.Random(seed)  # nosec B311 - repeatable test data, not a secret
+    kinds = (b"ftyp", b"meta", b"hdlr", b"iinf", b"infe", b"iloc", b"mdat", b"Exif")
+    sizes = [data.index(kind) - 4 for kind in kinds]
+    for _ in range(count):
+        copy = bytearray(data)
+        for _ in range(rng.randint(1, 4)):
+            copy[rng.randrange(len(copy))] = rng.choice(
+                (0, 1, 0xFF, rng.randrange(256))
+            )
+        if rng.random() < 0.5:
+            at = rng.choice(sizes)
+            copy[at : at + 4] = struct.pack(
+                ">I", rng.choice((0, 1, 2, 7, 8, 2**32 - 1))
+            )
+        if rng.random() < 0.25:
+            del copy[rng.randrange(len(copy)) :]
+        yield bytes(copy)

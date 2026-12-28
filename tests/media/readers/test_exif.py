@@ -17,6 +17,7 @@ import pytest
 from assertpy import assert_that
 from PIL import Image, ImageFile, TiffImagePlugin
 
+from tests.media.bmff_support import Heic, box, ftyp, looping_heic
 from winnow.media import detect
 from winnow.media.evidence import collect_evidence
 from winnow.media.image import heif_encoding_supported
@@ -1657,24 +1658,20 @@ def test_exif_reader_says_when_a_container_was_not_read(tmp_path: Path) -> None:
     assert_that(issues[0].message).contains("no EXIF was read")
 
 
-def test_exif_reader_marks_values_only_exifread_found(tmp_path: Path) -> None:
-    """Values from a container winnow cannot check come with an issue."""
-    block = _exif(exif_ifd={0x9003: _BASE}).tobytes()[6:]
-    item = b"\0\0\0\x06Exif\0\0" + block
-    path = _heic_with_exif(tmp_path / "a.heic", item)
-    with pytest.raises(OSError):
-        Image.open(path)
+def _item(exif: Image.Exif) -> bytes:
+    """Encode an EXIF block as a HEIC's EXIF item.
 
-    evidence = _collect(path)
+    Args:
+        exif: The block.
 
-    original = _at(_own(evidence), "ExifIFD:DateTimeOriginal#0")
-    assert_that(_time(original).render()).is_equal_to("2019-07-04T10:10:10")
-    messages = [i.message for i in evidence.issues if i.reader == "exif"]
-    assert_that(messages).is_length(1)
-    assert_that(messages[0]).contains("its values are not checked")
+    Returns:
+        The item: its TIFF header offset, ``Exif\\0\\0`` and the TIFF data.
+    """
+    tiff: bytes = exif.tobytes().removeprefix(b"Exif\0\0")
+    return b"\0\0\0\x06Exif\0\0" + tiff
 
 
-def _heic_with_exif(path: Path, item: bytes) -> Path:
+def _write_heic(path: Path, item: bytes) -> Path:
     """Write a HEIC that holds only an EXIF item, so nothing can decode it.
 
     Args:
@@ -1684,24 +1681,76 @@ def _heic_with_exif(path: Path, item: bytes) -> Path:
     Returns:
         The path.
     """
-
-    def box(kind: bytes, body: bytes) -> bytes:
-        return struct.pack(">I", len(body) + 8) + kind + body
-
-    def meta(offset: int) -> bytes:
-        infe = box(b"infe", struct.pack(">IHH", 2 << 24, 1, 0) + b"Exif\0")
-        iinf = box(b"iinf", struct.pack(">IH", 0, 1) + infe)
-        iloc = box(
-            b"iloc",
-            struct.pack(">IBBHHHHII", 0, 0x44, 0, 1, 1, 0, 1, offset, len(item)),
-        )
-        handler = box(b"hdlr", struct.pack(">II", 0, 0) + b"pict" + b"\0" * 13)
-        return box(b"meta", b"\0" * 4 + handler + iinf + iloc)
-
-    head = box(b"ftyp", b"heic" + b"\0" * 4 + b"mif1heic")
-    start = len(head) + len(meta(0)) + 8
-    path.write_bytes(head + meta(start) + box(b"mdat", item))
+    path.write_bytes(Heic(item).build())
+    with pytest.raises(OSError):
+        Image.open(path)
     return path
+
+
+def test_exif_reader_reads_a_heic_pillow_cannot_open(tmp_path: Path) -> None:
+    """The fallback gives every value of a healthy HEIC and no issue."""
+    evidence = _collect(_write_heic(tmp_path / "a.heic", _item(_rich_exif())))
+
+    found = [(o.locator, o.raw) for o in _own(evidence)]
+    assert_that(found).is_equal_to([(row[1], row[3]) for row in _EXPECTED_EXIF])
+    assert_that(evidence.issues).is_empty()
+
+
+def test_exif_reader_keeps_the_dates_of_a_cut_heic(tmp_path: Path) -> None:
+    """A HEIC cut inside its EXIF keeps the whole values and names the cut."""
+    path = _write_heic(tmp_path / "a.heic", _item(_rich_exif()))
+    path.write_bytes(path.read_bytes()[:-60])
+
+    evidence = _collect(path)
+
+    original = _at(_own(evidence), "ExifIFD:DateTimeOriginal#0")
+    assert_that(original.status).is_equal_to(ParseStatus.OK)
+    messages = [i.message for i in evidence.issues if i.reader == "exif"]
+    assert_that(messages[0]).starts_with("EXIF may be incomplete: EXIF item 2")
+
+
+def test_exif_reader_reports_a_heic_whose_boxes_are_damaged(tmp_path: Path) -> None:
+    """A box without a valid size ends the search and is reported (#559)."""
+    path = tmp_path / "a.heic"
+    path.write_bytes(looping_heic(_item(_rich_exif())))
+
+    evidence = _collect(path)
+
+    assert_that(_own(evidence)).is_empty()
+    messages = [i.message for i in evidence.issues if i.reader == "exif"]
+    assert_that(messages).is_length(1)
+    assert_that(messages[0]).starts_with("EXIF could not be read: box b'hdlr'")
+
+
+def test_exif_reader_reads_jpeg_xl(tmp_path: Path) -> None:
+    """A JPEG XL container's ``Exif`` box is read without exifread."""
+    path = tmp_path / "a.jxl"
+    head = b"\0\0\0\x0cJXL \r\n\x87\n" + ftyp("jxl ")
+    path.write_bytes(head + box(b"Exif", _item(_rich_exif())))
+
+    evidence = _collect(path)
+
+    found = [(o.locator, o.raw) for o in _own(evidence)]
+    assert_that(found).is_equal_to([(row[1], row[3]) for row in _EXPECTED_EXIF])
+    assert_that(evidence.issues).is_empty()
+
+
+def test_exif_reader_says_when_pillow_missed_a_heic_exif_item(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """EXIF kept in an unsupported way is reported although the image opens."""
+    heic = Heic(_item(_rich_exif()), iloc_version=1, method=2)
+    path = tmp_path / "a.heic"
+    path.write_bytes(heic.build())
+    opened = Image.new("RGB", (8, 8))
+    monkeypatch.setattr(Image, "open", lambda *_args, **_kwargs: opened)
+
+    evidence = _collect(path)
+
+    messages = [i.message for i in evidence.issues if i.reader == "exif"]
+    assert_that(messages).is_length(1)
+    assert_that(messages[0]).contains("construction method 2 is not supported")
 
 
 def test_exif_reader_keeps_conflicting_copies_of_a_tag(
@@ -2242,17 +2291,17 @@ def test_exif_reader_gps_time_must_be_rational(
     [(5, ParseStatus.OK), (4, ParseStatus.MALFORMED), (10, ParseStatus.MALFORMED)],
     ids=["rational", "long", "srational"],
 )
-def test_exif_reader_gps_time_type_is_checked_in_unchecked_containers(
+def test_exif_reader_gps_time_type_is_checked_in_a_heic(
     tmp_path: Path,
     kind: int,
     status: ParseStatus,
 ) -> None:
-    """exifread's own reading of a HEIC follows the same rule."""
+    """The fallback's reading of a HEIC follows the same rule."""
     gps, stored = 26, struct.pack("<6I", 9, 1, 10, 1, 11, 1)
     block = b"II*\0\x08\0\0\0" + _ifd((_GPS_IFD, 4, 1, gps))
     block += _ifd((0x0007, kind, 3, gps + 30), (0x001D, 2, 11, gps + 54))
     block += stored + b"2019:07:04\0"
-    path = _heic_with_exif(tmp_path / "a.heic", b"\0\0\0\x06Exif\0\0" + block)
+    path = _write_heic(tmp_path / "a.heic", b"\0\0\0\x06Exif\0\0" + block)
 
     observations = _read(path)
 
