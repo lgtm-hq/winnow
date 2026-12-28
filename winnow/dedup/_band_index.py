@@ -63,7 +63,8 @@ def _plan_bands(
             width = base_width + (1 if index < width_rem else 0)
             radius = quotient if index <= remainder else quotient - 1
             probes = sum(math.comb(width, flips) for flips in range(radius + 1))
-            cost += probes + _HIT_COST_WEIGHT * probes * item_count / (1 << width)
+            hits = math.ldexp(float(item_count), -width)
+            cost += probes * (1 + _HIT_COST_WEIGHT * hits)
             bands.append(_BandSpec(start, width, (1 << width) - 1, radius))
             start += width
         if cost < best_cost:

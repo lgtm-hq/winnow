@@ -303,35 +303,38 @@ class DuplicateFinder:
         decoded: list[DecodedDigest],
         bit_length: int,
         indices: list[int],
+        closest_first: bool = False,
     ) -> Iterator[tuple[int, int, int]]:
-        """Yield canonical ``(left, right, distance)`` pairs lazily."""
+        """Yield canonical ``(left, right, distance)`` pairs lazily.
+
+        Args:
+            decoded: Decoded hashes by file index.
+            bit_length: Bit length shared by the partition.
+            indices: File indices of the partition.
+            closest_first: Search once per distance, so that a cap keeps the closest
+                pairs. Sorting them instead would hold every pair in memory.
+
+        Yields:
+            Each pair once, equal hashes first, in an order that depends only on the
+            files.
+        """
         buckets = _build_buckets(decoded=decoded, indices=indices)
         ordered = sorted(buckets)
         for value in ordered:
             for left, right in combinations(buckets[value], 2):
                 yield (left, right, 0)
-        near: list[tuple[int, int, int, int, int]] = []
-        for val_a, val_b in candidate_pairs(
-            values=ordered,
-            bit_length=bit_length,
-            threshold=self.threshold,
-        ):
-            if buckets[val_a][0] > buckets[val_b][0]:
-                val_a, val_b = val_b, val_a
-            near.append(
-                (
-                    (val_a ^ val_b).bit_count(),
-                    buckets[val_a][0],
-                    buckets[val_b][0],
-                    val_a,
-                    val_b,
-                ),
-            )
-        near.sort()
-        for distance, _, _, val_a, val_b in near:
-            for left, right in product(buckets[val_a], buckets[val_b]):
-                first, second = (left, right) if left < right else (right, left)
-                yield (first, second, distance)
+        largest = min(self.threshold, bit_length)
+        for limit in range(1, largest + 1) if closest_first else (largest,):
+            for val_a, val_b in candidate_pairs(
+                values=ordered,
+                bit_length=bit_length,
+                threshold=limit,
+            ):
+                distance = (val_a ^ val_b).bit_count()
+                if closest_first and distance < limit:
+                    continue  # Given in an earlier round.
+                for left, right in product(buckets[val_a], buckets[val_b]):
+                    yield (min(left, right), max(left, right), distance)
 
     def _stream_partition(
         self,
@@ -353,6 +356,7 @@ class DuplicateFinder:
             decoded=decoded,
             bit_length=bit_length,
             indices=indices,
+            closest_first=cap is not None,
         ):
             pair = CandidatePair(
                 path_a=paths[left],

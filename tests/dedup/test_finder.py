@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import random
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from itertools import combinations, permutations
 from pathlib import Path
+from typing import Any
 
 import pytest
 from assertpy import assert_that
@@ -752,3 +754,63 @@ def test_candidate_cap_streams_untested_overflow_in_bounded_batches() -> None:
         list(finder.iter_candidate_batches(files, batch_size=0))
     with pytest.raises(DuplicateError, match="max_candidates_per_file"):
         list(finder.iter_candidate_batches(files, max_candidates_per_file=0))
+
+
+@pytest.mark.parametrize("cap", [None, 1])
+def test_near_pairs_are_not_collected_before_the_first_batch(
+    monkeypatch: pytest.MonkeyPatch,
+    cap: int | None,
+) -> None:
+    """The first batch comes after the first near pair, however many follow."""
+    given = 0
+
+    def _counted(**options: Any) -> Iterator[tuple[int, int]]:
+        """Count the pairs that the finder has asked for."""
+        nonlocal given
+        for pair in candidate_pairs(**options):
+            given += 1
+            yield pair
+
+    monkeypatch.setattr("winnow.dedup.finder.candidate_pairs", _counted)
+    files = [_image(f"/p{bit:02d}.jpg", f"phash:8:{1 << bit:016x}") for bit in range(9)]
+
+    batches = DuplicateFinder(threshold=2).iter_candidate_batches(
+        files,
+        batch_size=1,
+        max_candidates_per_file=cap,
+    )
+
+    assert_that(next(batches).candidates).is_length(1)
+    assert_that(given).is_equal_to(1)
+
+
+def test_a_cap_keeps_the_closest_pairs() -> None:
+    """Near pairs come by distance, so the cap leaves the farthest untested."""
+    files = [
+        _image("/a.jpg", "phash:8:0000000000000000"),
+        _image("/b.jpg", "phash:8:000000000000000f"),
+        _image("/c.jpg", "phash:8:8000000000000000"),
+    ]
+
+    kept, untested = _collect(
+        list(
+            DuplicateFinder(threshold=8).iter_candidate_batches(
+                files,
+                max_candidates_per_file=1,
+            ),
+        ),
+    )
+
+    assert_that([(p.path_a.name, p.path_b.name, p.distance) for p in kept]).is_equal_to(
+        [("a.jpg", "c.jpg", 1)],
+    )
+    assert_that([p.distance for p in untested]).is_equal_to([4, 5])
+
+
+def test_a_hash_of_a_thousand_bits_is_compared() -> None:
+    """The planning does not overflow for the widest hashes."""
+    files = [_image(f"/{bit}.jpg", f"phash:32:{bit:0256x}") for bit in (0, 1)]
+
+    groups = DuplicateFinder(threshold=1).find(files)
+
+    assert_that(_grouped_names(groups)).is_equal_to([["0.jpg", "1.jpg"]])
