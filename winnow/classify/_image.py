@@ -19,9 +19,9 @@ from PIL import ExifTags, Image, UnidentifiedImageError
 from winnow._image_open import (
     EXIF_READ_ERRORS,
     ImageReadError,
-    log_damaged_exif,
     open_image_file,
     read_exif,
+    report_damaged_exif,
 )
 from winnow.exceptions import MediaError
 
@@ -126,39 +126,41 @@ def extract_exif(image: Image.Image) -> Mapping[str, str]:
     if not raw_exif:
         return {}
 
-    tags = _named_tags(image, raw_exif)
+    tags = dict(_named_tags(image, raw_exif))
     try:
         sub_ifd = raw_exif.get_ifd(ExifTags.IFD.Exif)
     except EXIF_READ_ERRORS as error:
-        log_damaged_exif(image, error)
+        report_damaged_exif(image, error)
         return tags
-    for name, value in _named_tags(image, sub_ifd).items():
+    for name, value in _named_tags(image, sub_ifd):
         tags.setdefault(name, value)
     return tags
 
 
-def _named_tags(image: Image.Image, ifd: Mapping[int, object]) -> dict[str, str]:
-    """Return the tags of one IFD that can be read and are not blank.
+def _named_tags(
+    image: Image.Image,
+    ifd: Mapping[int, object],
+) -> Iterator[tuple[str, str]]:
+    """Yield the tags of one IFD that can be read and are not blank.
 
-    Pillow decodes a base tag when it is asked for, so each can fail alone.
+    Pillow decodes a base tag when it is asked for, so each can fail alone. Two tags
+    can share a name; the caller decides which one counts.
 
     Args:
         image: The image, to name it when a tag is damaged.
         ifd: Raw values by tag number.
 
-    Returns:
-        Normalized values by tag name.
+    Yields:
+        Tag name and normalized value.
     """
-    tags: dict[str, str] = {}
     for tag_id in ifd:
         try:
             value = _stringify_exif_value(ifd[tag_id])
         except EXIF_READ_ERRORS as error:
-            log_damaged_exif(image, error)
+            report_damaged_exif(image, error)
             continue
         if value:
-            tags[ExifTags.TAGS.get(tag_id, str(tag_id))] = value
-    return tags
+            yield ExifTags.TAGS.get(tag_id, str(tag_id)), value
 
 
 def extract_text_chunks(image: Image.Image) -> Mapping[str, str]:

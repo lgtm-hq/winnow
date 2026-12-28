@@ -15,6 +15,7 @@ can use it.
 
 from __future__ import annotations
 
+import errno
 import struct
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
@@ -41,7 +42,11 @@ EXIF_READ_ERRORS: Final[tuple[type[Exception], ...]] = (
     OverflowError,
     struct.error,
 )
-"""What Pillow raises for damaged EXIF. ``MemoryError`` is not about the file."""
+"""What Pillow raises for damaged EXIF. ``MemoryError`` is not about the file.
+
+An ``OSError`` can also come from the disk, so whoever catches these hands the error
+to :func:`report_damaged_exif`, which raises it again if it does.
+"""
 
 _UNREPORTED: Final[Iterator[bool]] = iter((True,))
 """Yields ``True`` once, so that a missing decoder is logged once."""
@@ -157,26 +162,47 @@ def read_exif(image: Image.Image) -> Image.Exif:
     try:
         return image.getexif()
     except EXIF_READ_ERRORS as error:
-        log_damaged_exif(image, error)
+        report_damaged_exif(image, error)
     try:
         return image.getexif()
-    except EXIF_READ_ERRORS:
+    except EXIF_READ_ERRORS as error:
+        report_damaged_exif(image, error)
         return Image.Exif()
 
 
-def log_damaged_exif(image: Image.Image, error: Exception) -> None:
-    """Log that part of an image's EXIF is left out.
+def report_damaged_exif(image: Image.Image, error: Exception) -> None:
+    """Log that part of an image's EXIF is left out, unless the disk is to blame.
+
+    An ``OSError`` that Pillow raises itself has no ``errno``. One from the system
+    has, and says nothing about the EXIF. The exception is ``EINVAL``: that is what
+    seeking to a damaged, negative offset gives.
 
     Args:
         image: The image. Its file is named, or its format if it has none.
-        error: What Pillow raised.
+        error: One of :data:`EXIF_READ_ERRORS`, raised while reading the EXIF.
+
+    Raises:
+        OSError: The error itself, if reading the file failed.
     """
-    source = getattr(image, "filename", "") or f"{image.format} image"
-    logger.debug("ignoring damaged EXIF in {}: {!r}", source, error)
+    if isinstance(error, OSError) and error.errno not in (None, errno.EINVAL):
+        raise error
+    logger.debug("ignoring damaged EXIF in {}: {!r}", _source_name(image), error)
+
+
+def _source_name(image: Image.Image) -> str:
+    """Return what to call an image in a log line.
+
+    Args:
+        image: The image.
+
+    Returns:
+        Its file, or its format if it has none.
+    """
+    return str(getattr(image, "filename", "") or f"{image.format} image")
 
 
 def _settle_tiff_metadata(image: Image.Image) -> None:
-    """Read a TIFF's metadata before its pixels, and drop damaged pointers.
+    """Read a TIFF's metadata before its pixels, and drop what is damaged.
 
     Pillow reads it at the end of decoding a TIFF, before it checks whether the
     decoder failed. An error there would pass for damaged pixels. Pillow reads it
@@ -188,6 +214,13 @@ def _settle_tiff_metadata(image: Image.Image) -> None:
     """
     if not isinstance(image, TiffImagePlugin.TiffImageFile):
         return
+    xmp = image.info.get("xmp")
+    if isinstance(xmp, str):
+        # Stored as text, not bytes. Pillow decodes that as Latin-1 and then fails.
+        image.info["xmp"] = xmp.encode("latin-1")
+    elif xmp is not None and not isinstance(xmp, bytes):
+        logger.debug("ignoring XMP stored as numbers in {}", _source_name(image))
+        del image.info["xmp"]
     exif = read_exif(image)
     for pointer in TiffTags.TAGS_V2_GROUPS:
         if pointer not in exif:
@@ -195,5 +228,5 @@ def _settle_tiff_metadata(image: Image.Image) -> None:
         try:
             exif.get_ifd(pointer)
         except EXIF_READ_ERRORS as error:
-            log_damaged_exif(image, error)
+            report_damaged_exif(image, error)
             del exif[pointer]

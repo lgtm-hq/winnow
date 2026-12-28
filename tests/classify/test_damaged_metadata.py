@@ -6,6 +6,7 @@ Pillow does not write damaged EXIF.
 
 from __future__ import annotations
 
+import errno
 import struct
 import zlib
 from collections.abc import Callable, Mapping
@@ -15,7 +16,7 @@ from typing import Final
 import pytest
 from assertpy import assert_that
 from loguru import logger
-from PIL import Image
+from PIL import ExifTags, Image
 
 from winnow.classify import _image as image_module
 from winnow.classify import (
@@ -23,7 +24,8 @@ from winnow.classify import (
     detect_photo_or_graphic,
     detect_screenshot,
 )
-from winnow.exceptions import MediaError
+from winnow.exceptions import HashError, MediaError
+from winnow.hash import ImageHasher
 
 _FIXTURES: Final[Path] = Path(__file__).parents[1] / "media" / "fixtures"
 _SIZE: Final[tuple[int, int]] = (16, 16)
@@ -35,10 +37,13 @@ _CLASSIFIERS: Final[tuple[Callable[..., object], ...]] = (
 
 _PHOTOMETRIC: Final[int] = 0x0106
 _MAKE: Final[int] = 0x010F
+_ORIENTATION: Final[int] = 0x0112
 _XMP: Final[int] = 0x02BC
 _EXIF_IFD: Final[int] = 0x8769
 _GPS_IFD: Final[int] = 0x8825
 _ISO: Final[int] = 0x8827
+_FLASH_ENERGY: Final[int] = 0x920B
+_FLASH_ENERGY_AGAIN: Final[int] = 0xA20B
 _BYTE: Final[int] = 1
 _ASCII: Final[int] = 2
 _SHORT: Final[int] = 3
@@ -50,7 +55,9 @@ _Entry = tuple[int, int, bytes]
 
 _FAR: Final[_Entry] = (_LONG, 1, b"\xf0\xff\xff\xff")
 _LOOP: Final[_Entry] = (_LONG, 1, struct.pack("<L", 8))
+"""Points back to the base directory of the block :func:`_exif` writes."""
 _NEGATIVE: Final[_Entry] = (_SIGNED_LONG, 1, b"\xff\xff\xff\xff")
+_TURNED: Final[_Entry] = (_SHORT, 1, struct.pack("<HH", 6, 0))
 
 
 def _directory(entries: Mapping[int, _Entry]) -> bytes:
@@ -68,18 +75,24 @@ def _directory(entries: Mapping[int, _Entry]) -> bytes:
     return struct.pack("<H", len(entries)) + body + bytes(4)
 
 
-def _exif(changes: Mapping[int, _Entry] | None = None) -> bytes:
+def _exif(
+    changes: Mapping[int, _Entry] | None = None,
+    *,
+    sub_changes: Mapping[int, _Entry] | None = None,
+) -> bytes:
     """Return an EXIF block with a Make, an ISO in its ExifIFD, and a GPS block.
 
     Args:
         changes: Base entries to add or replace.
+        sub_changes: ExifIFD entries to add or replace.
 
     Returns:
         The block, from its byte order mark on.
     """
     changes = changes or {}
     count = len({_MAKE, _EXIF_IFD, _GPS_IFD} | set(changes))
-    base_size, sub_size = 2 + count * 12 + 4, 2 + 12 + 4
+    sub = {_ISO: (_SHORT, 1, struct.pack("<HH", 400, 0)), **(sub_changes or {})}
+    base_size, sub_size = 2 + count * 12 + 4, 2 + len(sub) * 12 + 4
     entries: dict[int, _Entry] = {
         _MAKE: (_ASCII, 4, b"Cam\0"),
         _EXIF_IFD: (_LONG, 1, struct.pack("<L", 8 + base_size)),
@@ -89,7 +102,7 @@ def _exif(changes: Mapping[int, _Entry] | None = None) -> bytes:
         b"II*\0"
         + struct.pack("<L", 8)
         + _directory({**entries, **changes})
-        + _directory({_ISO: (_SHORT, 1, struct.pack("<HH", 400, 0))})
+        + _directory(sub)
         + _directory({1: (_ASCII, 2, b"N\0\0\0")})
     )
 
@@ -113,6 +126,8 @@ def _write_tiff(
     *,
     changes: Mapping[int, _Entry],
     compression: str = "raw",
+    loop: int | None = None,
+    image: Image.Image | None = None,
 ) -> Path:
     """Write a small TIFF that has a Make and the given entries.
 
@@ -120,11 +135,14 @@ def _write_tiff(
         path: File to write.
         changes: Entries to add to the file's directory.
         compression: Pillow's name of the compression.
+        loop: Pointer tag to add that points back to the file's own directory.
+        image: The picture; a plain one when not given.
 
     Returns:
         The path.
     """
-    Image.new("RGB", _SIZE, (200, 10, 30)).save(path, compression=compression)
+    picture = image or Image.new("RGB", _SIZE, (200, 10, 30))
+    picture.save(path, compression=compression)
     data = path.read_bytes()
     data += bytes(len(data) % 2)
     (start,) = struct.unpack_from("<L", data, 4)
@@ -137,6 +155,8 @@ def _write_tiff(
             start + 2 + index * 12,
         )
         entries[tag] = (kind, number, value)
+    if loop is not None:
+        entries[loop] = (_LONG, 1, struct.pack("<L", len(data)))
     path.write_bytes(
         data[:4]
         + struct.pack("<L", len(data))
@@ -169,6 +189,15 @@ def _write_png(path: Path, *chunks: tuple[bytes, bytes], after: bool = False) ->
     )
     path.write_bytes(data[:at] + extra + data[at:])
     return path
+
+
+def _fail_on_disk(*_: object) -> None:
+    """Stand in for a read that the disk fails.
+
+    Raises:
+        OSError: Always.
+    """
+    raise OSError(errno.EIO, "disk failed")
 
 
 def _read(path: Path) -> tuple[dict[str, str], dict[str, str], str | None]:
@@ -243,6 +272,56 @@ def test_damaged_sub_block_keeps_the_base_block(
     assert_that("ISOSpeedRatings" in tags).is_equal_to(block == _GPS_IFD)
 
 
+@pytest.mark.parametrize("block", [_EXIF_IFD, _GPS_IFD], ids=["exif", "gps"])
+@pytest.mark.parametrize("suffix", ["jpg", "png", "webp", "tiff", "lzw.tiff"])
+def test_looping_pointer_gives_a_result(
+    tmp_path: Path,
+    suffix: str,
+    block: int,
+) -> None:
+    """A sub-block pointer back to the base block is followed once."""
+    path = tmp_path / f"image.{suffix}"
+    if suffix.endswith("tiff"):
+        compression = "tiff_lzw" if suffix.startswith("lzw") else "raw"
+        _write_tiff(path, changes={}, compression=compression, loop=block)
+    else:
+        _write_image(path, exif=_exif({block: _LOOP}))
+
+    tags, _, _ = _read(path)
+
+    assert_that(tags).contains_entry({"Make": "Cam"})
+    with Image.open(path) as image:
+        looped = image.getexif().get_ifd(block)
+    # The block holds the base block's own pointer again, so this is a loop.
+    assert_that(looped).contains_key(_MAKE, block)
+
+
+@pytest.mark.parametrize("suffix", ["jpg", "png", "webp"])
+@pytest.mark.parametrize("block", ["base", "exif"])
+def test_two_tags_with_one_name_keep_their_order(
+    tmp_path: Path,
+    suffix: str,
+    block: str,
+) -> None:
+    """The last of two tags counts in the base block, the first in the ExifIFD."""
+    pair: dict[int, _Entry] = {
+        _FLASH_ENERGY: (_SHORT, 1, struct.pack("<HH", 1, 0)),
+        _FLASH_ENERGY_AGAIN: (_SHORT, 1, struct.pack("<HH", 2, 0)),
+    }
+    exif = _exif(pair) if block == "base" else _exif(sub_changes=pair)
+    path = _write_image(tmp_path / f"image.{suffix}", exif=exif)
+    with Image.open(path) as image:
+        raw = image.getexif()
+        source = raw if block == "base" else raw.get_ifd(ExifTags.IFD.Exif)
+        in_order = [str(source[tag]) for tag in source if tag in pair]
+    assert_that(in_order).is_length(2)
+
+    tags, _, _ = _read(path)
+
+    expected = in_order[-1] if block == "base" else in_order[0]
+    assert_that(tags).contains_entry({"FlashEnergy": expected})
+
+
 @pytest.mark.parametrize("suffix", ["jpg", "png", "webp"])
 def test_damaged_tag_keeps_the_other_tags(tmp_path: Path, suffix: str) -> None:
     """A tag that Pillow lists but cannot return costs only itself."""
@@ -301,7 +380,6 @@ def test_heic_with_damaged_sub_block_keeps_the_base_block(tmp_path: Path) -> Non
     "changes",
     [
         pytest.param({_EXIF_IFD: _FAR}, id="exif-out-of-range"),
-        pytest.param({_EXIF_IFD: _LOOP}, id="exif-loop"),
         pytest.param({_EXIF_IFD: _NEGATIVE}, id="exif-negative"),
         pytest.param({_GPS_IFD: _FAR}, id="gps-out-of-range"),
         pytest.param({_GPS_IFD: _NEGATIVE}, id="gps-negative"),
@@ -341,6 +419,77 @@ def test_tiff_with_damaged_pixels_and_metadata_still_fails(
     for classify in _CLASSIFIERS:
         with pytest.raises(MediaError, match="could not read image"):
             classify(path)
+
+
+@pytest.mark.parametrize("compression", ["raw", "tiff_lzw"])
+@pytest.mark.parametrize(
+    "xmp",
+    [
+        pytest.param((_BYTE, 4, b"<x/>"), id="bytes"),
+        pytest.param((_ASCII, 4, b"<x>\0"), id="text"),
+        pytest.param((_SHORT, 2, b"<x/>"), id="numbers"),
+        pytest.param((_LONG, 1, b"<x/>"), id="one-number"),
+    ],
+)
+def test_turned_tiff_with_damaged_xmp_is_still_turned(
+    tmp_path: Path,
+    xmp: _Entry,
+    compression: str,
+) -> None:
+    """XMP of the wrong type costs neither the pixels nor their orientation."""
+    stored = Image.linear_gradient("L").resize((24, 16)).convert("RGB")
+    path = _write_tiff(
+        tmp_path / "image.tiff",
+        changes={_ORIENTATION: _TURNED, _XMP: xmp},
+        compression=compression,
+        image=stored,
+    )
+    shown = stored.transpose(Image.Transpose.ROTATE_270)
+
+    tags, _, _ = _read(path)
+
+    assert_that(tags).contains_entry({"Make": "Cam"})
+    with image_module.open_image(path) as image:
+        assert_that(image.size).is_equal_to((16, 24))
+        assert_that(image.tobytes()).is_equal_to(shown.tobytes())
+
+
+@pytest.mark.parametrize("reader", ["load_from_fp", "get_ifd"])
+def test_disk_error_in_a_tiff_is_not_taken_for_damage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reader: str,
+) -> None:
+    """A failing disk fails the file; no result is made without its orientation."""
+    path = _write_tiff(
+        tmp_path / "image.tiff",
+        changes={_ORIENTATION: _TURNED},
+        loop=_EXIF_IFD,
+    )
+    monkeypatch.setattr(Image.Exif, reader, _fail_on_disk)
+
+    with pytest.raises(HashError):
+        ImageHasher().hash_file(path)
+    for classify in _CLASSIFIERS:
+        with pytest.raises(MediaError, match="could not read image"):
+            classify(path)
+
+
+@pytest.mark.parametrize("reader", ["load", "get_ifd", "__getitem__"])
+def test_disk_error_is_not_taken_for_damaged_exif(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reader: str,
+) -> None:
+    """An error of the system while EXIF is read is raised, not logged."""
+    path = _write_image(tmp_path / "image.png", exif=_exif())
+
+    with image_module.open_image(path) as image:
+        monkeypatch.setattr(Image.Exif, reader, _fail_on_disk)
+        with pytest.raises(OSError, match="disk") as caught:
+            image_module.extract_exif(image)
+
+    assert_that(caught.value.errno).is_equal_to(errno.EIO)
 
 
 @pytest.mark.parametrize("after", [False, True], ids=["before", "after"])
