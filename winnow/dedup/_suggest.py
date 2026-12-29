@@ -13,6 +13,7 @@ from winnow.models import relations as rel
 from winnow.models.evidence import Claim, Observation, ParseStatus, SourceKind
 from winnow.models.relations import ComparisonStatus, PairEvidence, RelationReason
 from winnow.models.relations import RelationTier as Tier
+from winnow.models.scan import DecodedCluster, ExactCluster
 from winnow.models.suggestion import BestCopyDecision, CopyEvidence, Rule, RuleResult
 from winnow.models.suggestion import SuggestionStatus as Status
 
@@ -256,10 +257,43 @@ def _decide(
     return (Status.UNIQUE if len(top) == 1 else _TIE), top
 
 
+class _DecodedEdges(_Graph):
+    """Build just the requested row. A decoded match can only win on provenance."""
+
+    def __init__(
+        self,
+        group: DecodedCluster,
+        facts: dict[str, _Facts],
+        losses: dict[str, set[str]],
+    ) -> None:
+        super().__init__()
+        self.byte = {i: g[0] for g in group.groups for i in g}
+        self.match, self.facts = group.match, facts
+        # Camera and capture time can only beat a file with neither.
+        # No cycle is possible, so keep one witness for each loss.
+        for a in facts:
+            if facts[a].acquisition == _CAPTURE:
+                for b, r in self[a].items():
+                    if r.winner == a and not losses[b]:
+                        losses[b].add(a)
+
+    def __missing__(self, a: str) -> dict[str, _Result]:
+        links = {}
+        for b, facts in self.facts.items():
+            if a == b:
+                continue
+            same = self.byte[a] == self.byte[b]
+            r = _BYTES if same else _compare(self.match, self.facts[a], facts)
+            if r.winner:
+                r = r._replace(winner=a if r.winner == self.match.a else b)
+            links[b] = r
+        return links
+
+
 def suggest_best(
     candidates: Iterable[str],
     *,
-    relations: Iterable[PairEvidence],
+    relations: Iterable[PairEvidence] | ExactCluster | DecodedCluster,
     observations: Iterable[CopyEvidence],
     policy: Literal[1] = 1,
 ) -> BestCopyDecision:
@@ -271,8 +305,27 @@ def suggest_best(
     """
     ids = tuple(sorted(candidates))
     facts = {k: _Facts() for k in ids} | _inspect(ids, observations)
+    refs = {i for f in facts.values() for i in f.ids | f.screens}
+    if (
+        isinstance(relations, (ExactCluster, DecodedCluster))
+        and tuple(sorted(relations.member_ids)) != ids
+    ):
+        raise ValueError("foreign cluster")
+    if isinstance(relations, ExactCluster):
+        return BestCopyDecision(
+            policy_version=policy,
+            candidate_ids=ids,
+            preferred_ids=ids,
+            status=_TIE,
+            rule_results=(_BYTES.explain((ids[0], ids[1])),),
+            observation_ids=tuple(sorted(refs)),
+        )
     edges: _Graph = {k: {} for k in ids}
     losses: dict[str, set[str]] = {k: set() for k in ids}
+
+    if isinstance(relations, DecodedCluster):
+        edges = _DecodedEdges(relations, facts, losses)
+        relations = ()
     for pair in relations:
         a, b = pair.a, pair.b
         if a not in edges or b not in edges or b in edges[a]:
@@ -290,7 +343,6 @@ def suggest_best(
             rows.append(edges[loser][winner].explain(edge))
     if status == Status.INSUFFICIENT_EVIDENCE:
         rows.append(_NEED_TWO if len(losses) < 2 else _INCOMPLETE)
-    refs = {i for f in facts.values() for i in f.ids | f.screens}
     return BestCopyDecision(
         policy_version=policy,
         candidate_ids=ids,

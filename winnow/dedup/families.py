@@ -12,11 +12,12 @@ from winnow.models.relations import (
     RelationReason,
     RelationTier,
 )
-from winnow.models.scan import ExactCluster, Family
+from winnow.models.scan import DecodedCluster, ExactCluster, Family
 
 
 def build_families(
-    pairs: Sequence[PairEvidence], exact_clusters: Sequence[ExactCluster]
+    pairs: Sequence[PairEvidence],
+    exact_clusters: Sequence[ExactCluster | DecodedCluster],
 ) -> tuple[Family, ...]:
     """Join positive pairs, keeping similar-only bridges out of copy sets."""
     positive = [p for p in pairs if p.status == ComparisonStatus.MATCH]

@@ -177,7 +177,7 @@ def _has_detail_both_ways(image: Image.Image) -> bool:
         return False
     for curve in _curvatures(p):
         counts = curve.histogram()
-        total = sum(value * count for value, count in enumerate(counts))
+        total = sum(curve.tobytes())  # Each grey sample is one byte.
         if total < 1.5 * sum(counts) or sum(counts[3:]) < 116:
             return False
     return True

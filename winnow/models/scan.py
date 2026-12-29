@@ -115,6 +115,17 @@ class ExactCluster(_Record):
         return n * (n - 1) // 2
 
 
+class DecodedCluster(_Record):
+    """One decoded match, including its digest, shared by groups of byte copies."""
+
+    match: PairEvidence
+    groups: tuple[tuple[Sha256Hex, ...], ...] = Field(min_length=2)
+
+    @property
+    def member_ids(self) -> tuple[str, ...]:
+        return tuple(i for group in self.groups for i in group)
+
+
 class Family(_Record):
     """Positive connections, with separate sets for best-copy decisions."""
 
@@ -163,6 +174,7 @@ class ScanReport(Inventory):
     run_id: Count | None = None
     profiles: tuple[ComparisonProfile, ...]
     threshold: Count | None = None
+    decoded_clusters: tuple[DecodedCluster, ...] = ()
     pairs: tuple[PairEvidence, ...]
     other_no_match_count: Count
     families: tuple[Family, ...]
