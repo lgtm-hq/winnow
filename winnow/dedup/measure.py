@@ -498,6 +498,22 @@ def _overlap_boxes(
     return box_a, box_b
 
 
+def _smooth_residual(
+    a: Image.Image, b: Image.Image, box_a: _BoxF, box_b: _BoxF
+) -> float:
+    """Compare smooth pixels from the whole overlap.
+
+    A sparse look also likes a whole-pixel shift for a copy that was really
+    rescaled by a fraction of a percent.
+    """
+    x, y, r, d = box_a
+    cap = min(1.0, _MEASURE_SIDE / max(r - x, d - y))
+    size = (max(1, round((r - x) * cap)), max(1, round((d - y) * cap)))
+    first = np.asarray(a.resize(size, _BIL, box=box_a).convert("L"), "i2")
+    second = np.asarray(b.resize(size, _BIL, box=box_b).convert("L"), "i2")
+    return float(np.abs(first - second).mean())
+
+
 def _integer_overlap(
     a: Image.Image, b: Image.Image, box_a: _BoxF, box_b: _BoxF
 ) -> tuple[_BoxF, _BoxF]:
@@ -522,6 +538,7 @@ def _integer_overlap(
         end = min(mid + 8, math.ceil(max(lo, hi)) + 1)
         return range(start, end + 1)
 
+    fitted = box_a, box_b
     best = np.abs(sample(a, box_a) - sample(b, box_b)).sum()
     for dx in shifts(u - x, s - r):
         for dy in shifts(v - y, t - d):
@@ -534,7 +551,11 @@ def _integer_overlap(
             error = np.abs(sample(a, ca) - sample(b, cb)).sum()
             if error < best:
                 best, box_a, box_b = error, ca, cb
-    return box_a, box_b
+    if (box_a, box_b) == fitted or _smooth_residual(
+        a, b, box_a, box_b
+    ) < _smooth_residual(a, b, *fitted):
+        return box_a, box_b
+    return fitted
 
 
 def _measure_ordered(
@@ -624,7 +645,8 @@ def measure_picture_pair(
     all digit pairs registered from a nominal 12 px in the default font
     (black, grey or blue on white), both clean and at matching JPEG quality
     down to 50. Differently compressed pairs can need larger type.
-    A point becoming a comma at 12 px may be missed. Halving and restoring
+    A point becoming a comma, or l becoming I, may be missed up to 16 px. So can
+    edits in pale text when each copy has its own grain. Halving and restoring
     text or shifting halftone by half a pixel can register as changes.
     Boxes can split at tile boundaries. Fine changes of hue alone, low-contrast
     marks, local blur and mosaics that preserve average colour may go unseen.

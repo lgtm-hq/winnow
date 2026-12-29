@@ -289,6 +289,33 @@ def test_isolated_stroke_contrast_boundary() -> None:
         assert_that(count).is_equal_to(0 if contrast == 70 else 16)
 
 
+@pytest.mark.parametrize(
+    ("noise", "finer", "limit"),
+    [(2, False, 70), (6, False, 96), (20, False, 208), (20, True, 102)],
+    ids=["floor", "sixteen-times", "cap", "broad"],
+)
+def test_noise_limits(noise: int, finer: bool, limit: int) -> None:
+    """Noise on shared edges raises the limit up to a cap. Broad strokes keep 102."""
+    a = np.full((64, 64), 255, dtype="u1")
+    a[:, :24:4] = a[:, 1:24:4] = 100
+    b = a.copy()
+    b[:, :24] -= noise
+    for contrast in (limit, limit + 1):
+        b[30:36, 40:46] = 255 - contrast
+        count, _ = measure._strokes(a, b, (0, 0, 64, 64), finer=finer)
+        assert_that(count > 0).is_equal_to(contrast > limit)
+
+
+def test_crop_with_a_slightly_smaller_scale() -> None:
+    """A whole-pixel shift may not replace a real scale of 0.2 percent less."""
+    a = _small_page(827, 1169, 3)
+    b = a.crop((0, 40, 827, 1169)).resize((826, 1127), Image.Resampling.LANCZOS)
+    result = measure_picture_pair(a, b)
+    assert_that((result.changed_area, result.changed_area_unmapped)).is_equal_to(
+        (0.0, 0.0)
+    )
+
+
 def test_luma_seed_boundary() -> None:
     """A thin stripe straddles the 0.18 seed after the 3x3 binomial blur."""
     a = np.full((32, 32, 3), 160, dtype="f4")
