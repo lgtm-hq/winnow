@@ -198,7 +198,7 @@ def test_walk_files_honours_max_depth(tmp_path: Path) -> None:
 def test_walk_policy_from_config_copies_discovery_settings() -> None:
     """The policy carries the config's patterns, symlink policy and depth."""
     config = WinnowConfig(
-        paths=PathSettings(exclude_patterns=["*.tmp"]),
+        paths=PathSettings(exclude_patterns=("*.tmp",)),
         organize=OrganizeSettings(max_depth=3),
         follow_symlinks=True,
         symlink_policy=SymlinkPolicy.FOLLOW,

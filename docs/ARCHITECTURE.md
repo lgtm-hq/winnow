@@ -94,8 +94,10 @@ Phase 2 UI talks HTTP only.
 
 ## Domain models (implemented)
 
-All shared data shapes use **Pydantic v2** with `validate_assignment=True`. Enumerations
-use **`StrEnum` with `auto()`** so JSON/OpenAPI values stay stable.
+All shared data shapes use **Pydantic v2**. Settings models are frozen and store
+sequences as tuples. Use `winnow.config.with_changes(config, changes)` to validate
+dotted keys together and return a new configuration. Enumerations use **`StrEnum` with
+`auto()`** so JSON/OpenAPI values stay stable.
 
 | Module                 | Types                                     | Role                              |
 | ---------------------- | ----------------------------------------- | --------------------------------- |

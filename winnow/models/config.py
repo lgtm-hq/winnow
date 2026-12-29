@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Self
+from typing import Annotated, Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidateAs, model_validator
 
 from winnow.models.enums import HashAlgorithm, MediaCategory, SortOrder, SymlinkPolicy
 
@@ -14,30 +15,46 @@ DEFAULT_HASH_DISTANCE_THRESHOLD = 8
 """Default maximum Hamming distance for two perceptual hashes to match."""
 
 
-class CacheSettings(BaseModel):
-    """Cache behavior used by duplicate scanning and metadata extraction."""
+class _Settings(BaseModel):
+    """Freeze settings and validate replacements even through Pydantic's copy API."""
 
-    model_config = ConfigDict(validate_assignment=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    def model_copy(
+        self,
+        *,
+        update: Mapping[str, object] | None = None,
+        deep: bool = False,
+    ) -> Self:
+        """Keep ordinary copy semantics without accepting unchecked field values."""
+        if not update:
+            copied: Self = super().model_copy(deep=deep)
+            return copied
+        source = super().model_copy(deep=True) if deep else self
+        result: Self = type(self).model_validate({**dict(source), **update})
+        result.model_fields_set.intersection_update(self.model_fields_set.union(update))
+        return result
+
+
+class CacheSettings(_Settings):
+    """Cache behavior used by duplicate scanning and metadata extraction."""
 
     enabled: bool = True
     directory: Path = Field(default_factory=lambda: Path.home() / ".cache" / "winnow")
 
 
-class PathSettings(BaseModel):
+class PathSettings(_Settings):
     """Optional output and filtering paths used by future CLI workflows."""
-
-    model_config = ConfigDict(validate_assignment=True, extra="forbid")
 
     output_dir: Path | None = None
     quarantine_dir: Path | None = None
-    include_patterns: list[str] = Field(default_factory=list)
-    exclude_patterns: list[str] = Field(default_factory=list)
+    # Keep list validation and its error messages for existing config files.
+    include_patterns: Annotated[tuple[str, ...], ValidateAs(list[str], tuple)] = ()
+    exclude_patterns: Annotated[tuple[str, ...], ValidateAs(list[str], tuple)] = ()
 
 
-class OrganizeSettings(BaseModel):
+class OrganizeSettings(_Settings):
     """Settings for the organize pipeline (discovery and later steps)."""
-
-    model_config = ConfigDict(validate_assignment=True, extra="forbid")
 
     max_depth: int | None = Field(default=None, ge=0)
 
@@ -54,14 +71,12 @@ _ROUTING_FOLDER_FIELDS: tuple[str, ...] = (
 )
 
 
-class RoutingSettings(BaseModel):
+class RoutingSettings(_Settings):
     """Special-folder names and thresholds used when routing classified media.
 
     Folder names are directory prefixes under the organize destination root.
     ``duplicates`` is a name only; the dedup step owns that tree.
     """
-
-    model_config = ConfigDict(validate_assignment=True, extra="forbid")
 
     enabled: bool = True
     screenshots: str = "Screenshots"
@@ -121,10 +136,8 @@ def _check_folder_name(*, field_name: str, value: str) -> None:
         raise ValueError(f"routing.{field_name} must not look like a year folder")
 
 
-class WinnowConfig(BaseModel):
+class WinnowConfig(_Settings):
     """Application configuration loaded from files and environment overrides."""
-
-    model_config = ConfigDict(validate_assignment=True, extra="forbid")
 
     hash_algorithm: HashAlgorithm = HashAlgorithm.SHA256
     exact_hash_match_threshold: float = Field(default=1.0, ge=0.0, le=1.0)
@@ -133,10 +146,10 @@ class WinnowConfig(BaseModel):
         ge=0,
     )
     sort_order: SortOrder = SortOrder.BY_QUALITY
-    media_categories: list[MediaCategory] = Field(
-        default_factory=lambda: [MediaCategory.ALL],
-    )
-    source_dirs: list[Path] = Field(default_factory=list)
+    media_categories: Annotated[
+        tuple[MediaCategory, ...], ValidateAs(list[MediaCategory], tuple)
+    ] = (MediaCategory.ALL,)
+    source_dirs: Annotated[tuple[Path, ...], ValidateAs(list[Path], tuple)] = ()
     dry_run: bool = True
     min_similarity: float = Field(default=0.95, ge=0.0, le=1.0)
     keep_highest_quality: bool = True

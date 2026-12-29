@@ -52,7 +52,7 @@ def test_cache_settings_rejects_removed_ttl_field() -> None:
 def test_winnow_config_validation() -> None:
     """WinnowConfig validates similarity bounds and source directories."""
     config = WinnowConfig(
-        source_dirs=[Path("/media/photos"), Path("/media/videos")],
+        source_dirs=(Path("/media/photos"), Path("/media/videos")),
         min_similarity=0.8,
         dry_run=False,
     )
@@ -169,3 +169,49 @@ def test_routing_settings_rejects_unknown_keys() -> None:
     """RoutingSettings forbids unknown fields."""
     with pytest.raises(ValidationError):
         RoutingSettings.model_validate({"memes": "Memes"})
+
+
+def test_rejected_symlink_assignment_leaves_config_unchanged() -> None:
+    """A rejected flag cannot contradict the active symlink policy."""
+    config = WinnowConfig()
+    before = config.model_dump()
+    with pytest.raises(ValidationError):
+        config.follow_symlinks = True
+    assert_that(config.model_dump()).is_equal_to(before)
+
+
+def test_rejected_routing_folder_assignment_leaves_settings_unchanged() -> None:
+    """A rejected folder cannot escape the destination root."""
+    settings = RoutingSettings()
+    before = settings.model_dump()
+    with pytest.raises(ValidationError):
+        settings.screenshots = ".."
+    assert_that(settings.model_dump()).is_equal_to(before)
+
+
+def test_rejected_nested_routing_assignment_leaves_config_unchanged() -> None:
+    """A rejected duplicate cannot change a nested folder name."""
+    config = WinnowConfig()
+    before = config.model_dump()
+    with pytest.raises(ValidationError):
+        config.routing.screenshots = "Graphics"
+    assert_that(config.model_dump()).is_equal_to(before)
+
+
+def test_settings_hold_no_mutable_collection() -> None:
+    """Settings reject assignment and detach sequence inputs even on copies."""
+    names = ["a"]
+    original = WinnowConfig.model_validate({"source_dirs": names})
+    copy = original.model_copy(update={"paths": {"include_patterns": names}})
+    names.append("b")
+    assert_that(copy.source_dirs).is_equal_to((Path("a"),))
+    assert_that(copy.paths.include_patterns).is_equal_to(("a",))
+    with pytest.raises(ValidationError):
+        copy.routing.model_copy(update={"screenshots": ".."})
+    for model in (copy, copy.routing, copy.paths, copy.cache, copy.organize):
+        before = model.model_dump()
+        for field, value in model:
+            assert_that(isinstance(value, list | dict | set)).is_false()
+            with pytest.raises(ValidationError, match="frozen_instance"):
+                setattr(model, field, value)
+        assert_that(model.model_dump()).is_equal_to(before)
