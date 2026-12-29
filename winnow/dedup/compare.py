@@ -420,7 +420,8 @@ def compare_images(
         workers: Maximum threads, or one for synchronous execution.
         profile: Profile bound by the caller for this scan.
         cache_bytes: Maximum retained pixel bytes across all workers.
-        screen_captures: Marked paths, optionally mapped to marker observation IDs.
+        screen_captures: Marked paths, or paths mapped to marker observation IDs.
+            An empty tuple means no marker.
         threshold: Optional pHash distance limit used by the finder.
 
     Yields:
@@ -431,6 +432,8 @@ def compare_images(
     """
     if workers < 1 or cache_bytes < 0:
         raise ValueError("workers must be positive and cache_bytes nonnegative")
+    if isinstance(screen_captures, Mapping):
+        screen_captures = {p: ids for p, ids in screen_captures.items() if ids}
     scan = _Scan(files, profile, _Pictures(cache_bytes), screen_captures, threshold)
     sizes = Counter(f.size for f in files.values())
     pool = ThreadPoolExecutor(workers) if workers > 1 else None

@@ -16,8 +16,9 @@ class _Record(BaseModel):
 class CopyEvidence(_Record):
     """What the caller actually inspected for one candidate.
 
-    Set metadata_read only after running the same embedded metadata readers
-    across the family. A successful empty read leaves no trace in EvidenceSet.
+    Before setting metadata_read, check detection identified a supported
+    picture and the same readers ran successfully. ExifReader can silently
+    return nothing on non-images.
     Supply duration_seconds only for comparable, measured timelines.
     """
 
@@ -61,12 +62,19 @@ class BestCopyDecision(_Record):
     def _consistent(self) -> Self:
         """Reject contradictory preferences and references outside this family."""
         top = set(self.preferred_ids)
-        if len(set(self.candidate_ids)) != len(self.candidate_ids):
+        members = set(self.candidate_ids)
+        if len(members) != len(self.candidate_ids):
             raise ValueError("duplicate candidate")
-        if not top.issubset(self.candidate_ids) or len(top) != len(self.preferred_ids):
+        if not top.issubset(members) or len(top) != len(self.preferred_ids):
             raise ValueError("invalid preferred members")
         if (self.status is SuggestionStatus.UNIQUE) != (len(top) == 1) or (
             self.status is SuggestionStatus.TIE
         ) != (len(top) > 1):
             raise ValueError("preferences disagree with status")
+        for row in self.rule_results:
+            pair = row.pair or ()
+            if not members.issuperset(pair) or (
+                row.preferred_id is not None and row.preferred_id not in pair
+            ):
+                raise ValueError("invalid rule result references")
         return self

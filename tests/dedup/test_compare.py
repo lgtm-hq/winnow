@@ -329,6 +329,12 @@ def test_rediscovered_file_and_occurrence_cap(tmp_path: Path) -> None:
         [RelationReason.FILE_CHANGED, RelationReason.SCREEN_CAPTURE, None]
     )
     assert_that(pairs[-1].tier).is_equal_to(RelationTier.SAME_PICTURE)
+    markers = {b: ("marker",), c: ()}
+    pairs = list(
+        compare.compare_images(files, [CandidateBatch(hints)], screen_captures=markers)
+    )
+    assert_that(pairs[1].observation_ids).is_equal_to(("marker",))
+    assert_that(pairs[2].tier).is_equal_to(RelationTier.SAME_PICTURE)
 
 
 def test_interrupt_closes_pool(tmp_path: Path) -> None:
