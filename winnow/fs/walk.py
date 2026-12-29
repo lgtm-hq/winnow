@@ -574,10 +574,12 @@ class _Link:
         entry: The link.
         depth: Depth of the directory that lists it.
         again: Whether an earlier visit of that directory put it aside too.
+        location: Where the directory that lists it leads.
         state: Exclusion state of the directory that lists it.
     """
 
     entry: os.DirEntry[str]
+    location: Path
     depth: int
     again: bool
     state: ExclusionState = ()
@@ -617,6 +619,8 @@ class _Walker:
         self._unreadable: set[Path] = set()
         # Names already passed on, by location (path patterns under FOLLOW only).
         self._passed: dict[Path, set[str]] = {}
+        # Entries with a reported issue, by location and name.
+        self._failed: set[tuple[Path, str]] = set()
         # Excludes another path may still lift; reported when the walk ends.
         self._pending_excluded: dict[tuple[Path, str], WalkEvent] = {}
         # Under FOLLOW, a heap of the links found and not visited yet.
@@ -646,8 +650,13 @@ class _Walker:
                         depth=link.depth + 1,
                         state=self._advance_state(link.state, link.entry.name),
                     )
-            elif not link.again:
-                yield from self._pass_on(link.entry, judged)
+            else:
+                yield from self._pass_on(
+                    link.entry,
+                    judged,
+                    location=link.location,
+                    again=link.again,
+                )
         for event in self._pending_excluded.values():
             self._on_event(event)
         if self._visited and not self._scope.root_unchanged():
@@ -826,11 +835,22 @@ class _Walker:
                 if passed is not None:
                     passed.add(entry.name)
                     self._pending_excluded.pop((location, entry.name), None)
-                link = _Link(entry, depth=depth, again=seen_before, state=state)
-                self._put_aside(link)
+                self._put_aside(
+                    _Link(
+                        entry,
+                        location=location,
+                        depth=depth,
+                        again=seen_before,
+                        state=state,
+                    ),
+                )
             elif passed is None:
-                if not again:
-                    yield from self._pass_on(entry, judged)
+                yield from self._pass_on(
+                    entry,
+                    judged,
+                    location=location,
+                    again=again,
+                )
             else:
                 yield from self._emit_stateful(entry, location, judged, linked)
 
@@ -853,9 +873,12 @@ class _Walker:
             The entry when admitted for the first time.
         """
         name, passed = entry.name, self._passed[location]
-        if name in passed:
-            return
-        if isinstance(judged, WalkEvent) and judged.message == _EXCLUDED_BY_NAME:
+        again = name in passed
+        if (
+            not again
+            and isinstance(judged, WalkEvent)
+            and judged.message == _EXCLUDED_BY_NAME
+        ):
             try:
                 defer = linked or entry.is_symlink()
             except OSError:
@@ -865,7 +888,7 @@ class _Walker:
                 return
         passed.add(name)
         self._pending_excluded.pop((location, name), None)
-        yield from self._pass_on(entry, judged)
+        yield from self._pass_on(entry, judged, location=location, again=again)
 
     def _put_aside(self, link: _Link) -> None:
         """Keep a link until everything with a real name was visited.
@@ -884,17 +907,32 @@ class _Walker:
         self,
         entry: os.DirEntry[str],
         judged: WalkEvent | _Found,
+        *,
+        location: Path,
+        again: bool,
     ) -> Iterator[os.DirEntry[str]]:
         """Yield an admitted file or report why an entry is not admitted.
+
+        An issue is reported even for an entry passed on before: the later
+        path may be the only one on which what lies below it is admitted.
 
         Args:
             entry: The entry.
             judged: What the walk found it to be.
+            location: Where the directory listing it leads.
+            again: Whether the entry was passed on before.
 
         Yields:
             The entry, when it is admitted.
         """
-        if isinstance(judged, WalkEvent):
+        if isinstance(judged, WalkEvent) and judged.is_issue:
+            key = (location, entry.name)
+            if key not in self._failed:
+                self._failed.add(key)
+                self._on_event(judged)
+        elif again:
+            return
+        elif isinstance(judged, WalkEvent):
             self._on_event(judged)
         else:
             yield entry

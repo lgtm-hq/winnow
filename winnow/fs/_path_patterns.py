@@ -6,6 +6,9 @@ list such a folder again exactly when that can change something, the walk
 carries, per pattern, the positions in the pattern still open after the path
 so far (its exclusion state). Two paths with the same state exclude the same
 entries below, whatever their names.
+
+The number of states is small for real folders. It can double with every
+pattern of the form ``*/name/*`` when links lead back into all those folders.
 """
 
 from __future__ import annotations

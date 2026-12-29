@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import ntpath
 import os
 from fnmatch import fnmatch
@@ -1074,3 +1075,32 @@ def test_walk_files_follow_matches_plain_listing_on_random_trees(
         assert_that(
             found == expected if policy.max_depth is not None else expected <= found
         ).is_true()
+
+
+@pytest.mark.parametrize("linked", [False, True], ids=["folder", "link"])
+def test_walk_files_follow_reports_read_error_on_a_later_path_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    linked: bool,
+) -> None:
+    """An error met only when a folder is listed again is never swallowed."""
+    _touch(tmp_path / (".e" if linked else ".d/s") / "x.jpg")
+    (tmp_path / ".d").mkdir(exist_ok=True)
+    if linked:
+        (tmp_path / ".d" / "s").symlink_to(tmp_path / ".e")
+    for name in "abc":
+        (tmp_path / name).symlink_to(tmp_path / ".d")
+    locate = WalkScope.locate
+
+    def failing(self: WalkScope, path: Path) -> Any:
+        if path == tmp_path / "b" / "s":
+            raise PermissionError(errno.EACCES, "denied")
+        return locate(self, path)
+
+    monkeypatch.setattr(WalkScope, "locate", failing)
+    _, events = _walk(tmp_path, _follow(exclude_patterns=("a/s/x.jpg",)))
+
+    assert_that([(e.kind, e.path) for e in events if e.is_issue]).is_equal_to(
+        [(WalkEventKind.UNREADABLE_ENTRY, tmp_path / "b" / "s")],
+    )
