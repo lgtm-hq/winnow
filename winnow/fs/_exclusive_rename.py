@@ -89,6 +89,8 @@ _RAW_RENAME, _GETATTRLIST = _load_bindings()
 def check_exclusive_rename_support(directory: Path) -> None:
     """Fail before copying when the platform or macOS volume lacks exclusive rename."""
     d = os.fspath(directory)
+    if os.name == "nt":
+        return
     if _RAW_RENAME is None:
         raise ExclusiveRenameUnsupportedError(errno.ENOSYS, _NO_SUPPORT_OS, d)
     if _GETATTRLIST is None:
@@ -104,6 +106,9 @@ def check_exclusive_rename_support(directory: Path) -> None:
 def rename_exclusive(source: Path, destination: Path) -> None:
     """Atomically rename ``source`` to ``destination`` only when it is vacant."""
     s, d = os.fspath(source), os.fspath(destination)
+    if os.name == "nt":
+        os.rename(s, d)  # Refuses a name that is taken, on Windows only.
+        return
     if _RAW_RENAME is None:
         raise ExclusiveRenameUnsupportedError(errno.ENOSYS, _NO_SUPPORT_OS, s, None, d)
     src, dst = os.fsencode(source), os.fsencode(destination)

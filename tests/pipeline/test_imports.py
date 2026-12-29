@@ -12,13 +12,14 @@ def test_pipeline_package_imports_without_circular_imports() -> None:
     """Importing the pipeline package in a fresh interpreter succeeds cleanly.
 
     Running in a subprocess guarantees no other test's imports mask a circular
-    import between ``winnow.pipeline`` and the modules it depends on.
+    import between ``winnow.pipeline`` and the modules it depends on. ``fcntl`` is
+    taken away, because Windows does not have it.
     """
     result = subprocess.run(  # nosec B603 - fixed argv, no shell, trusted interpreter
         [
             sys.executable,
             "-c",
-            "import winnow.pipeline; "
+            "import sys; sys.modules['fcntl'] = None; import winnow.pipeline; "
             "from winnow.pipeline import Command, MoveFile, PipelineContext, "
             "Step, RunState, StepEvents, NullEvents, StepStarted, StepProgress, "
             "StepCompleted, StepIssue, DiscoveryStep, EventBus, HandlerError, "

@@ -9,7 +9,6 @@ for private helpers.
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import os
 import shutil
 import stat
@@ -55,6 +54,8 @@ def _is_system_companion(path: str) -> bool:
     """
     if sys.platform != "darwin" or not os.path.basename(path).startswith("._"):
         return False
+    import fcntl  # Windows has no such module.
+
     try:
         opened = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     except OSError:
