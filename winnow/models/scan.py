@@ -20,6 +20,7 @@ from winnow.models.relations import (
     Count,
     PairEvidence,
     RelatedDate,
+    RelationTier,
     Sha256Hex,
 )
 from winnow.models.suggestion import BestCopyDecision
@@ -43,6 +44,7 @@ class Coverage(_Record):
     comparison: Literal["compared", "only equal bytes compared", "not compared"]
     reason: Message | None = None
     pairs_left_out: Count = 0
+    """Number of other files proposed with this file but skipped by the cap."""
 
     @model_validator(mode="after")
     def _explain(self) -> Self:
@@ -120,6 +122,19 @@ class DecodedCluster(_Record):
 
     match: PairEvidence
     groups: tuple[tuple[Sha256Hex, ...], ...] = Field(min_length=2)
+
+    @model_validator(mode="after")
+    def _distinct(self) -> Self:
+        members = {i: group[0] for group in self.groups for i in group}
+        if (
+            not all(self.groups)
+            or len(members) != len(self.member_ids)
+            or self.match.tier != RelationTier.IDENTICAL_CONTENT
+            or not members.keys() >= {self.match.a, self.match.b}
+            or members[self.match.a] == members[self.match.b]
+        ):
+            raise ValueError("invalid decoded cluster")
+        return self
 
     @property
     def member_ids(self) -> tuple[str, ...]:

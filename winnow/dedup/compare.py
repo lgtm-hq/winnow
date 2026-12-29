@@ -33,6 +33,7 @@ from winnow.hash import (
 )
 from winnow.models import relations as rel
 from winnow.models.evidence import FileSnapshot
+from winnow.models.media import MediaType
 from winnow.models.relations import ComparisonMethod as Method
 from winnow.models.relations import ComparisonStatus as Status
 from winnow.models.relations import RelationReason as Reason
@@ -423,6 +424,19 @@ class _Scan:
         ):
             return b, a
         return a, b
+
+
+def decoded_match(
+    first: tuple[FileSnapshot, str | None],
+    second: tuple[FileSnapshot, str | None],
+    digest: rel.ContentDigest,
+    threshold: int,
+) -> rel.PairEvidence:
+    """Record two equal decoded digests with fresh endpoint checks."""
+    a, b = (_File(s.path, s, sha) for s, sha in (first, second))
+    hint = CandidatePair(a.path, b.path, MediaType.IMAGE, 0, 64)
+    scan = _Scan({}, DEFAULT_COMPARISON_PROFILE, _Pictures(0), frozenset(), threshold)
+    return scan.evidence(hint, (a, b), _Result(digest, digest))
 
 
 def compare_images(

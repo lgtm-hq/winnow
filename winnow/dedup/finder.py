@@ -251,6 +251,7 @@ class DuplicateFinder:
         max_candidates_per_file: int | None = None,
         include_untested: bool | None = None,
         untested_by_file: Counter[Path] | None = None,
+        members: Mapping[Path, tuple[Path, ...]] | None = None,
     ) -> Iterator[CandidateBatch]:
         """Stream equal-hash and near-hash file pairs in bounded batches.
 
@@ -265,6 +266,8 @@ class DuplicateFinder:
             untested_by_file: Accumulate skipped neighbours as batches are
                 consumed, even when streaming straight to a verifier. Half
                 the sum gives the number of skipped pairs.
+            members: Files represented by each path for counted overflow. This
+                implies compact counts. The cap still bounds measurements.
 
         Yields:
             Bounded :class:`CandidateBatch` chunks.
@@ -294,7 +297,9 @@ class DuplicateFinder:
         squares = decode_squares(items, decoded)
         regions = RegionKeys(content_regions, tiles, squares)
         closest_first = max_candidates_per_file is not None
-        if include_untested is None:
+        if members:
+            include_untested = False
+        elif include_untested is None:
             include_untested = len(items) <= _EXPLICIT_OVERFLOW_FILES
         for key in sorted(partitions, key=_partition_sort_key):
             indices = partitions[key]
@@ -326,6 +331,7 @@ class DuplicateFinder:
                 batch_size=batch_size,
                 cap=max_candidates_per_file,
                 include_untested=include_untested,
+                members=members or {},
             ):
                 if untested_by_file is not None:
                     untested_by_file.update(batch.untested_by_file)
@@ -479,10 +485,12 @@ class DuplicateFinder:
         batch_size: int,
         cap: int | None,
         include_untested: bool,
+        members: Mapping[Path, tuple[Path, ...]],
     ) -> Iterator[CandidateBatch]:
         """Yield bounded batches for one partition while tracking per-file caps."""
         counts = [0] * len(items) if cap is not None else []
         overflow: dict[int, int] = defaultdict(int)
+        sizes = {path: len(group) for path, group in members.items()}
         kept: list[CandidatePair] = []
         untested: list[CandidatePair] = []
         media_type = key.media_type
@@ -490,8 +498,8 @@ class DuplicateFinder:
         for left, right, distance, code in edges:
             capped = cap is not None and (counts[left] >= cap or counts[right] >= cap)
             if capped and not include_untested:
-                overflow[left] += 1
-                overflow[right] += 1
+                overflow[left] += sizes.get(items[right].path, 1)
+                overflow[right] += sizes.get(items[left].path, 1)
                 continue
             orientation, key_name, key_side, key_tile = EDGE_INFO[code]
             square = (
@@ -526,7 +534,11 @@ class DuplicateFinder:
             yield CandidateBatch(
                 candidates=tuple(kept),
                 untested=tuple(untested),
-                overflow=tuple((items[i].path, n) for i, n in overflow.items()),
+                overflow=tuple(
+                    (path, n)
+                    for i, n in overflow.items()
+                    for path in members.get(items[i].path, (items[i].path,))
+                ),
             )
 
     def _group_partition(

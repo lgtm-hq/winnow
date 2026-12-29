@@ -170,9 +170,13 @@ def _report(
     started: datetime,
     threshold: int,
 ) -> m.ScanReport:
-    clusters = inv.exact_clusters + decoded
+    nested = {i for c in decoded for i in c.member_ids}
+    clusters = (
+        tuple(c for c in inv.exact_clusters if c.member_ids[0] not in nested) + decoded
+    )
     families = build_families(pairs, clusters)
-    kept, other = retain_pairs(pairs, families)
+    owner = {i: members for c in clusters if (members := c.member_ids) for i in members}
+    kept, other = retain_pairs(pairs, families, owner)
     issues = set(inv.issues + _issues(inv.files))
     result = m.ScanReport(
         root=inv.root,
@@ -192,15 +196,13 @@ def _report(
     )
     good = {f.id: f for f in inv.files if f.id}
     sets = {i: ids for family in families for ids in family.copy_sets for i in ids}
-    exact = {
-        min(c.member_ids): c
-        for c in clusters
-        if len(sets[c.member_ids[0]]) == len(c.member_ids)
-    }
+    internal: dict[str, list[m.ExactCluster | m.DecodedCluster]] = defaultdict(list)
+    for c in clusters:
+        internal[sets[c.member_ids[0]][0]].append(c)
     dated = {i for i, f in good.items() if f.capture and f.capture.value}
     uniform = {
         i
-        for c in exact.values()
+        for c in clusters
         if dated.isdisjoint(c.member_ids) or dated.issuperset(c.member_ids)
         for i in c.member_ids
     }
@@ -211,12 +213,17 @@ def _report(
         if a and b and (link := related_date(pair, capture_a=a, capture_b=b)):
             dates.append(link)
         ids = sets.get(pair.a)
-        if ids and ids is sets.get(pair.b) and ids[0] not in exact:
+        if (
+            ids
+            and ids is sets.get(pair.b)
+            and owner.get(pair.a, (pair.a,)) is not owner.get(pair.b)
+        ):
             groups[ids[0]].append(pair)
     suggestions = tuple(
         dedup.suggest_best(
             ids,
-            relations=exact.get(ids[0]) or groups[ids[0]],
+            relations=groups[ids[0]],
+            clusters=tuple(internal[ids[0]]),
             observations=(
                 CopyEvidence(
                     evidence=EvidenceSet.model_validate_json(data),

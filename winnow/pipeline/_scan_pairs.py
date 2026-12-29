@@ -5,13 +5,16 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from itertools import combinations, product
 from pathlib import Path
 
-from winnow.dedup import DEFAULT_COMPARISON_PROFILE as PROFILE
-from winnow.dedup import CandidateBatch, CandidatePair, DuplicateFinder, HashedFile
-from winnow.dedup.compare import _File, _Pictures, _Result, _Scan
-from winnow.dedup.expand import Remeasure, _endpoints, _members, between, within
+from winnow.dedup import (
+    CandidateBatch,
+    CandidatePair,
+    DuplicateFinder,
+    HashedFile,
+    expand,
+)
+from winnow.dedup.compare import decoded_match
 from winnow.dedup.finder import PairVerifier
 from winnow.hash import hash_decoded_image
 from winnow.models.media import MediaType
@@ -43,7 +46,7 @@ def _collapse(
     workers: int,
     clusters: tuple[ExactCluster, ...],
     threshold: int,
-) -> tuple[dict[Path, Path], tuple[DecodedCluster, ...]]:
+) -> tuple[set[Path], tuple[DecodedCluster, ...]]:
     """The finder visits upright distance zero first. Only larger buckets can spill."""
     counts = Counter(h.perceptual_hash for h in hashed)
     large = {h.path for h in hashed if counts[h.perceptual_hash] > CANDIDATE_CAP}
@@ -58,8 +61,7 @@ def _collapse(
                     groups[digest].append(row)
     finally:
         pool.shutdown(cancel_futures=True)
-    scan = _Scan({}, PROFILE, _Pictures(0), frozenset(), threshold)
-    copies: dict[Path, Path] = {}
+    copies: set[Path] = set()
     decoded = []
     byte = {i: c.member_ids for c in clusters for i in c.member_ids}
     for d, group in groups.items():
@@ -68,14 +70,13 @@ def _collapse(
         paths = [r.snapshot.path for r in group if r.snapshot]
         ids = tuple(byte.get(f.id, (f.id,)) for f in group if f.id)
         a, b = (
-            _File(s.path, s, f.byte_digest)
+            (s, f.byte_digest)
             for f in sorted(group, key=lambda f: f.id or "")[:2]
             if (s := f.snapshot)
         )
-        hint = CandidatePair(a.path, b.path, MediaType.IMAGE, 0, 64)
-        match = scan.evidence(hint, (a, b), _Result(d, d))
+        match = decoded_match(a, b, d, threshold)
         if match.tier:
-            copies.update(dict.fromkeys(paths[1:], paths[0]))
+            copies.update(paths[1:])
             decoded.append(DecodedCluster(match=match, groups=ids))
     return copies, tuple(decoded)
 
@@ -83,7 +84,9 @@ def _collapse(
 def _single(p: PairEvidence, rows: _Rows) -> PairEvidence:
     if p.reason in (Reason.FILE_CHANGED, Reason.INCOMPLETE) and not p.measurements:
         return p
-    return next(x for x in between(p, p.a, p.b, rows) if isinstance(x, PairEvidence))
+    return next(
+        x for x in expand.between(p, p.a, p.b, rows) if isinstance(x, PairEvidence)
+    )
 
 
 def compare(
@@ -98,17 +101,21 @@ def compare(
     copies, decoded = _collapse(hashed, rows, workers, clusters, finder.threshold)
     snapshots = {i: f.snapshot for i, f in rows.items() if f.snapshot}
     files = {s.path: s for s in snapshots.values()}
+    all_groups = clusters + decoded
+    groups = {i: c for c in all_groups for i in c.member_ids}
+    members = {
+        snapshots[c.member_ids[0]].path: tuple(snapshots[i].path for i in c.member_ids)
+        for c in all_groups
+    }
     batches = finder.iter_candidate_batches(
         (h for h in hashed if h.path not in copies),
         max_candidates_per_file=CANDIDATE_CAP,
         batch_size=max(16, workers * 8),
         include_untested=False,
         untested_by_file=overflow,
+        members=members,
     )
     pairs = list(verifier({h.path: files[h.path] for h in hashed}, batches))
-    for path, leader in copies.items():
-        overflow[path] = overflow[leader]
-    groups = {i: c for c in clusters for i in c.member_ids}
 
     def measure(p: PairEvidence, a: str, b: str) -> PairEvidence:
         x, y = snapshots[a].path, snapshots[b].path
@@ -117,43 +124,39 @@ def compare(
         (result,) = verifier({x: files[x], y: files[y]}, [CandidateBatch((hint,))])
         return result
 
-    def spare(i: str) -> str:
+    def spares(i: str) -> Iterator[str]:
         ids = groups[i].member_ids if i in groups else ()
-        return next(
-            (j for j in ids if j != i and j in rows and not rows[j].read_failure), i
+        return (
+            j for j in ids if j != i and j in snapshots and not rows[j].read_failure
         )
 
     results: list[PairEvidence] = []
-    for p in pairs:
-        if p.reason == Reason.INCOMPLETE and not p.measurements:
-            a, b = spare(p.a), spare(p.b)
-            if (a, b) != (p.a, p.b):
+
+    def record(p: PairEvidence, *, ordered: bool = False) -> PairEvidence:
+        if expand.unfinished(p):
+            x, y = p.a, p.b
+            if ordered:
+                # A reverse measurement needs the very same direction for its boxes.
+                a = min((i for i in spares(x) if i < y), default=x)
+                b = max((i for i in spares(y) if i > a), default=y)
+            else:
+                a, b = next(spares(x), x), next(spares(y), y)
+            if ordered or (x, y) != (a, b):
                 retry = measure(p, a, b)
-                if retry.reason == Reason.INCOMPLETE and not retry.measurements:
-                    results.extend((p, retry))
-                    continue
+                if expand.unfinished(retry):
+                    results.append(p)
                 p = retry
         results.append(_single(p, rows))
+        return p
+
+    for pair in pairs:
+        p = record(pair)
         left, right = groups.get(p.a), groups.get(p.b)
         a = max(left.member_ids) if left else p.a
         b = min(right.member_ids) if right else p.b
-        if a > b and p.reason != Reason.FILE_CHANGED:
-            sample = between(p, left or p.a, right or p.b, {a: rows[a], b: rows[b]})
-            if isinstance(next(iter(sample)), Remeasure):
-                results.append(_single(measure(p, a, b), rows))
+        if a > b and expand.needs_reverse(p):
+            record(measure(p, a, b), ordered=True)
     return results, decoded
-
-
-def _decoded(group: DecodedCluster, rows: _Rows) -> Iterator[PairEvidence]:
-    files = {i: _members(i, rows)[0] for i in group.member_ids}
-    for left, right in combinations(group.groups, 2):
-        for x, y in product(left, right):
-            a, b = sorted((x, y))
-            fields = _endpoints(files[a], files[b])
-            fields.update(
-                byte_digest_a=rows[a].byte_digest, byte_digest_b=rows[b].byte_digest
-            )
-            yield group.match.model_copy(update=fields)
 
 
 def iter_pairs(
@@ -161,29 +164,32 @@ def iter_pairs(
 ) -> Iterator[PairEvidence]:
     """Expand a report repeatedly, without reopening files or storing byte pairs."""
     rows = {r.id: r for r in report.files if r.id and not r.read_failure}
-    groups = {i: c for c in report.exact_clusters for i in c.member_ids}
+    clusters = report.exact_clusters + report.decoded_clusters
+    groups = {i: c for c in clusters for i in c.member_ids}
     for cluster in report.exact_clusters:
         if not omit or cluster.member_ids[0] not in omit:
-            yield from within(cluster, rows)
+            yield from expand.within(cluster, rows)
     for group in report.decoded_clusters:
-        yield from () if omit and group.member_ids[0] in omit else _decoded(group, rows)
-    # A fresh reverse measurement supersedes expansion in that direction.
-    leader = {i: c.member_ids[0] for i, c in groups.items()}
-    sides = {(leader.get(p.a, p.a), leader.get(p.b, p.b)) for p in report.pairs}
-    pending: dict[frozenset[str], PairEvidence] = {}
+        yield from (
+            ()
+            if omit and group.member_ids[0] in omit
+            else expand.within_decoded(group, rows)
+        )
+    # Report storage sorts by endpoint, not by attempt. Join both directions
+    # and any failed retries before expanding each unordered group pair once.
+    leader = {i: c.member_ids[0] for c in clusters for i in c.member_ids}
+    pending: dict[frozenset[str], list[PairEvidence]] = defaultdict(list)
     for p in report.pairs:
         if p.reason == Reason.FILE_CHANGED or (p.a not in groups and p.b not in groups):
             yield p
-            continue
-        a, b = leader.get(p.a, p.a), leader.get(p.b, p.b)
-        again = None
-        if p.reason == Reason.INCOMPLETE and not p.measurements:
-            key = frozenset((a, b))
-            if (again := pending.setdefault(key, p)) is p:
-                continue
+        else:
+            pending[frozenset((leader.get(p.a, p.a), leader.get(p.b, p.b)))].append(p)
+    for attempts in pending.values():
+        p, *rest = sorted(attempts, key=expand.unfinished)
+        again = rest.pop() if (expand.unfinished(p) or len(rest) == 2) else None
+        opposite = rest[0] if rest else None
         x, y = groups.get(p.a, p.a), groups.get(p.b, p.b)
-        both = not again and (b, a) in sides
-        for item in between(p, x, y, rows, again=again):
-            direct = leader.get(item.a, item.a) == a
-            if isinstance(item, PairEvidence) and (not both or direct):
-                yield item
+        for item in expand.between(p, x, y, rows, again=again, opposite=opposite):
+            if isinstance(item, expand.Remeasure):
+                raise ValueError("missing reverse comparison")
+            yield item
