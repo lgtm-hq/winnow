@@ -208,9 +208,7 @@ def _changes_since(job: _Job, key: CacheKey) -> tuple[str, ...]:
     return after.differences(key.snapshot) or ("birthtime_ns",)
 
 
-def _compute_digests(
-    job: _Job, key_path: Path, display_path: Path
-) -> tuple[
+def _compute_digests(job: _Job, key_path: Path, display_path: Path) -> tuple[
     PerceptualHash,
     tuple[tuple[int, PerceptualHash], ...],
     PerceptualHash | None,
