@@ -21,6 +21,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+## [0.47.1] - 2026-12-29
+
+### Fixed
+
+- **fs**: finish an undo that stopped halfway (#645) (0673d29)
+
 ## [0.47.0] - 2026-12-29
 
 ### Added
