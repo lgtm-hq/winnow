@@ -2576,3 +2576,83 @@ def test_folder_above_root_moved_and_linked_back_is_incomplete(
 
     assert_that(state.result.errors).is_not_empty()
     assert_that(state.result.errors[-1]).contains(str(root), DIRECTORY_CHANGED)
+
+
+# --- Exclusion state for linked folders (#585) --------------------------------
+
+
+def _assert_one_photo(root: Path, config: WinnowConfig, photo: Path, rel: str) -> None:
+    """Assert stats, Discovery and live-photos all count ``photo`` once, complete.
+
+    Args:
+        root: Walk root.
+        config: Follow configuration.
+        photo: Expected photo file.
+        rel: Expected path relative to resolved ``root``.
+    """
+    stats, discovered = _both(root, config)
+    scan = detect_live_photos(root, policy=WalkPolicy.from_config(config))
+    assert_that(
+        (stats.total_files, dict(stats.counts_by_type), stats.complete)
+    ).is_equal_to(
+        (1, {MediaType.IMAGE: 1}, True),
+    )
+    assert_that(discovered).is_equal_to([rel])
+    assert_that(
+        (scan.complete, [p.resolve() for p in scan.unpaired_stills])
+    ).is_equal_to(
+        (True, [photo.resolve()]),
+    )
+
+
+@pytest.mark.parametrize(
+    ("outer", "inner"),
+    [("a", "c"), ("z_outer", "a_inner")],
+    ids=["outer-first", "inner-first"],
+)
+@pytest.mark.parametrize(
+    ("base", "max_depth"),
+    [("photos/2025", 2), (".hidden", None)],
+    ids=["depth-limit", "hidden-folder"],
+)
+def test_follow_counts_excluded_linked_folder_in_stats_discovery_and_live_photos(
+    tmp_path: Path, *, base: str, max_depth: int | None, outer: str, inner: str
+) -> None:
+    """Stats, Discovery and live-photos count the photo once for any link names."""
+    photo = _write_jpeg(tmp_path / base / "z" / "x.jpg")
+    (tmp_path / outer).symlink_to(tmp_path / base)
+    (tmp_path / base / inner).symlink_to(tmp_path / base / "z")
+    config = _follow_config(
+        paths=PathSettings(exclude_patterns=[f"{outer}/z/*"]),
+        organize=OrganizeSettings(max_depth=max_depth),
+    )
+    _assert_one_photo(tmp_path, config, photo, f"{base}/z/x.jpg")
+
+
+def test_follow_finds_photo_past_excluded_and_deeper_links_with_depth_limit(
+    tmp_path: Path,
+) -> None:
+    """Case A: an excluded link and a deeper link do not hide a shallower link."""
+    photo = _write_jpeg(tmp_path / ".d" / "z" / "sub" / "x.jpg")
+    (tmp_path / "b").mkdir()
+    for link in ("a", "b/l", "c"):
+        (tmp_path / link).symlink_to(tmp_path / ".d")
+    config = _follow_config(
+        paths=PathSettings(exclude_patterns=["a/z"]),
+        organize=OrganizeSettings(max_depth=3),
+    )
+    _assert_one_photo(tmp_path, config, photo, ".d/z/sub/x.jpg")
+
+
+def test_follow_counts_chained_folder_links_with_unrelated_file_link_excluded(
+    tmp_path: Path,
+) -> None:
+    """Case B: excluding one file link leaves chained folder links complete."""
+    photo = _write_jpeg(tmp_path / "photos" / "x.jpg")
+    for folder in ("docs", "album"):
+        (tmp_path / folder).mkdir()
+    (tmp_path / "docs" / "link.jpg").symlink_to(photo)
+    (tmp_path / "album" / "s").symlink_to(tmp_path / "photos")
+    (tmp_path / "b").symlink_to(tmp_path / "album")
+    config = _follow_config(paths=PathSettings(exclude_patterns=["docs/link.jpg"]))
+    _assert_one_photo(tmp_path, config, photo, "photos/x.jpg")

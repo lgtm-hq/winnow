@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import contextlib
+import ntpath
 import os
+from fnmatch import fnmatch
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -11,7 +13,9 @@ from typing import Any
 import pytest
 from assertpy import assert_that
 
+from winnow.fs._path_patterns import compile_path_patterns
 from winnow.fs.walk import (
+    ALWAYS_SKIPPED,
     DIRECTORY_CHANGED,
     SYMLINK_LOOP,
     WalkEvent,
@@ -22,6 +26,7 @@ from winnow.fs.walk import (
     is_excluded,
     walk_files,
 )
+from winnow.media.inventory import iter_inventory
 from winnow.models.config import OrganizeSettings, PathSettings, WinnowConfig
 from winnow.models.enums import SymlinkPolicy
 
@@ -803,3 +808,269 @@ def test_walk_files_reports_folder_above_root_moved_and_linked_back(
     assert_that([(e.kind, e.path, e.message, e.is_issue) for e in events]).contains(
         (WalkEventKind.UNREADABLE_DIRECTORY, root, DIRECTORY_CHANGED, True),
     )
+
+
+# --- Exclusion state for linked folders (#585) --------------------------------
+
+
+def _rng(seed: int) -> Any:
+    """Return a deterministic integer generator in ``[0, bound)``.
+
+    Args:
+        seed: Initial seed.
+
+    Returns:
+        Generator callable.
+    """
+    state = seed + 1
+
+    def next_int(bound: int) -> int:
+        nonlocal state
+        state = (state * 6364136223846793005 + 1442695040888963407) & ((1 << 64) - 1)
+        return (state >> 33) % bound
+
+    return next_int
+
+
+@pytest.mark.parametrize("norm", [os.path.normcase, ntpath.normcase], ids=["os", "nt"])
+def test_exclusion_state_matches_fnmatch_on_edge_cases_and_random_patterns(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    norm: Any,
+) -> None:
+    """State transitions agree with ``fnmatch`` across edge cases and random inputs."""
+    monkeypatch.setattr(os.path, "normcase", norm)
+    rng, alpha = _rng(585), "abAB01/\\.*?[]!-^()+$ \n"
+    patterns = (
+        "a/z/* A/Z/* a?b a[!x]b a[.-0]b a[]b]c a[!]b]c a[z-a]/b a[!z-a]/b "
+        "a[unclosed/b **/* */x.jpg a/(b)+.^$|{}\\c *.jpg drafts * img[0-9].png"
+    ).split() + [
+        "".join(alpha[rng(len(alpha))] for _ in range(1 + rng(9))) for _ in range(250)
+    ]
+    prefixes = ("", "a/", "A/", "a/z/", "a/b/", "a/[]/", "x/y/z/", "a\nb/")
+    suffixes = ("x.jpg", "b", "z/x.jpg", "B", "c", "[]?*", "a/b/c", "(b)+.^$|{}\\c")
+    for raw in patterns:
+        compiled = compile_path_patterns((raw,))
+        if not compiled:
+            for pre in prefixes:
+                for name in ("x.jpg", "b", "B", "drafts", "img5.png", "[]?*"):
+                    got = fnmatch(name, raw) or fnmatch(pre + name, raw)
+                    assert_that(got).is_equal_to(fnmatch(name, raw))
+            continue
+        pat = compiled[0]
+        end_bit = 1 << len(pat.atoms)
+        for pre in prefixes:
+            st = pat.step(pat.initial, norm(pre)) & pat.live if pre else pat.initial
+            for rest in suffixes:
+                got = bool(pat.step(st, norm(rest)) & end_bit)
+                assert_that(got).is_equal_to(fnmatch(pre + rest, raw))
+
+
+def _count_scandir(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Patch ``os.scandir`` to count directory listings in a one-item list.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+
+    Returns:
+        Mutable ``[count]`` incremented on each ``os.scandir`` call.
+    """
+    real, hits = os.scandir, [0]
+
+    def counting(path: Any) -> Any:
+        hits[0] += 1
+        return real(path)
+
+    monkeypatch.setattr(os, "scandir", counting)
+    return hits
+
+
+def test_walk_files_follow_knot_finds_all_photos_within_state_folder_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Complete link knots find every photo with listings <= states * folders."""
+    for size in range(3, 13):
+        root = tmp_path / f"knot_{size}"
+        dirs = [root / f".h{i}" for i in range(size)]
+        photos = {_touch(d / f"p{i}_x.jpg").resolve() for i, d in enumerate(dirs)}
+        for i, folder in enumerate(dirs):
+            (root / f"in{i}").symlink_to(folder)
+            for j, other in enumerate(dirs):
+                if j != i:
+                    (folder / f"to{j}").symlink_to(other)
+        with monkeypatch.context() as patch:
+            hits = _count_scandir(patch)
+            yielded, events = _walk(root, _follow(exclude_patterns=("in0/*x.jpg",)))
+        found = [(root / name).resolve() for name in yielded]
+        assert_that(hits[0]).is_less_than_or_equal_to(2 * (size + 1))
+        assert_that(
+            (len(found), set(found), [e for e in events if e.is_issue])
+        ).is_equal_to((len(photos), photos, []))
+
+
+def test_walk_files_follow_350_links_with_unrelated_exclude_matches_base_listings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """350 links to a 350-subdir folder with an unrelated exclude add zero listings."""
+    target = tmp_path / ".target"
+    for i in range(350):
+        (target / f"sub_{i:03d}").mkdir(parents=True)
+        (tmp_path / f"lnk_{i:03d}").symlink_to(target)
+    hits = _count_scandir(monkeypatch)
+    yielded, events = _walk(tmp_path, _follow(exclude_patterns=("unrelated/path/*",)))
+    assert_that((yielded, hits[0], [e for e in events if e.is_issue])).is_equal_to(
+        ([], 352, []),
+    )
+
+
+def test_walk_files_follow_deduplicates_excluded_events_and_keeps_no_link_order(
+    tmp_path: Path,
+) -> None:
+    """Always-excluded entries report once; no-link walks keep their event order."""
+    for name in ("both.jpg", "only_a.jpg"):
+        _touch(tmp_path / ".d" / name)
+    for link in ("a", "b"):
+        (tmp_path / link).symlink_to(tmp_path / ".d")
+    pats = ("a/both.jpg", "b/both.jpg", "a/only_a.jpg")
+    yielded, events = _walk(tmp_path, _follow(exclude_patterns=pats))
+    assert_that((yielded, [(e.kind, e.path.name) for e in events])).is_equal_to(
+        (
+            ["b/only_a.jpg"],
+            [(WalkEventKind.HIDDEN, ".d"), (WalkEventKind.EXCLUDED, "both.jpg")],
+        ),
+    )
+    plain = tmp_path / "no_links"
+    _touch(plain / "a" / "skip.jpg")
+    _touch(plain / "b" / ".hidden")
+    _, plain_events = _walk(plain, _follow(exclude_patterns=("a/skip.jpg",)))
+    assert_that([(e.kind, e.path.name) for e in plain_events]).is_equal_to(
+        [(WalkEventKind.EXCLUDED, "skip.jpg"), (WalkEventKind.HIDDEN, ".hidden")],
+    )
+
+
+def _plain_ok(
+    path: Path, root: Path, pats: tuple[str, ...], *, dots: bool = False
+) -> bool:
+    """Return whether ``path`` stays inside ``root`` and unexcluded.
+
+    Args:
+        path: Path to check.
+        root: Containing root directory.
+        pats: Exclude patterns.
+        dots: Also reject dot-prefixed segments.
+
+    Returns:
+        ``True`` when allowed.
+    """
+    if not path.is_relative_to(root):
+        return False
+    rel = path.relative_to(root)
+    return not any(
+        (dots and pt.name.startswith("."))
+        or pt.name in ALWAYS_SKIPPED
+        or any(fnmatch(pt.name, p) or fnmatch(pt.as_posix(), p) for p in pats)
+        for pt in (rel, *rel.parents)
+        if pt.name
+    )
+
+
+def _plain_listing(root: Path, policy: WalkPolicy) -> set[Path]:
+    """Independently list every regular file reached by an admitted path.
+
+    Args:
+        root: Directory to walk.
+        policy: Walk policy.
+
+    Returns:
+        Resolved paths of all admitted regular files.
+    """
+    root_res, pats, found = root.resolve(), policy.exclude_patterns, set()
+    stack = [(root, 0, frozenset({root_res}))]
+    while stack:
+        directory, depth, ancestors = stack.pop()
+        with os.scandir(directory) as handle:
+            entries = sorted(handle, key=lambda e: e.name)
+        for entry in entries:
+            path = Path(entry.path)
+            if not _plain_ok(path, root, pats, dots=True):
+                continue
+            try:
+                resolved, is_dir = path.resolve(strict=True), entry.is_dir()
+            except (OSError, RuntimeError):
+                continue
+            if not _plain_ok(resolved, root_res, pats):
+                continue
+            if not is_dir:
+                found.add(resolved)
+            elif policy.max_depth is not None and depth < policy.max_depth:
+                stack.append((path, depth + 1, ancestors))
+            elif policy.max_depth is None and resolved not in ancestors:
+                stack.append((path, depth + 1, ancestors | {resolved}))
+    return found
+
+
+def _build_random_tree(root: Path, rng: Any) -> WalkPolicy:
+    """Build a random tree with links, loops, hidden folders and excludes.
+
+    Args:
+        root: Directory to populate.
+        rng: Deterministic generator.
+
+    Returns:
+        Walk policy for the tree.
+    """
+    root.mkdir(parents=True, exist_ok=True)
+    dirs, names = [root], ("a", "b", "c", "m", "z", ".h1", ".h2", "sub")
+    for i in range(4 + rng(5)):
+        folder = dirs[rng(len(dirs))] / f"{names[rng(8)]}{i}"
+        folder.mkdir(exist_ok=True)
+        dirs.append(folder)
+    files = [_touch(dirs[rng(len(dirs))] / f"f{i}.jpg") for i in range(5 + rng(6))]
+    links: list[Path] = []
+    for i in range(3 + rng(5)):
+        is_dir = rng(5) < 4
+        tgt = dirs[rng(len(dirs))] if is_dir else files[rng(len(files))]
+        tag = f"{'abclxz'[rng(6)]}_l{i}{'' if is_dir else '.jpg'}"
+        lnk = dirs[rng(len(dirs))] / tag
+        if not lnk.exists() and not lnk.is_symlink():
+            lnk.symlink_to(tgt)
+            links.append(lnk)
+    subs, pats = [d.name for d in dirs if d != root], []
+    for _ in range(1 + rng(3)):
+        ch = rng(5)
+        if links and ch in (0, 1, 3):
+            lnk = links[rng(len(links))]
+            rel = lnk.relative_to(root).as_posix()
+            pat = f"{rel}/*" if ch == 0 else f"{rel}/{subs[rng(len(subs))]}*"
+            pats.append(f"{lnk.name}?*" if ch == 3 else pat)
+        else:
+            pats.append(f"{'*/' if ch == 2 else ''}f{rng(len(files))}.jpg")
+    depths: tuple[int | None, ...] = (None, 1, 2, 3)
+    return _follow(exclude_patterns=tuple(pats), max_depth=depths[rng(4)])
+
+
+def test_walk_files_follow_matches_plain_listing_on_random_trees(
+    tmp_path: Path,
+) -> None:
+    """Every admitted file is counted once with complete coverage on random trees."""
+    for seed in range(250):
+        tree = tmp_path / f"case_{seed}"
+        policy = _build_random_tree(tree, _rng(seed))
+        expected, pats = _plain_listing(tree, policy), policy.exclude_patterns
+        events: list[WalkEvent] = []
+        entries = list(
+            iter_inventory(tree, policy=policy, fast=True, on_event=events.append)
+        )
+        counted, root_res = [e.path.resolve() for e in entries], tree.resolve()
+        assert_that([e for e in events if e.is_issue]).is_empty()
+        assert_that(len(counted)).is_equal_to(len(set(counted)))
+        for entry in entries:
+            depth = len(entry.path.relative_to(tree).parts) - 1
+            assert_that(policy.max_depth is None or depth <= policy.max_depth).is_true()
+            assert_that(_plain_ok(entry.path, tree, pats, dots=True)).is_true()
+            assert_that(_plain_ok(entry.path.resolve(), root_res, pats)).is_true()
+        found = set(counted)
+        assert_that(
+            found == expected if policy.max_depth is not None else expected <= found
+        ).is_true()
