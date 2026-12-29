@@ -50,17 +50,22 @@ def decode_orientations(
     decoded: Sequence[DecodedDigest],
     assume_algorithm: HashAlgorithm | str | None,
 ) -> dict[int, tuple[int | None, ...]]:
-    """Decode and validate optional orientation hashes for all input files."""
+    """Decode and validate optional orientation hashes for all input files.
+
+    A hash equal to the upright one is left out after the check: it is never closer,
+    and upright wins a tie. A plain or symmetric picture may have none left.
+    """
     out: dict[int, tuple[int | None, ...]] = {}
     assumed = None if assume_algorithm is None else str(assume_algorithm)
     for index, (item, upright) in enumerate(zip(items, decoded, strict=True)):
         if not item.orientation_hashes:
             continue
         slots: list[int | None] = [None] * 7
+        given: set[int] = set()
         for ori, raw in item.orientation_hashes:
             if type(ori) is not int or ori not in ORIENTATION_TRANSFORMS:
                 raise _bad("orientation must be between 2 and 8", item.path, ori)
-            if slots[ori - 2] is not None:
+            if ori in given:
                 raise _bad("duplicate orientation hash for file", item.path, ori)
             try:
                 digest = decode_digest(raw)
@@ -69,8 +74,11 @@ def decode_orientations(
             alg = assumed if digest.algorithm is None else digest.algorithm
             if digest.bit_length != upright.bit_length or alg != upright.algorithm:
                 raise _bad("orientation hash mismatches upright", item.path, ori)
-            slots[ori - 2] = digest.value
-        out[index] = tuple(slots)
+            given.add(ori)
+            if digest.value != upright.value:
+                slots[ori - 2] = digest.value
+        if any(value is not None for value in slots):
+            out[index] = tuple(slots)
     return out
 
 
@@ -221,8 +229,8 @@ def iter_orientation_edges(
         if row is None:
             continue
         for ori, val in enumerate(row, start=2):
-            if val is None or val == upright[idx]:
-                continue  # As close as the upright hash, which wins a tie.
+            if val is None:
+                continue
             packed, cur = (idx << 4) | ori, q_buckets.get(val)
             if cur is None:
                 q_buckets[val] = packed

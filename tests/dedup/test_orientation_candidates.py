@@ -212,9 +212,12 @@ def test_tie_breaking_direction_and_upright_only_index(
         assert_that([(p.distance, p.orientation) for p in kept]).is_equal_to([want])
         uprights = {decode_digest(f.perceptual_hash).value for f in pair_files}
         assert_that(all(v <= uprights for v in indexed)).is_true()
-        turned = {v for f in pair_files for _, v in f.orientation_hashes}
-        differs = turned - {f.perceptual_hash for f in pair_files[:1]}
-        assert_that(bool(indexed)).is_equal_to(bool(differs))
+        differs = any(
+            value != file.perceptual_hash
+            for file in pair_files
+            for _, value in file.orientation_hashes
+        )
+        assert_that(bool(indexed)).is_equal_to(differs)
     indexed.clear()
     _run(finder, [_f16("/a", 0x0000), _f16("/b", 0x0001)])
     assert_that(indexed).is_empty()
