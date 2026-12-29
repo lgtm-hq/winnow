@@ -119,6 +119,13 @@ def test_brightening_fits_from_the_side_that_kept_its_highlights() -> None:
     assert_that(_m(src, _levels(src, 1.25, 0)).changed_area).is_equal_to(0.0)
 
 
+def test_a_tint_that_lifts_black_is_no_edit() -> None:
+    """Sepia turns black into brown, which needs an offset beside the matrix."""
+    src = _family_picture(9)
+    tint = ImageOps.colorize(src.convert("L"), (60, 30, 10), (255, 240, 200))
+    assert_that(_m(src, tint).changed_area).is_equal_to(0.0)
+
+
 def test_unrelated_thumbnail_sharing_only_a_horizon() -> None:
     """A shared horizon alone cannot verify a thumbnail against a large picture."""
 
@@ -249,11 +256,19 @@ def test_determinism_immutability_json_and_validation() -> None:
 
 def test_coloured_stamp_survives_on_a_monochrome_page() -> None:
     """A colour found only in the added stamp must not be fitted to white."""
-    page = Image.new("RGB", (1000, 1400), "white")
-    draw, font = ImageDraw.Draw(page), ImageFont.load_default(20)
-    for i in range(24):
-        line = f"Item {i:02d}  Supply alpha-{i:02d}   Amount 1{i:02d}3.50 EUR"
-        draw.text((100, 116 + 36 * i), line, "black", font)
+
+    def document(rows: int) -> Image.Image:
+        pg = Image.new("RGB", (1000, 1400), "white")
+        draw, font = ImageDraw.Draw(pg), ImageFont.load_default(20)
+        for i in range(rows):
+            line = f"Item {i:02d}  Supply alpha-{i:02d}   Amount 1{i:02d}3.50 EUR"
+            draw.text((100, 116 + 36 * i), line, "black", font)
+        return pg
+
+    dense = document(30)
+    shifted = ImageOps.expand(dense, 3, "white").crop((0, 0, *dense.size))
+    assert_that(_m(dense, _jpeg(shifted, 85)).changed_area).is_equal_to(0.0)
+    page = document(24)
     for colour in ("red", "cyan", "yellow", "black", "blue"):
         edit = page.copy()
         ImageDraw.Draw(edit).text(
@@ -262,6 +277,18 @@ def test_coloured_stamp_survives_on_a_monochrome_page() -> None:
         result = _m(page, edit)
         assert_that(result.changed_area).is_greater_than(0.01)
         assert_that(min(b[1] for b in result.changed_boxes)).is_greater_than(1100)
+    ivory = page.point(
+        [round(v * k / 255) for k in (244, 240, 228) for v in range(256)]
+    )
+    edit = ivory.copy()
+    ImageDraw.Draw(edit).text((300, 1100), "PAID", "cyan", ImageFont.load_default(150))
+    assert_that(_m(ivory, _jpeg(edit, 40)).changed_area).is_greater_than(0.0)
+    for size in (150, 250):
+        edit = _levels(page, 0.9, 0)
+        ImageDraw.Draw(edit).text(
+            (300, 1100), "PAID", "red", ImageFont.load_default(size)
+        )
+        assert_that(_m(page, edit).changed_area).is_greater_than(0.0)
 
 
 def test_coherent_edits_survive_noise_rejection() -> None:
@@ -287,6 +314,10 @@ def test_rim_and_isoluminant_patch() -> None:
     rim = _m(src, edit)
     assert_that(rim.changed_area).is_greater_than(0.001)
     assert_that(rim.changed_boxes[0][3]).is_less_than_or_equal_to(4)
+    pixels = np.asarray(src, dtype=int)
+    pixels[:, -16:] += (40, 0, -40)
+    strip = Image.fromarray(pixels.clip(0, 255).astype("u1"))
+    assert_that(_m(src, strip).changed_area).is_greater_than(0.0)
     src.paste((76, 76, 76), (0, 0, 64, 64))
     edit = src.copy()
     edit.paste("red", (28, 28, 34, 34))
@@ -318,3 +349,5 @@ def test_coarse_residual_ignores_recompression_and_global_colour() -> None:
         *(_levels(src, gain, 0) for gain in (0.6, 1.25, 1.6)),
     ):
         assert_that(_m(src, copy).changed_area).is_equal_to(0.0)
+    framed = ImageOps.expand(src, 130, "white")
+    assert_that(_m(framed, ImageOps.grayscale(framed)).changed_area).is_equal_to(0.0)

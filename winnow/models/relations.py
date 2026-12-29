@@ -350,12 +350,13 @@ MatrixRow = tuple[float, float, float]
 
 
 class ToneMap(BaseModel):
-    """One global colour mapping: a curve per channel, then a 3x3 matrix.
+    """One global colour mapping: a curve per channel, a 3x3 matrix, an offset.
 
     Args:
         source: The picture whose colours are mapped onto the other's.
         curves: One curve each for red, green and blue.
         matrix: The matrix applied after the curves, row by row.
+        offset: Added last, for tints that lift black.
         fit_error: What the mapping leaves unexplained; 0 is a perfect fit.
     """
 
@@ -364,6 +365,7 @@ class ToneMap(BaseModel):
     source: Literal["a", "b"]
     curves: tuple[ToneCurve, ToneCurve, ToneCurve]
     matrix: tuple[MatrixRow, MatrixRow, MatrixRow]
+    offset: MatrixRow = (0.0, 0.0, 0.0)
     fit_error: Annotated[float, Field(ge=0)]
 
     @field_validator("curves")

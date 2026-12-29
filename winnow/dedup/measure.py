@@ -155,18 +155,18 @@ def _coherent_change(delta: Any) -> Any:
     h, w = delta.shape[:2]
 
     def blocks(values: Any, step: int) -> Any:
-        rows = np.add.reduceat(values, np.arange(0, len(values), step), axis=0)
-        return (
-            np.add.reduceat(rows, np.arange(0, values.shape[1], step), axis=1) / step**2
-        )
+        y, x = np.arange(0, h, step), np.arange(0, w, step)
+        sums = np.add.reduceat(np.add.reduceat(values, y, axis=0), x, axis=1)
+        sizes = np.outer(np.diff(y, append=h), np.diff(x, append=w))
+        return sums / sizes[..., None]
 
     def expand(mask: Any, step: int) -> Any:
         return mask.repeat(step, 0).repeat(step, 1)[:h, :w]
 
     # Limit the contribution of sharp edges that fall between pixel centres.
-    means = blocks(np.clip(delta, -24 / 255, 24 / 255), 16)
-    luma = np.abs(means[..., 0]) > 8.5 / 255
-    chroma = np.abs(blocks(means[..., 1:], 3)).max(-1) > 13 / 255
+    clipped = np.clip(delta, -24 / 255, 24 / 255)
+    luma = np.abs(blocks(clipped[..., :1], 16)[..., 0]) > 8.5 / 255
+    chroma = np.abs(blocks(clipped[..., 1:], 48)).max(-1) > 13 / 255
     return expand(luma, 16) | expand(chroma, 48)
 
 
@@ -274,21 +274,20 @@ def _measure_ordered(
     box_b: _BoxF = (bx0, by0, bx1, by1)
     # Avoid interpolating across clipped highlights for subpixel alignment drift.
     drift = max(abs(tx), abs(ty), abs(aw * sx + tx - wb), abs(ah * sy + ty - hb))
-    scale_drift = max(abs(sx - 1) * aw, abs(sy - 1) * ah)
-    snap = drift < 0.5 or (scale_drift >= 0.5 and drift < 1)
     if (
         src_a.size == b_img.size
-        and scale_drift >= 0.5
-        and 1 <= drift <= _al.ALIGNMENT_TOLERANCE_PX * max(wb, hb) / 640
+        and drift <= _al.ALIGNMENT_TOLERANCE_PX * max(wb, hb) / 640
     ):
-        # A local edit can pull the estimated scale a fraction off the pixel grid.
-        def sample(im: Image.Image) -> Any:
-            thumb = im.resize((64, 64), Image.Resampling.NEAREST).convert("RGB")
-            return np.asarray(thumb, "f4") / 255
+        # Compare residuals at corresponding pixel centres before discarding a shift.
+        def sample(im: Image.Image, box: _BoxF) -> Any:
+            thumb = im.resize((128, 128), Image.Resampling.NEAREST, box=box)
+            return np.asarray(thumb.convert("RGB"), "f4")
 
-        snap = _tone.agrees_without_mapping(sample(src_a) - sample(b_img))
-    if src_a.size == b_img.size and snap:
-        box_a = box_b = (0.0, 0.0, float(wb), float(hb))
+        full = (0.0, 0.0, float(wb), float(hb))
+        found = sample(src_a, box_a) - sample(b_img, box_b)
+        snapped = sample(src_a, full) - sample(b_img, full)
+        if np.abs(snapped).mean() <= np.abs(found).mean():
+            box_a = box_b = full
     ow_r = min(box_a[2] - box_a[0], box_b[2] - box_b[0])
     oh_r = min(box_a[3] - box_a[1], box_b[3] - box_b[1])
     cap = min(1.0, float(_MEASURE_SIDE) / max(ow_r, oh_r))
@@ -296,10 +295,10 @@ def _measure_ordered(
     ov_a, ov_b = _crop_and_warp(src_a, box_a, sz), _crop_and_warp(b_img, box_b, sz)
     if not _has_enough_info(ov_a, ov_b):
         return PictureMeasurements(complete=False, shared_region=False)
-    tm, curves, mat = _tone.fit_tone_map(ov_a, ov_b, points=points)
+    tm, *mapping = _tone.fit_tone_map(ov_a, ov_b, points=points)
     from_a = tm.source == "a"
     ov_s, ov_d = (ov_a, ov_b) if from_a else (ov_b, ov_a)
-    mapped = _tone.apply_tone_map(ov_s, curves, mat)
+    mapped = _tone.apply_tone_map(ov_s, *mapping)
     dst = _refine_target(mapped, ov_d)
     count, raw = _changed_regions(mapped, dst)
     area = 0.0
@@ -343,6 +342,9 @@ def measure_picture_pair(
     The long side is capped at 1,024 samples. Details only a few samples wide
     (such as one changed digit in a full-page scan) may disappear. Local blur
     and mosaics that preserve average colour can also go undetected.
+    Greyscale conversion can register as an edit if only one logo had colour.
+    A recoloured half can be taken for a new tone: the area is then zero, but the
+    tone map is far from neutral. Zero means unchanged only with a neutral map.
     The fit error is the median per-sample RGB root mean square on a unit scale.
 
     Args:
