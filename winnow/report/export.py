@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 from winnow.exceptions import ReportError
@@ -68,6 +68,20 @@ class RunExport:
     completed_at: datetime | None = None
 
 
+def _validate_time(value: datetime | None) -> None:
+    """Refuse a run time that has no exact moment in UTC."""
+    if value is None:
+        return
+    if value.utcoffset() is None:
+        raise ReportError("run times must be timezone-aware", operation=_OPERATION)
+    try:
+        value.astimezone(UTC)
+    except OverflowError as error:
+        raise ReportError(
+            "run time is out of range in UTC", operation=_OPERATION
+        ) from error
+
+
 def _validate(export: RunExport) -> None:
     """Reject exports that cannot be mapped onto the schema.
 
@@ -79,8 +93,7 @@ def _validate(export: RunExport) -> None:
             member is missing or repeated.
     """
     for value in (export.started_at, export.completed_at):
-        if value is not None and value.utcoffset() is None:
-            raise ReportError("run times must be timezone-aware", operation=_OPERATION)
+        _validate_time(value)
     seen: set[str] = set()
     grouped: set[str] = set()
     for media in export.files:
@@ -128,6 +141,8 @@ def export_run(
     and the status is unchanged. New starts and finishes default to now.
     Returning to running clears the completion unless explicitly supplied.
     Supplied times are truncated to milliseconds after conversion to UTC.
+    File operations keep their ids and times only while the whole list is
+    unchanged. Any other list is stored as new.
 
     Args:
         database: Connected report database to write to.

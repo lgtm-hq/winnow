@@ -294,6 +294,72 @@ def test_reexport_with_new_status_sets_completed_at(report_db: ReportDatabase) -
     assert_that(reopened.completed_at).is_none()
 
 
+def test_finish_without_a_start(report_db: ReportDatabase) -> None:
+    """A caller may know only when an earlier run ended."""
+    for status in (RunStatus.COMPLETED, RunStatus.RUNNING):
+        export = RunExport(
+            root_path=ROOT, files=(), completed_at=CREATED, status=status
+        )
+        run_id = export_run(report_db, export)
+        (run,) = [run for run in report_db.list_runs() if run.id == run_id]
+        assert_that(run.completed_at).is_equal_to("2024-03-05T10:00:00.000Z")
+        assert_that(run.started_at).is_equal_to(run.completed_at)
+
+
+def test_stored_times_in_the_wrong_order_are_kept(report_db: ReportDatabase) -> None:
+    """An older run may have ended before it began. It can still be exported."""
+    run_id = export_run(report_db, RunExport(root_path=ROOT, files=()))
+    report_db._write(
+        "UPDATE report_runs SET started_at = ?, completed_at = ? WHERE id = ?",
+        ("2024-03-05T10:00:05.000Z", "2024-03-05T10:00:04.000Z", run_id),
+    )
+    before = _snapshot(report_db)
+    export_run(report_db, RunExport(root_path=ROOT, files=()), run_id=run_id)
+    assert_that(_snapshot(report_db)).is_equal_to(before)
+
+
+def test_time_out_of_range_is_refused(report_db: ReportDatabase) -> None:
+    """The first moment of the calendar does not exist in UTC further east."""
+    first = datetime.min.replace(tzinfo=timezone(timedelta(hours=2)))
+    with pytest.raises(ReportError, match="out of range"):
+        export_run(report_db, RunExport(root_path=ROOT, files=(), started_at=first))
+    assert_that(report_db.list_runs()).is_empty()
+
+
+def test_changed_operation_gets_a_new_time(
+    report_db: ReportDatabase, sample_export: RunExport
+) -> None:
+    """A list of the same length with other content is not the same list."""
+    now = "2024-03-05T10:00:00.123Z"
+    report_db._require_connection().create_function("strftime", 2, lambda *_: now)
+    run_id = export_run(report_db, sample_export)
+    first, *rest = sample_export.operations
+    now = "2024-03-06T09:00:00.123Z"
+    moved = replace(first, destination=Path("/elsewhere/photo.jpg"))
+    changed = replace(sample_export, operations=[moved, *rest])
+    export_run(report_db, changed, run_id=run_id)
+    rows = report_db._query("SELECT created_at FROM operations")
+    assert_that({row["created_at"] for row in rows}).is_equal_to({now})
+
+
+def test_operations_point_at_files_added_later(
+    report_db: ReportDatabase, sample_export: RunExport
+) -> None:
+    """A second export with other files links to the rows it has just written."""
+    run_id = export_run(report_db, replace(sample_export, operations=[]))
+    added = _media("added.jpg")
+    moved = replace(sample_export.operations[0], source=added.path)
+    changed = replace(
+        sample_export, files=[*sample_export.files, added], operations=[moved]
+    )
+    export_run(report_db, changed, run_id=run_id)
+    rows = report_db._query(
+        "SELECT path FROM operations JOIN media_files "
+        "ON media_files.id = operations.media_file_id"
+    )
+    assert_that([row["path"] for row in rows]).is_equal_to([str(added.path)])
+
+
 def test_clock_set_back_during_a_run(report_db: ReportDatabase) -> None:
     """A finish taken from the clock is never earlier than the start."""
     now = "2024-03-05T09:59:00.000Z"

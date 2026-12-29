@@ -125,7 +125,11 @@ def _run_times(
         completed = max(started, completed)
     if started is None:
         (started,) = cursor.execute(_SELECT_NOW).fetchone()
-    if completed is not None and completed < started:
+        # With only a finish given, the start is not later than that.
+        started = min(started, completed or started)
+    # Stored times stay as they are, also when a clock once ran backwards.
+    supplied = start is not None or end is not None
+    if supplied and completed is not None and completed < started:
         raise ReportError(MSG_TIME_ORDER, operation=_OPERATION)
     return started, completed
 
