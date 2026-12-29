@@ -73,8 +73,8 @@ def clean(
     A confirmed directory that vanished or gained content is reported as
     skipped and the command still succeeds. Any other skip, such as a
     permission error, a path component swapped for a symlink, or DIRECTORY
-    itself no longer being the directory that was scanned, is reported the
-    same way and exits with ``ExitCode.FAILURE``.
+    itself no longer being the directory that was scanned, is reported on
+    stderr and exits with ``ExitCode.FAILURE``. Counts stay on stdout.
     """
     console = console_from_context(ctx)
     scan = scan_empty_directories(directory, exclude_patterns=exclude_patterns)
@@ -116,7 +116,14 @@ def clean(
     if result.skipped:
         skipped = len(result.skipped)
         console.print(f"Skipped {skipped} {_directories(skipped)}.")
+        errors = console_from_context(ctx, stderr=True)
+        failed = False
         for path, reason in result.skipped:
-            console.print(f"Skipped: {path} ({reason})")
-    if any(reason not in BENIGN_SKIP_REASONS for _, reason in result.skipped):
-        ctx.exit(ExitCode.FAILURE)
+            line = f"Skipped: {path} ({reason})"
+            if reason in BENIGN_SKIP_REASONS:
+                console.print(line)
+            else:
+                errors.print(line)
+                failed = True
+        if failed:
+            ctx.exit(ExitCode.FAILURE)

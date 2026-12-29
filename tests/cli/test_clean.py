@@ -151,6 +151,7 @@ def test_clean_skips_confirmed_directory_that_gained_a_file(
     result = CliRunner().invoke(main, ["clean", "."])
 
     assert_that(result.exit_code).is_equal_to(0)
+    assert_that(result.stderr).is_empty()
     assert_that(result.output.splitlines()).is_equal_to(
         [
             "Removed 1 empty directory.",
@@ -200,6 +201,7 @@ def test_clean_yes_output_unchanged_for_stable_tree(tmp_path: Path) -> None:
 
     assert_that(result.exit_code).is_equal_to(0)
     assert_that(result.output).is_equal_to("Removed 4 empty directories.\n")
+    assert_that(result.stderr).is_empty()
 
 
 def test_clean_dry_run_output_unchanged_for_stable_tree(
@@ -254,6 +256,10 @@ def test_clean_reports_failed_candidates_and_exits_one(
     result = CliRunner().invoke(main, ["clean", ".", "--yes"])
 
     assert_that(result.exit_code).is_equal_to(ExitCode.FAILURE)
+    assert_that(result.stderr).is_equal_to("Skipped: a (permission denied)\n")
+    assert_that(result.stdout).is_equal_to(
+        "Removed 1 empty directory.\nSkipped 1 directory.\n"
+    )
     assert_that(result.output.splitlines()).is_equal_to(
         [
             "Removed 1 empty directory.",
@@ -390,6 +396,7 @@ def test_clean_exits_zero_when_confirmed_directory_vanished(
     result = CliRunner().invoke(main, ["clean", "."])
 
     assert_that(result.exit_code).is_equal_to(0)
+    assert_that(result.stderr).is_empty()
     assert_that(result.output.splitlines()).is_equal_to(
         [
             "Removed 1 empty directory.",

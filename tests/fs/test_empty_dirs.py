@@ -9,6 +9,7 @@ import sys
 from contextlib import closing
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
+from unittest.mock import Mock
 
 import pytest
 from assertpy import assert_that
@@ -839,6 +840,67 @@ def test_scan_empty_directories_without_root_has_no_identity(tmp_path: Path) -> 
     assert_that(scan.root_identity).is_none()
 
 
+def _zero_inode(root: Path) -> os.stat_result:
+    """Simulate a volume that reports the same zero inode for every folder."""
+    fields = list(root.stat())
+    fields[stat.ST_INO] = 0
+    return os.stat_result(fields)
+
+
+@pytest.mark.parametrize("missing", [False, True], ids=["zero-inode", "stat-error"])
+def test_scan_refuses_unidentified_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    missing: bool,
+) -> None:
+    """Even a walkable tree offers no candidates without a root identity."""
+    child = tmp_path / "empty"
+    child.mkdir()
+    real_stat = os.stat
+
+    def first_stat(path: Path) -> os.stat_result:
+        """Only the initial root lookup fails or has an unusable inode."""
+        monkeypatch.setattr(os, "stat", real_stat)
+        assert_that(path).is_equal_to(tmp_path)
+        if missing:
+            raise OSError(errno.EIO, "I/O error")
+        return _zero_inode(path)
+
+    monkeypatch.setattr(os, "stat", first_stat)
+    scan = scan_empty_directories(tmp_path)
+    result = remove_directories(
+        scan.candidates, root=tmp_path, root_identity=scan.root_identity
+    )
+
+    assert_that(result.removed).is_empty()
+    assert_that(child.is_dir()).is_true()
+    assert_that(scan).is_equal_to(EmptyDirScan(candidates=(), unreadable=(tmp_path,)))
+
+
+@pytest.mark.parametrize("dir_fd", [True, False], ids=["dir_fd", "lstat"])
+def test_remove_directories_rejects_matching_zero_inodes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    dir_fd: bool,
+) -> None:
+    """A caller-supplied zero must never match another zero."""
+    child = tmp_path / "empty"
+    child.mkdir()
+    info = _zero_inode(tmp_path)
+    with monkeypatch.context() as patch:
+        if dir_fd and empty_dirs._supports_dir_fd():
+            patch.setattr(os, "fstat", lambda fd: info)
+        else:
+            patch.setattr(os, "supports_dir_fd", set())
+            patch.setattr(os, "stat", lambda *args, **kwargs: info)
+        result = remove_directories(
+            [child], root=tmp_path, root_identity=(info.st_dev, 0)
+        )
+
+    assert_that(result).is_equal_to(RemovalResult((), ((child, "path changed"),)))
+    assert_that(child.is_dir()).is_true()
+
+
 @pytest.mark.skipif(_WINDOWS, reason="symlinks need privileges on Windows")
 @pytest.mark.parametrize("dir_fd", [True, False], ids=["dir_fd", "lstat"])
 def test_remove_directories_skips_all_when_root_was_swapped(
@@ -919,6 +981,14 @@ def test_supports_dir_fd_requires_every_capability(
     assert_that(empty_dirs._supports_dir_fd()).is_false()
 
 
+def _without_no_follow(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep open descriptor-capable so only the missing flag forces fallback."""
+    forbidden = Mock(side_effect=AssertionError("unexpected descriptor open"))
+    monkeypatch.setattr(os, "open", forbidden)
+    monkeypatch.setattr(os, "supports_dir_fd", {forbidden, os.rmdir, os.stat})
+    monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
+
+
 @pytest.mark.skipif(_WINDOWS, reason="symlinks need privileges on Windows")
 def test_remove_directories_falls_back_without_no_follow_flag(
     swapped_tree: tuple[Path, Path, list[Path]],
@@ -926,12 +996,87 @@ def test_remove_directories_falls_back_without_no_follow_flag(
 ) -> None:
     """Without ``O_NOFOLLOW`` the fallback still refuses a symlinked ancestor."""
     root, outside, planned = swapped_tree
-    monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
+    _without_no_follow(monkeypatch)
 
     result = remove_directories(planned, root=root)
 
     assert_that(result.removed).is_empty()
     assert_that((outside / "real" / "child").is_dir()).is_true()
+
+
+@pytest.mark.parametrize("missing", ["dir_fd", "O_NOFOLLOW"], ids=["dir-fd", "flag"])
+def test_fallback_stops_after_root_swap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    missing: str,
+) -> None:
+    """A replacement root with identical names must keep all its children."""
+    root = tmp_path / "root"
+    first, second, third = (root / name for name in ("a", "b", "c"))
+    for child in (first, second, third):
+        child.mkdir(parents=True)
+    scan = scan_empty_directories(root)
+    real_rmdir = Path.rmdir
+
+    def remove_and_swap(path: Path) -> None:
+        """Replace the root just after the first successful removal."""
+        real_rmdir(path)
+        if path == first:
+            root.rename(tmp_path / "original")
+            root.mkdir()
+            second.mkdir()
+            third.mkdir()
+
+    monkeypatch.setattr(Path, "rmdir", remove_and_swap)
+    if missing == "O_NOFOLLOW":
+        _without_no_follow(monkeypatch)
+    else:
+        monkeypatch.setattr(os, "supports_dir_fd", set())
+    result = remove_directories(
+        scan.candidates, root=root, root_identity=scan.root_identity
+    )
+
+    assert_that(result.removed).is_equal_to((first,))
+    assert_that(result.skipped).is_equal_to(
+        ((second, "path changed"), (third, "path changed"))
+    )
+    assert_that(second.is_dir()).is_true()
+    assert_that(third.is_dir()).is_true()
+
+
+def test_fallback_stops_on_transient_root_renumbering(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A later match cannot restore trust after one inconsistent inode."""
+    for name in ("a", "b", "c"):
+        (tmp_path / name).mkdir()
+    scan = scan_empty_directories(tmp_path)
+    real_stat = os.stat
+    reads = 0
+
+    def changing_stat(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        """Report a different inode only on the second root check."""
+        nonlocal reads
+        info = real_stat(path, follow_symlinks=follow_symlinks)
+        if path == tmp_path:
+            reads += 1
+            if reads == 2:
+                fields = list(info)
+                fields[stat.ST_INO] += 1
+                return os.stat_result(fields)
+        return info
+
+    monkeypatch.setattr(os, "supports_dir_fd", set())
+    monkeypatch.setattr(os, "stat", changing_stat)
+    result = remove_directories(
+        scan.candidates, root=tmp_path, root_identity=scan.root_identity
+    )
+
+    assert_that(result.removed).is_equal_to((tmp_path / "a",))
+    assert_that(result.skipped).is_equal_to(
+        ((tmp_path / "b", "path changed"), (tmp_path / "c", "path changed"))
+    )
 
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="isjunction needs 3.12")

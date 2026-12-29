@@ -57,8 +57,8 @@ class EmptyDirScan:
 
     Attributes:
         candidates: Removable directories, children before parents.
-        unreadable: Directories the walk could not list. They and their
-            ancestors are never candidates.
+        unreadable: Directories the walk could not list, or the root if it
+            could not be identified. They and their ancestors are never candidates.
         root_identity: ``(st_dev, st_ino)`` of the scanned root, following
             symlinks, or ``None`` when it could not be read. Pass it to
             :func:`remove_directories` so a root swapped after the scan is
@@ -122,6 +122,11 @@ def _is_excluded(
     return False
 
 
+def _root_key(info: os.stat_result) -> tuple[int, int] | None:
+    """Some filesystems report inode zero for unrelated directories."""
+    return (info.st_dev, info.st_ino) if info.st_ino else None
+
+
 def _identity(root: Path) -> tuple[int, int] | None:
     """Return ``root``'s ``(st_dev, st_ino)``, following symlinks.
 
@@ -129,14 +134,14 @@ def _identity(root: Path) -> tuple[int, int] | None:
         root: Directory to identify.
 
     Returns:
-        The device and inode numbers, or ``None`` when ``root`` cannot be
-        stat'ed.
+        The device and inode numbers, or ``None`` when the lookup fails or
+        the inode is zero.
     """
     try:
         info = os.stat(root)
     except OSError:
         return None
-    return (info.st_dev, info.st_ino)
+    return _root_key(info)
 
 
 def scan_empty_directories(
@@ -147,6 +152,7 @@ def scan_empty_directories(
 ) -> EmptyDirScan:
     """Scan ``root`` for removable empty directories and unreadable ones.
 
+    An unidentified root is reported as unreadable without walking the tree.
     A directory the walk cannot list is recorded in ``unreadable``. Because
     it is never visited it is not removable, so neither are its ancestors.
 
@@ -164,6 +170,8 @@ def scan_empty_directories(
         directories are not walked, so they are never reported as unreadable.
     """
     root_identity = _identity(root)
+    if root_identity is None:
+        return EmptyDirScan(candidates=(), unreadable=(root,))
     unreadable: list[Path] = []
 
     def record_unreadable(error: OSError) -> None:
@@ -430,9 +438,9 @@ def _identity_mismatch(
             ``None`` when there is nothing to compare.
 
     Returns:
-        ``True`` when an identity was recorded and it differs.
+        ``True`` when a recorded identity differs or cannot be confirmed.
     """
-    return root_identity is not None and (info.st_dev, info.st_ino) != root_identity
+    return root_identity is not None and _root_key(info) != root_identity
 
 
 def _open_root(root: Path, root_identity: tuple[int, int] | None) -> int | str:
@@ -533,7 +541,7 @@ def remove_directories(
     is not strictly below ``root``, or that has a ``.`` or ``..`` component,
     raises ``ValueError`` and nothing is removed. With ``root_identity`` as
     well, the root must still be the directory that was scanned; otherwise
-    every candidate is skipped as ``"path changed"``. The root itself is
+    all remaining candidates are skipped as ``"path changed"``. The root itself is
     followed if it is a symlink, so a root reached through one keeps
     working while it leads to the scanned directory.
 
@@ -541,8 +549,9 @@ def remove_directories(
     root is opened once, each intermediate component is opened with
     ``O_NOFOLLOW`` relative to its parent, and the leaf is removed relative
     to its parent's descriptor, so a component swapped for a symlink is
-    never followed. Elsewhere the check is best effort: just before each
-    removal, a candidate with a symlink or junction component below
+    never followed. Elsewhere the check is best effort: before each removal
+    the root identity, if supplied, is checked again. A mismatch stops all
+    further removals. A candidate with a symlink or junction component below
     ``root``, or with an intermediate component that is no longer a
     directory, is refused, but a swap between that check and ``rmdir`` is
     not prevented. Either way a refused candidate is skipped as
@@ -571,17 +580,18 @@ def remove_directories(
     skipped: list[tuple[Path, str]] = []
     with ExitStack() as stack:
         root_fd: int | str | None = None
-        if root is not None and planned:
-            if _supports_dir_fd():
-                root_fd = _open_root(root, root_identity)
-                if isinstance(root_fd, int):
-                    stack.callback(os.close, root_fd)
-            else:
-                root_fd = _check_root_path(root, root_identity)
+        if root is not None and planned and _supports_dir_fd():
+            root_fd = _open_root(root, root_identity)
+            if isinstance(root_fd, int):
+                stack.callback(os.close, root_fd)
         for directory, parts in planned:
             if root is None:
                 reason = _rmdir_path(directory)
             else:
+                # Only a successful path check returns None. Keep the first
+                # failure even if a later lookup would match again.
+                if root_fd is None:
+                    root_fd = _check_root_path(root, root_identity)
                 reason = _remove_below_root(
                     directory,
                     parts,
