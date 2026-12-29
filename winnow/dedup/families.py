@@ -50,7 +50,7 @@ def build_families(
     return tuple(
         Family(
             member_ids=tuple(ids),
-            pair_ids=tuple(sorted(edges[k])),
+            pair_ids=tuple(sorted(set(edges[k]))),
             copy_sets=tuple(by_family[k]),
         )
         for k, ids in groups.items()

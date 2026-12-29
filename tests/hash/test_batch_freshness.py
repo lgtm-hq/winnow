@@ -477,3 +477,16 @@ def test_batch_refuses_pipe(
             [gradient], hashers={MediaType.IMAGE: _DHASH}, cache=cache
         )
     assert_that([f.path for f in result.failures]).is_equal_to([gradient.path])
+
+
+def test_batch_reports_an_error_of_the_system(
+    gradient: MediaFile, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One file that cannot be read does not stop the others."""
+
+    def fail(self: ImageHasher, path: Path) -> PerceptualHash:
+        raise OSError("disk trouble")
+
+    monkeypatch.setattr(ImageHasher, "hash_file", fail)
+    result = hash_media_files([gradient], hashers={MediaType.IMAGE: _DHASH})
+    assert_that(str(result.failures[0].error)).contains("disk trouble")

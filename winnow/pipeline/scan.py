@@ -10,6 +10,7 @@ from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from winnow._regular_file import open_regular
 from winnow.models.evidence import FileSnapshot
 from winnow.models.media import MediaType
 from winnow.models.relations import EndpointSnapshots
@@ -38,8 +39,24 @@ def _failed(row: ScanFile, error: OSError) -> ScanFile:
 
 def _issues(files: Iterable[ScanFile]) -> tuple[ScanIssue, ...]:
     return tuple(
-        ScanIssue(path=f.path, reason=f.read_failure) for f in files if f.read_failure
+        ScanIssue(path=f.path, reason=f.read_failure, kind="failed")
+        for f in files
+        if f.read_failure
     )
+
+
+def _once(rows: Iterable[ScanFile]) -> list[ScanFile]:
+    """Order by path and fold paths that lead to one file through a link."""
+    found: dict[str | Path, ScanFile] = {}
+    for row in sorted(rows, key=lambda f: f.path):
+        first = found.setdefault(row.id or row.path, row)
+        if first.path != row.path:
+            update = {
+                "aliases": (*first.aliases, row.path),
+                "media_type": first.media_type or row.media_type,
+            }
+            found[row.id or row.path] = first.model_copy(update=update)
+    return list(found.values())
 
 
 def scan_inventory(
@@ -64,9 +81,9 @@ def scan_inventory(
             identity_known=bool(snapshot.inode),
         )
         rows.append(row if target else _failed(row, OSError("cannot resolve path")))
-    rows.sort(key=lambda f: f.path)
+    rows = _once(rows)
     occurrences = Counter((s.device, s.inode) for f in rows if (s := f.snapshot))
-    names: dict[tuple[int, ...], list[Path]] = defaultdict(list)
+    names: dict[tuple[int, ...], list[ScanFile]] = defaultdict(list)
     primary: dict[Path, ScanFile] = {}
     for row in rows:
         s = row.snapshot
@@ -77,15 +94,25 @@ def scan_inventory(
                 if info.st_nlink > 1:
                     key = s.device, s.inode, s.size, s.mtime_ns, s.ctime_ns
                     aliases = names[key]
-                    aliases.append(row.path)
+                    aliases.append(row)
                     if len(aliases) > 1:
                         continue
+                else:
+                    # Two paths, one inode, one link: this volume cannot tell.
+                    row = row.model_copy(update={"identity_known": False})
             except OSError as error:
                 row = _failed(row, error)
         primary[row.path] = row
-    for paths in names.values():
-        first = paths[0]
-        primary[first] = primary[first].model_copy(update={"aliases": tuple(paths[1:])})
+    for same in names.values():
+        # One name may have a suffix that hides the type another name shows.
+        kind = next((f.media_type for f in same if f.media_type), None)
+        others = (
+            *same[0].aliases,
+            *(p for f in same[1:] for p in (f.path, *f.aliases)),
+        )
+        primary[same[0].path] = same[0].model_copy(
+            update={"aliases": tuple(sorted(others)), "media_type": kind}
+        )
     files = tuple(primary.values())
     return Inventory(root=resolved, files=files, issues=_issues(files))
 
@@ -96,8 +123,7 @@ def _digest(row: ScanFile) -> ScanFile:
         return row
     try:
         _check(s, s.path.stat())
-        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
-        with os.fdopen(os.open(s.path, flags), "rb") as stream:
+        with open_regular(s.path) as stream:
             _check(s, os.fstat(stream.fileno()))
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
             _check(s, os.fstat(stream.fileno()))
@@ -125,7 +151,7 @@ def _covered(row: ScanFile) -> ScanFile:
 
 
 def find_exact(inventory: Inventory, *, workers: int = 1) -> Inventory:
-    """Read each repeated-size image once. Recheck matches after all reads."""
+    """Read each repeated-size image once. Look at all of them again after the reads."""
     images = [
         f
         for f in inventory.files
@@ -141,11 +167,10 @@ def find_exact(inventory: Inventory, *, workers: int = 1) -> Inventory:
                 hashed[row.path] = row
     finally:
         pool.shutdown(cancel_futures=True)
-    counts = Counter(f.byte_digest for f in hashed.values())
     groups: dict[str, list[str]] = defaultdict(list)
     for row in hashed.values():
         digest = row.byte_digest
-        if digest and counts[digest] > 1 and row.snapshot and row.id:
+        if digest and row.snapshot and row.id:
             try:
                 for path in (row.path, *row.aliases):
                     _check(row.snapshot, (inventory.root / path).stat())

@@ -12,6 +12,7 @@ from winnow.models.evidence import (
     FileSnapshot,
     Message,
     StoredPath,
+    snapshot_fingerprint,
 )
 from winnow.models.media import MediaType
 from winnow.models.relations import (
@@ -68,9 +69,22 @@ class ScanFile(_Record):
     byte_digest: Sha256Hex | None = None
     coverage: Coverage = Coverage(comparison="not compared", reason="not started")
 
+    @model_validator(mode="after")
+    def _consistent(self) -> Self:
+        """A failed file carries no claim, and an id belongs to a snapshot."""
+        if self.read_failure and (
+            self.byte_digest or self.coverage.comparison != "not compared"
+        ):
+            raise ValueError("a file that could not be read was not compared")
+        if self.id and self.id != snapshot_fingerprint(self.snapshot):
+            raise ValueError("id does not belong to the snapshot")
+        if self.snapshot and self.size != self.snapshot.size:
+            raise ValueError("size does not belong to the snapshot")
+        return self
+
     def inspected(self, result: FileInspection) -> Self:
         """Attach evidence only to the same file state, preserving decision indices."""
-        if self.snapshot is None or self.snapshot != result.evidence.snapshot:
+        if self.id is None or self.snapshot != result.evidence.snapshot:
             raise ValueError("inspection belongs to another snapshot")
         row: Self = self.model_copy(
             update={
@@ -88,6 +102,12 @@ class ExactCluster(_Record):
     sha256: Sha256Hex
     member_ids: tuple[Sha256Hex, ...] = Field(min_length=2)
 
+    @model_validator(mode="after")
+    def _distinct(self) -> Self:
+        if len(set(self.member_ids)) != len(self.member_ids):
+            raise ValueError("a file is no copy of itself")
+        return self
+
     @property
     def pair_count(self) -> int:
         """Count implied pairs without enumerating them."""
@@ -98,9 +118,24 @@ class ExactCluster(_Record):
 class Family(_Record):
     """Positive connections, with separate sets for best-copy decisions."""
 
-    member_ids: tuple[Sha256Hex, ...]
+    member_ids: tuple[Sha256Hex, ...] = Field(min_length=2)
     pair_ids: tuple[tuple[Sha256Hex, Sha256Hex], ...]
     copy_sets: tuple[tuple[Sha256Hex, ...], ...]
+
+    @model_validator(mode="after")
+    def _closed(self) -> Self:
+        """Pairs and sets name members only, each once."""
+        members = set(self.member_ids)
+        in_sets = [i for ids in self.copy_sets for i in ids]
+        if (
+            len(members) != len(self.member_ids)
+            or len(set(self.pair_ids)) != len(self.pair_ids)
+            or any(a >= b or not members.issuperset((a, b)) for a, b in self.pair_ids)
+            or len(set(in_sets)) != len(in_sets)
+            or not members.issuperset(in_sets)
+        ):
+            raise ValueError("invalid family")
+        return self
 
 
 class ScanIssue(_Record):
@@ -108,6 +143,7 @@ class ScanIssue(_Record):
 
     path: StoredPath
     reason: Message
+    kind: Literal["failed", "skipped"]
 
 
 class Inventory(_Record):
@@ -124,7 +160,7 @@ class ScanReport(Inventory):
 
     schema_version: Literal[1] = 1
     started_at: AwareDatetime
-    run_id: int | None = None
+    run_id: Count | None = None
     profiles: tuple[ComparisonProfile, ...]
     threshold: Count | None = None
     pairs: tuple[PairEvidence, ...]

@@ -9,15 +9,13 @@ never changed.
 
 :func:`read_exif` reads the EXIF of an opened image and survives damage to it.
 
-This module imports nothing else from winnow but its exceptions, so any package
-can use it.
+This module imports nothing else from winnow but its exceptions and the plain file
+opener, so any package can use it.
 """
 
 from __future__ import annotations
 
 import errno
-import os
-import stat
 import struct
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
@@ -28,6 +26,7 @@ from typing import Final
 from loguru import logger
 from PIL import Image, ImageFile, PngImagePlugin, TiffImagePlugin, TiffTags
 
+from winnow._regular_file import open_regular
 from winnow.exceptions import WinnowError
 
 
@@ -181,16 +180,12 @@ def open_image_file(
     with ExitStack() as stack:
         try:
             if load:
-                # A FIFO can replace a file even after the batch precheck.
-                flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
-                fd = os.open(path, flags | getattr(os, "O_BINARY", 0))
-                stream = stack.enter_context(os.fdopen(fd, "rb"))
-                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                    raise OSError("not a regular file")
+                # A pipe can replace a file even after the batch looked at it.
+                stream = stack.enter_context(open_regular(path))
                 image = stack.enter_context(Image.open(stream))
+                image.filename = str(path)
                 keep_metadata(image)
                 image.load()
-                image.filename = str(path)
             else:
                 image = stack.enter_context(Image.open(path))
         except (OSError, ValueError, MemoryError):
