@@ -13,6 +13,7 @@ from PIL import Image, ImageDraw, ImageOps
 from scripts.relationship_cases import PINNED, _family_picture, _pinned_picture
 from tests.relationship_support import GeneratedCases, case_params
 from winnow.dedup import align as al
+from winnow.dedup._align_search import opaque_8bit
 from winnow.models.relations import PictureTransform
 
 _NEGATIVES = ("family-1/unrelated-to-family-2", "pages/other-text")
@@ -171,6 +172,17 @@ def test_16_bit_greyscale_matches_its_8_bit_copy(side: int) -> None:
     deep = Image.fromarray(np.asarray(grey).astype(np.uint16) * 257)
     for other in (deep.copy(), grey):
         assert_that(al.align_picture_pair(deep, other).coverage_a).is_close_to(1, 0.01)
+
+
+def test_dark_16_bit_greyscale_keeps_its_levels() -> None:
+    """Dark 12-bit/10-bit pictures stored in 16-bit greyscale shift by their peak."""
+    grey = _family_picture(1).convert("L").crop((0, 0, 320, 320))
+    for scale in (16, 4):
+        dark = Image.fromarray(np.asarray(grey, dtype=np.uint16) * scale)
+        res = al.align_picture_pair(dark, grey)
+        assert_that((res.complete, res.shared_region)).is_equal_to((True, True))
+        assert_that(res.coverage_a).is_close_to(1.0, 0.01)
+    assert_that(int(np.asarray(opaque_8bit(dark)).max())).is_greater_than(127)
 
 
 def test_hidden_pixels_are_not_a_match() -> None:

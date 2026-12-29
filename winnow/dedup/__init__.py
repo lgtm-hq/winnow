@@ -18,6 +18,7 @@ from winnow.dedup.finder import (
     find_duplicates,
     hashed_files_from_batch,
 )
+from winnow.dedup.measure import measure_picture_pair
 from winnow.dedup.quality import (
     QualityComparator,
     QualityWeights,
@@ -42,4 +43,5 @@ __all__ = [
     "find_duplicates",
     "hashed_files_from_batch",
     "laplacian_sharpness",
+    "measure_picture_pair",
 ]

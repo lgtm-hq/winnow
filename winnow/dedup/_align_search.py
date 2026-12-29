@@ -33,7 +33,7 @@ def opaque_8bit(image: Image.Image) -> Image.Image:
     """
     if image.mode == "I" or image.mode.startswith("I;16"):
         deep = np.asarray(image)
-        shift = 8 if image.mode != "I" or int(deep.max()) > 255 else 0
+        shift = max(0, int(deep.max()).bit_length() - 8)
         return Image.fromarray(np.clip(deep >> shift, 0, 255).astype(np.uint8))
     if not image.has_transparency_data:
         return image
