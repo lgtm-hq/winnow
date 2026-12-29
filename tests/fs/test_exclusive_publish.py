@@ -279,7 +279,7 @@ def test_move_refuses_a_name_that_c_would_cut_short(tmp_path: Path) -> None:
     """A zero byte in the target name never moves the file to the shorter name."""
     source = tmp_path / "a.jpg"
     source.write_bytes(b"A")
-    with pytest.raises(ValueError, match="null"):
+    with pytest.raises(OSError, match="null"):
         rename_exclusive(source, tmp_path / "b\0.jpg")
     assert_that(os.listdir(tmp_path)).is_equal_to(["a.jpg"])
 
@@ -348,4 +348,38 @@ def test_a_very_long_name_can_be_moved_copied_and_put_back(
             txn.move(source, tmp_path / name)
             raise RuntimeError("abort")
     assert_that(transaction.rollback_errors).is_empty()
+    assert_that(describe_tree(tmp_path)).is_equal_to(before)
+
+
+@pytest.mark.parametrize("nested", ["x.jpg", "x/photo.jpg"])
+@pytest.mark.parametrize("op", ["copy", "exdev_move"])
+def test_names_that_become_one_are_refused_not_merged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, op: str, nested: str
+) -> None:
+    """Two files whose names differ only in case never overwrite each other.
+
+    The source listing gives a second entry whose copy lands on the first one, as
+    from a disk that tells case apart to one that does not.
+    """
+    source = tmp_path / "album"
+    for number, content in (("1", b"ONE"), ("2", b"TWO")):
+        photo = source / f"{number}{nested}"
+        photo.parent.mkdir(parents=True, exist_ok=True)
+        photo.write_bytes(content)
+    if op == "exdev_move":
+        split_devices(monkeypatch)
+    real_join = os.path.join
+
+    def join(folder: str, *names: str) -> str:
+        """Give both entries one name in the staged copy."""
+        if str(folder).endswith(".tmp") and names in {("2x",), ("2x.jpg",)}:
+            names = (names[0].replace("2", "1"),)
+        return real_join(folder, *names)
+
+    monkeypatch.setattr(os.path, "join", join)
+    target = tmp_path / "other" / "album"
+    target.parent.mkdir()
+    before = describe_tree(tmp_path)
+    with pytest.raises(FileSystemOperationError):
+        (atomic_copy if op == "copy" else atomic_move)(source, target, backup=False)
     assert_that(describe_tree(tmp_path)).is_equal_to(before)

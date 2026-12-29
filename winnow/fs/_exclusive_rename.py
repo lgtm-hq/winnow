@@ -108,7 +108,8 @@ def rename_exclusive(source: Path, destination: Path) -> None:
         raise ExclusiveRenameUnsupportedError(errno.ENOSYS, _NO_SUPPORT_OS, s, None, d)
     src, dst = os.fsencode(source), os.fsencode(destination)
     if b"\0" in src or b"\0" in dst:
-        raise ValueError("embedded null byte")  # C would stop reading there.
+        # C would stop reading there.
+        raise OSError(errno.EINVAL, "embedded null byte", s, None, d)
     ctypes.set_errno(0)
     if _RAW_RENAME(src, dst) == 0:
         return

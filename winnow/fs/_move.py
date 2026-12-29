@@ -14,7 +14,6 @@ import errno
 import os
 import platform
 import shutil
-import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -680,14 +679,17 @@ def _stage_existing_destination(
 
 
 def _is_other_spelling(source: Path, destination: Path) -> bool:
-    """Return whether both names are the only name of one entry.
+    """Return whether both names are known to be spellings of one entry.
 
     Linux calls the target taken when only upper and lower case change, and macOS
     when only the Unicode form does. Nothing else can be there then.
     """
-    status = source.lstat()
-    only_name = stat.S_ISDIR(status.st_mode) or status.st_nlink < 2
-    return only_name and same_entry(source, destination)
+    try:
+        if not os.path.samestat(source.lstat(), destination.lstat()):
+            return False
+    except OSError:
+        return False
+    return same_entry(source, destination)
 
 
 def _rename_to_vacant(
@@ -717,8 +719,9 @@ def _rename_to_vacant(
     except FileExistsError:
         if not _is_other_spelling(source, destination):
             raise
-        staging.temp_path = temporary_path(destination)
-        source.replace(staging.temp_path)
+        temp_path = temporary_path(destination)
+        _exclusive_rename.rename_exclusive(source, temp_path)
+        staging.temp_path = temp_path
         staging.source_moved_to_temp = True
         return
     staging.source_moved_to_temp = True

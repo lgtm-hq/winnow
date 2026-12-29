@@ -44,6 +44,17 @@ def _copy_file(source: Path, destination: Path) -> None:
     shutil.copy2(source, destination, follow_symlinks=False)
 
 
+def _copy_nested_file(source: str, destination: str) -> None:
+    """Copy a file inside a folder that is ours, never over another file of it.
+
+    macOS makes "._" companions by itself on exFAT and FAT32, so those may exist.
+    """
+    if os.path.basename(source).startswith("._"):
+        shutil.copy2(source, destination, follow_symlinks=False)
+    else:
+        _copy_file(Path(source), Path(destination))
+
+
 def copy_path(
     *,
     source: Path,
@@ -70,12 +81,16 @@ def copy_path(
         shutil.copystat(source, destination, follow_symlinks=False)
         return
     if source.is_dir():
+        # Only the top folder raises this itself. copytree collects what goes wrong
+        # below it, such as two names that differ only in case, as shutil.Error.
         with _claim(destination):
-            os.mkdir(destination, stat.S_IRWXU)
-        # Not exclusive below: macOS may add "._" files of its own on exFAT.
-        shutil.copytree(
-            source, destination, symlinks=True, ignore=leave_out, dirs_exist_ok=True
-        )
+            shutil.copytree(
+                source,
+                destination,
+                symlinks=True,
+                ignore=leave_out,
+                copy_function=_copy_nested_file,
+            )
         return
     _copy_file(source, destination)
 
