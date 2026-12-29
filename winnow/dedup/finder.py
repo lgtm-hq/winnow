@@ -105,7 +105,8 @@ class CandidatePair:
     ``orientation`` is the EXIF orientation ``1..8`` applied to ``path_a`` to
     align it with ``path_b`` (``1`` means upright). ``key`` names the winning
     candidate key (``"upright"``, ``"orientation"``, or ``"content_region"``),
-    and ``key_side`` names which endpoint carried it.
+    and ``key_side`` names whose content region was compared. It is ``"both"`` for
+    the other keys, where ``orientation`` already says how the two line up.
     """
 
     path_a: Path

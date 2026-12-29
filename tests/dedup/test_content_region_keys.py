@@ -149,14 +149,45 @@ def test_both_regions_cache_single_decode_and_low_detail_filter(
         assert_that([x.content_region_hash for x in warm]).is_equal_to(crs)
         assert_that(all(x.from_cache for x in (*warm, *still))).is_true()
         ck = CacheKey.from_file(ps[0], hasher.content_region_cache_algorithm())
-        cache.set(ck, "corrupt")
-        fixed = hash_media_files(media[:1], **kw).hashed[0]
-        assert_that((decodes, fixed.content_region_hash)).is_equal_to((7, crs[0]))
+        for count, broken in enumerate(("corrupt", ""), start=7):
+            cache.set(ck, broken)
+            fixed = hash_media_files(media[:1], **kw).hashed[0]
+            got = (decodes, fixed.content_region_hash)
+            assert_that(got).is_equal_to((count, crs[0]))
     bad: Any = "bad"
     with pytest.raises(HashError):
         hasher.hash_candidate_keys(bad)
     with pytest.raises(HashError):
         hasher.hash_file_candidate_keys(tmp_path / "missing.png")
+
+
+@pytest.mark.parametrize("missing", [False, True], ids=["reversed", "incomplete"])
+def test_orientation_hashes_do_not_depend_on_the_hashers_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, missing: bool
+) -> None:
+    """A cold and a warm read agree, and a missing orientation fails that file."""
+    hasher, path = ImageHasher(), tmp_path / "p.png"
+    _family_picture(1).save(path)
+    keys = hasher.hash_file_candidate_keys(path, include_orientations=True)
+    shuffled = keys.orientations[::-1][1 if missing else 0 :]
+    monkeypatch.setattr(
+        ImageHasher,
+        "hash_file_candidate_keys",
+        lambda *_, **__: replace(keys, orientations=shuffled),
+    )
+    kw: dict[str, Any] = {"hashers": {MediaType.IMAGE: hasher}}
+    kw.update(include_orientations=True, include_content_region=True)
+    with HashCache(tmp_path / "c.db") as cache:
+        cold = hash_media_files([_m(path)], cache=cache, **kw)
+        warm = hash_media_files([_m(path)], cache=cache, **kw)
+    if missing:
+        assert_that(cold.hashed).is_empty()
+        assert_that(cold.failures).is_length(1)
+        return
+    assert_that(warm.hashed[0].from_cache).is_true()
+    for result in (cold, warm):
+        got = result.hashed[0].orientation_hashes
+        assert_that(got).is_equal_to(keys.orientations)
 
 
 def _sp(i: int) -> HashedFile:

@@ -38,6 +38,9 @@ if TYPE_CHECKING:
     from winnow.hash.protocol import PerceptualHasher
     from winnow.models.media import MediaFile, MediaType
 
+_NO_REGION = "none"
+"""Cache value of a picture without a content region, so it is not decoded again."""
+
 _OPERATION = "hash_media_files"
 _BITS_PER_HEX_DIGIT: Final[int] = 4
 _MAX_ATTEMPTS: Final[int] = 2
@@ -111,6 +114,20 @@ class _Job:
     include_content_region: bool = False
 
 
+def _in_order(
+    hashes: Mapping[int, PerceptualHash], path: Path, *, with_upright: bool = False
+) -> tuple[tuple[int, PerceptualHash], ...]:
+    """Return orientations 2..8 in the order their cache rows are written in."""
+    wanted = (*((1,) if with_upright else ()), *ORIENTATION_TRANSFORMS)
+    if not all(orientation in hashes for orientation in wanted):
+        raise HashError(
+            "hasher returned incomplete orientation hashes",
+            operation=_OPERATION,
+            file_path=path,
+        )
+    return tuple((o, hashes[o]) for o in ORIENTATION_TRANSFORMS)
+
+
 def _changes_since(job: _Job, key: CacheKey) -> tuple[str, ...]:
     """Name what changed about a file since its key was built.
 
@@ -173,22 +190,15 @@ def _hash_job(job: _Job) -> tuple[CacheKey, HashedMedia | HashFailure]:
                 got = job.hasher.hash_file_candidate_keys(
                     key.path, include_orientations=job.include_orientations
                 )
-                perceptual_hash = got.upright
-                orientation_hashes, content_hash = got.orientations, got.content_region
+                perceptual_hash, content_hash = got.upright, got.content_region
+                if job.include_orientations:
+                    orientation_hashes = _in_order(dict(got.orientations), path)
             elif job.include_orientations and isinstance(
                 job.hasher, _OrientationHasher
             ):
                 all_hashes = job.hasher.hash_file_orientations(key.path)
-                if not all(ori in all_hashes for ori in (1, *ORIENTATION_TRANSFORMS)):
-                    raise HashError(
-                        "hasher returned incomplete orientation hashes",
-                        operation=_OPERATION,
-                        file_path=path,
-                    )
+                orientation_hashes = _in_order(all_hashes, path, with_upright=True)
                 perceptual_hash = all_hashes[1]
-                orientation_hashes = tuple(
-                    (ori, all_hashes[ori]) for ori in ORIENTATION_TRANSFORMS
-                )
             else:
                 perceptual_hash = job.hasher.hash_file(key.path)
             all_digests = (
@@ -287,7 +297,7 @@ def _attach_content(
         return hit
     ck = replace(job.key, algorithm=job.hasher.content_region_cache_algorithm())
     raw = cached.get(ck)
-    if raw == "":
+    if raw == _NO_REGION:
         return hit
     if raw is None or (c_hit := _from_cache(job, raw)) is None:
         return None
@@ -323,7 +333,7 @@ def _cr_entry(job: _Job, key: CacheKey, out: HashedMedia) -> tuple[CacheEntry, .
         return ()
     ck = replace(key, algorithm=job.hasher.content_region_cache_algorithm())
     ch = out.content_region_hash
-    return (CacheEntry(key=ck, digest="" if ch is None else ch.serialize()),)
+    return (CacheEntry(key=ck, digest=_NO_REGION if ch is None else ch.serialize()),)
 
 
 def _prepare_jobs(
