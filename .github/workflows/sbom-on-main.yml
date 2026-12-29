@@ -17,14 +17,14 @@ concurrency:
 jobs:
   sbom:
     # yamllint disable-line rule:line-length
-    uses: lgtm-hq/lgtm-ci/.github/workflows/reusable-sbom.yml@78ec905389d93b8f0140e724b392b1362bf1f535 # v0.131.0
+    uses: lgtm-hq/lgtm-ci/.github/workflows/reusable-sbom.yml@802555b65be01bfb9f0581e83004bd892984d78b # v0.131.1
     with:
       target: .
       target-type: dir
       sbom-format: cyclonedx-json
       scan-vulnerabilities: true
       create-attestation: true
-      tooling-ref: '78ec905389d93b8f0140e724b392b1362bf1f535' # v0.131.0
+      tooling-ref: '802555b65be01bfb9f0581e83004bd892984d78b' # v0.131.1
       egress-policy: block
       egress-preset: sbom
     permissions:
@@ -58,7 +58,7 @@ jobs:
       && github.ref == 'refs/heads/main'
       && (github.event_name == 'push' || github.event_name == 'schedule')
     # yamllint disable-line rule:line-length
-    uses: lgtm-hq/lgtm-ci/.github/workflows/reusable-main-failure-notifier.yml@78ec905389d93b8f0140e724b392b1362bf1f535 # v0.131.0
+    uses: lgtm-hq/lgtm-ci/.github/workflows/reusable-main-failure-notifier.yml@802555b65be01bfb9f0581e83004bd892984d78b # v0.131.1
     permissions:
       # read: list the run's jobs and steps for the issue body
       actions: read
