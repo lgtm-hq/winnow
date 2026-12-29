@@ -2,7 +2,7 @@
 
 :class:`SagaLog` is the only place the saga issues SQL. Every session and
 every command executed inside it is recorded before and after it runs, so a
-crashed run leaves an ``interrupted`` trail that a later process can inspect
+crashed run leaves a durable trail that a later process can inspect
 or undo. Connection handling lives in :class:`~winnow.pipeline._saga_store.SagaStore`.
 """
 
@@ -39,9 +39,8 @@ from winnow.pipeline.saga_schema import ARGS_SCHEMA_VERSION
 class SagaLog:
     """Append-only session and command log backed by SQLite.
 
-    Opening the log provisions or migrates the schema and immediately marks
-    any ``running`` session and ``in_progress`` command left behind by a
-    previous process as ``interrupted``.
+    Opening a writable log provisions or migrates the schema. Recovery is
+    always explicit. Use :meth:`open_readonly` to inspect existing history.
 
     Args:
         path: Database file, or ``":memory:"`` for a transient log. Defaults to
@@ -54,11 +53,24 @@ class SagaLog:
 
     def __init__(self, path: Path | str | None = None) -> None:
         self._store = SagaStore(path)
-        try:
-            self.mark_interrupted()
-        except Exception:
-            self.close()
-            raise
+
+    @classmethod
+    def open_readonly(cls, path: Path | str) -> Self:
+        """Inspect existing history without provisioning or recovery.
+
+        Args:
+            path: Existing database file.
+
+        Returns:
+            A read-only snapshot of the log.
+
+        Raises:
+            SagaError: If the log is missing, incompatible or unsafe to read.
+                The context details include a machine-readable ``reason``.
+        """
+        log = cls.__new__(cls)
+        log._store = SagaStore(path, readonly=True)
+        return log
 
     @property
     def path(self) -> Path | str:
@@ -176,7 +188,7 @@ class SagaLog:
             SagaError: If the row cannot be written.
         """
         with self._store.transaction("mark_done") as connection:
-            connection.execute(
+            cursor = connection.execute(
                 "UPDATE commands SET log_json = ?, status = ?, completed_at = ? "
                 "WHERE seq = ?;",
                 (
@@ -186,6 +198,12 @@ class SagaLog:
                     seq,
                 ),
             )
+            if cursor.rowcount == 0:
+                raise SagaError(
+                    "no such command",
+                    operation="mark_done",
+                    details={"seq": seq},
+                )
 
     def mark_command(self, *, seq: int, status: CommandStatus) -> None:
         """Set a command's status and stamp ``completed_at``.
@@ -198,10 +216,16 @@ class SagaLog:
             SagaError: If the row cannot be written.
         """
         with self._store.transaction("mark_command") as connection:
-            connection.execute(
+            cursor = connection.execute(
                 "UPDATE commands SET status = ?, completed_at = ? WHERE seq = ?;",
                 (status.value, utc_now(), seq),
             )
+            if cursor.rowcount == 0:
+                raise SagaError(
+                    "no such command",
+                    operation="mark_command",
+                    details={"seq": seq},
+                )
 
     def finish_session(self, *, session_id: str, status: SessionStatus) -> None:
         """Set a session's final status and stamp ``completed_at``.
@@ -214,14 +238,23 @@ class SagaLog:
             SagaError: If the row cannot be written.
         """
         with self._store.transaction("finish_session") as connection:
-            connection.execute(
+            cursor = connection.execute(
                 "UPDATE sessions SET status = ?, completed_at = ? "
                 "WHERE session_id = ?;",
                 (status.value, utc_now(), session_id),
             )
+            if cursor.rowcount == 0:
+                raise SagaError(
+                    "no such session",
+                    operation="finish_session",
+                    details={"session_id": session_id},
+                )
 
     def mark_interrupted(self) -> int:
         """Flag leftover ``running``/``in_progress`` rows as ``interrupted``.
+
+        Call only when no other winnow process can be working on this log.
+        Until ownership checks are implemented, this interrupts all live work.
 
         Returns:
             Number of session and command rows changed.

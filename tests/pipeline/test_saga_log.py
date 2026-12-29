@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
+import sys
 from collections.abc import Iterator
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
@@ -13,6 +15,7 @@ from pathlib import Path
 import pytest
 from assertpy import assert_that
 
+from tests.script_runner import run_script
 from winnow.exceptions import SagaError
 from winnow.fs import FileOperation, OperationLog
 from winnow.pipeline import (
@@ -313,7 +316,379 @@ def test_latest_completed_session_none_when_empty(saga_log: SagaLog) -> None:
     assert_that(saga_log.latest_completed_session()).is_none()
 
 
-def test_reopen_marks_running_work_interrupted(
+@pytest.mark.parametrize("child", [False, True], ids=["local", "process"])
+def test_open_preserves_live_work(
+    saga_log: SagaLog, db_path: Path, child: bool
+) -> None:
+    """A second writer must leave both records alone."""
+    session_id = _new_session(saga_log, db_path.parent)
+    saga_log.append_command(session_id=session_id, command=_move(db_path.parent, "a"))
+    before = saga_log.list_sessions(), saga_log.list_commands(session_id)
+    if child:
+        run_script(
+            [
+                sys.executable,
+                "-c",
+                "import sys; from winnow.pipeline import SagaLog; "
+                "SagaLog(sys.argv[1]).close()",
+                str(db_path),
+            ],
+            cwd=Path.cwd(),
+            env=os.environ,
+            timeout=30,
+            check=True,
+        )
+    else:
+        SagaLog(db_path).close()
+    assert_that(
+        (saga_log.list_sessions(), saga_log.list_commands(session_id))
+    ).is_equal_to(before)
+
+
+@pytest.mark.parametrize("operation", ["mark_done", "mark_command", "finish_session"])
+def test_missing_update_rolls_back(
+    operation: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Missing rows must roll back before the caller receives the error."""
+    statements: list[str] = []
+    connection = sqlite3.connect(":memory:", isolation_level=None)
+    monkeypatch.setattr(sqlite3, "connect", lambda *args, **kwargs: connection)
+    with SagaLog(":memory:") as log:
+        connection.set_trace_callback(statements.append)
+        session = operation == "finish_session"
+        message = "no such session" if session else "no such command"
+        with pytest.raises(SagaError, match=message) as error:
+            if session:
+                log.finish_session(session_id="nope", status=SessionStatus.FAILED)
+            elif operation == "mark_done":
+                log.mark_done(seq=99999, log=OperationLog(FileOperation.MOVE))
+            else:
+                log.mark_command(seq=99999, status=CommandStatus.FAILED)
+    assert_that(error.value.context.operation).is_equal_to(operation)
+    assert_that(error.value.context.details).is_equal_to(
+        {"session_id": "nope"} if session else {"seq": 99999}
+    )
+    assert_that(statements).contains("ROLLBACK;").does_not_contain("COMMIT;")
+
+
+def _folder(folder: Path) -> dict[str, tuple[int, int, bytes]]:
+    """Include the directory itself to catch side files that come and go.
+
+    Of SQLite's shared index only the name counts: every reader leaves a mark in it.
+    """
+    return {
+        str(path): (
+            (0, 0, b"index")
+            if path.name.endswith("-shm")
+            else (
+                path.stat().st_size,
+                path.stat().st_mtime_ns,
+                path.read_bytes() if path.is_file() else b"",
+            )
+        )
+        for path in (folder, *folder.rglob("*"))
+    }
+
+
+def _check_readonly(path: Path, session_id: str) -> None:
+    """Read the latest committed records and reject recovery without any writes."""
+    before = _folder(path.parent)
+    with SagaLog.open_readonly(path) as log:
+        assert_that(log.path).is_equal_to(path)
+        assert_that(log.list_sessions()).extracting("status").is_equal_to(
+            [SessionStatus.RUNNING]
+        )
+        assert_that(log.list_commands(session_id)).extracting("status").is_equal_to(
+            [CommandStatus.IN_PROGRESS]
+        )
+        with pytest.raises(SagaError):
+            log.mark_interrupted()
+    assert_that(_folder(path.parent)).is_equal_to(before)
+
+
+@pytest.mark.parametrize("writable", [True, False], ids=["closed", "no-write"])
+def test_readonly_closed(tmp_path: Path, writable: bool) -> None:
+    """Read a checkpointed database even when side files cannot be created."""
+    path = tmp_path / "a ?#%.db"
+    with SagaLog(path) as log:
+        session_id = _new_session(log, tmp_path)
+        log.append_command(session_id=session_id, command=_move(tmp_path, "a"))
+    if not writable:
+        tmp_path.chmod(0o555)
+    try:
+        _check_readonly(path, session_id)
+    finally:
+        tmp_path.chmod(0o700)
+
+
+def test_readonly_live_writer(saga_log: SagaLog, db_path: Path) -> None:
+    """The reader sees committed WAL frames during another process's write."""
+    session_id = _new_session(saga_log, db_path.parent)
+    saga_log.append_command(session_id=session_id, command=_move(db_path.parent, "a"))
+    with closing(sqlite3.connect(db_path)) as writer:
+        writer.execute("PRAGMA cache_size=2")
+        wal = Path(f"{db_path}-wal")
+        committed = wal.stat().st_size
+        writer.execute(
+            "UPDATE commands SET status='failed', args_json=zeroblob(262144)"
+        )
+        assert_that(wal.stat().st_size).is_greater_than(committed)
+        result = run_script(
+            [
+                sys.executable,
+                "-c",
+                "import sys; from pathlib import Path; "
+                "from tests.pipeline.test_saga_log import _check_readonly; "
+                "_check_readonly(Path(sys.argv[1]), sys.argv[2])",
+                str(db_path),
+                session_id,
+            ],
+            cwd=Path.cwd(),
+            env=os.environ,
+            timeout=30,
+        )
+    assert_that(result.returncode).described_as(result.stderr).is_zero()
+
+
+@pytest.mark.parametrize("reason", ["missing", "foreign", "older", "newer"])
+def test_readonly_refuses_incompatible(db_path: Path, reason: str) -> None:
+    """The reason is available without parsing messages, even for absent parents."""
+    folder = db_path.parent
+    if reason == "missing":
+        db_path = folder / "absent" / "log.db"
+    else:
+        with SagaLog(db_path):
+            pass
+        with closing(sqlite3.connect(db_path, isolation_level=None)) as raw:
+            if reason == "foreign":
+                raw.execute("DROP TABLE commands")
+            else:
+                version = SCHEMA_VERSION + (1 if reason == "newer" else -1)
+                raw.execute("UPDATE schema_version SET version=?", (version,))
+    before = _folder(folder)
+    with pytest.raises(SagaError) as error:
+        SagaLog.open_readonly(db_path)
+    assert_that(error.value.context.details).contains_entry({"reason": reason})
+    assert_that(_folder(folder)).is_equal_to(before)
+
+
+@pytest.mark.parametrize(
+    "reason", ["unreadable", "folder", "loop", "journal", "non-regular"]
+)
+def test_readonly_refuses_unsafe(db_path: Path, reason: str) -> None:
+    """A log that cannot be read now is never called a foreign file."""
+    with SagaLog(db_path):
+        pass
+    if reason == "unreadable":
+        db_path.chmod(0)
+        if os.access(db_path, os.R_OK):
+            pytest.skip("this account may read everything")
+    elif reason == "folder":
+        db_path.parent.chmod(0)
+        if os.access(db_path, os.R_OK):
+            db_path.parent.chmod(0o700)
+            pytest.skip("this account may read everything")
+    elif reason == "loop":
+        db_path.unlink()
+        db_path.symlink_to(db_path)
+    elif reason == "journal":
+        Path(f"{db_path}-journal").write_bytes(b"x")
+    else:
+        db_path.unlink()
+        db_path.mkdir()
+    try:
+        with pytest.raises(SagaError) as error:
+            SagaLog.open_readonly(db_path)
+    finally:
+        db_path.parent.chmod(0o700)
+    expected = "unreadable" if reason in ("folder", "loop") else reason
+    assert_that(error.value.context.details).contains_entry({"reason": expected})
+
+
+def test_readonly_wal_restart(saga_log: SagaLog, db_path: Path) -> None:
+    """A new WAL generation ignores the previous generation's longer tail."""
+    session_id = _new_session(saga_log, db_path.parent)
+    with closing(sqlite3.connect(db_path)) as writer:
+        writer.execute("PRAGMA wal_checkpoint(RESTART)").fetchall()
+    saga_log.append_command(session_id=session_id, command=_move(db_path.parent, "a"))
+    _check_readonly(db_path, session_id)
+
+
+@pytest.mark.parametrize("damage", ["checksum", "truncated", "salt"])
+def test_readonly_damaged_wal(db_path: Path, tmp_path: Path, damage: str) -> None:
+    """A torn end shows what the next ordinary open would find, and no more."""
+    with SagaLog(tmp_path / "source.db") as writer:
+        first = _new_session(writer, tmp_path)
+        _new_session(writer, tmp_path)
+        db_path.write_bytes((tmp_path / "source.db").read_bytes())
+        frames = bytearray((tmp_path / "source.db-wal").read_bytes())
+    if damage == "checksum":
+        frames[-1] ^= 1
+    elif damage == "truncated":
+        frames.pop()
+    else:
+        frames[32 + 12] ^= 1
+    Path(f"{db_path}-wal").write_bytes(frames)
+    before = _folder(tmp_path)
+    if damage == "salt":
+        # Not one entry of the log is valid, so nothing in it is a session log.
+        with pytest.raises(SagaError, match="not a session log"):
+            SagaLog.open_readonly(db_path)
+    else:
+        with SagaLog.open_readonly(db_path) as log:
+            seen = log.list_sessions()
+        assert_that([row.session_id for row in seen]).is_equal_to([first])
+    assert_that(_folder(tmp_path)).is_equal_to(before)
+    if damage != "salt":
+        with SagaLog(db_path) as ordinary:
+            assert_that(ordinary.list_sessions()).is_equal_to(seen)
+
+
+def test_readonly_meets_a_new_writer(
+    db_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A winnow that starts during the copy is read together with its rows."""
+    with SagaLog(db_path) as log:
+        _new_session(log, db_path.parent)
+    stamp, calls = saga_store._stamp, 0
+    writers: list[SagaLog] = []
+
+    def arrive(path: Path) -> tuple[int, ...] | None:
+        nonlocal calls
+        calls += 1
+        if calls == 5:  # after the first look at the four files and the read
+            writers.append(SagaLog(db_path))
+            _new_session(writers[0], db_path.parent)
+        return stamp(path)
+
+    monkeypatch.setattr(saga_store, "_stamp", arrive)
+    with SagaLog.open_readonly(db_path) as log:
+        assert_that(log.list_sessions()).is_length(2)
+    writers[0].close()
+
+
+def test_readonly_gives_up_on_a_changing_log(
+    db_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Never answer from a file that keeps changing without SQLite's index."""
+    with SagaLog(db_path):
+        pass
+    stamp = saga_store._stamp
+
+    def change(path: Path) -> tuple[int, ...] | None:
+        os.utime(db_path, (1, db_path.stat().st_mtime + 5))
+        return stamp(path)
+
+    monkeypatch.setattr(saga_store, "_stamp", change)
+    with pytest.raises(SagaError) as error:
+        SagaLog.open_readonly(db_path)
+    assert_that(error.value.context.details).contains_entry({"reason": "changing"})
+
+
+def test_readonly_after_a_crash(db_path: Path) -> None:
+    """Everything a killed winnow had committed is in the history."""
+    script = (
+        "import os, sys; from pathlib import Path; "
+        "from winnow.pipeline import SagaLog; "
+        "from tests.pipeline.test_saga_log import _new_session; "
+        "log = SagaLog(sys.argv[1]); "
+        "[_new_session(log, Path(sys.argv[1]).parent) for _ in range(60)]; "
+        "os._exit(9)"
+    )
+    run_script(
+        [sys.executable, "-c", script, str(db_path)],
+        cwd=Path.cwd(),
+        env=os.environ,
+        timeout=30,
+    )
+    before = _folder(db_path.parent)
+    assert_that(before).contains_key(f"{db_path}-wal")
+    with SagaLog.open_readonly(db_path) as log:
+        assert_that(log.list_sessions()).is_length(60)
+    assert_that(_folder(db_path.parent)).is_equal_to(before)
+
+
+_LOCKED_READ = """
+import fcntl, os, sys
+from winnow.exceptions import SagaError
+from winnow.pipeline import SagaLog, _saga_store
+_saga_store.CONNECT_TIMEOUT = 0.1
+ready, done = os.pipe(), os.pipe()
+if not os.fork():
+    with open(sys.argv[1], "r+b") as file:
+        fcntl.lockf(file, fcntl.LOCK_EX, 512, 0x40000000)
+        os.write(ready[1], b"x")
+        os.read(done[0], 1)
+    os._exit(0)
+os.read(ready[0], 1)
+try:
+    SagaLog.open_readonly(sys.argv[1])
+except SagaError as error:
+    print(error.context.details["reason"])
+os.write(done[1], b"x")
+os.wait()
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX locks and fork")
+def test_readonly_does_not_wait_forever(db_path: Path) -> None:
+    """Another process with an exclusive lock ends in a refusal, not in a hang."""
+    with SagaLog(db_path):
+        index = Path(f"{db_path}-shm").read_bytes()
+    Path(f"{db_path}-shm").write_bytes(index)
+    result = run_script(
+        [sys.executable, "-c", _LOCKED_READ, str(db_path)],
+        cwd=Path.cwd(),
+        env=os.environ,
+        timeout=20,
+    )
+    assert_that(result.stdout.strip()).described_as(result.stderr).is_equal_to(
+        "unreadable"
+    )
+
+
+def test_readonly_retries_when_the_writer_just_closed(
+    db_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The index can vanish between the look and the read."""
+    writer = SagaLog(db_path)
+    _new_session(writer, db_path.parent)
+    load, calls = saga_store._load, 0
+
+    def close_first(
+        source: Path, connection: sqlite3.Connection, *, immutable: bool
+    ) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            writer.close()
+            raise sqlite3.OperationalError("unable to open database file")
+        load(source, connection, immutable=immutable)
+
+    monkeypatch.setattr(saga_store, "_load", close_first)
+    with SagaLog.open_readonly(db_path) as log:
+        assert_that(log.list_sessions()).is_length(1)
+    assert_that(calls).is_equal_to(2)
+
+
+def test_readonly_during_a_partial_checkpoint(saga_log: SagaLog, db_path: Path) -> None:
+    """The main file can already name pages that only the WAL holds."""
+    for _ in range(20):
+        _new_session(saga_log, db_path.parent)
+    with closing(sqlite3.connect(db_path, isolation_level=None)) as pinned:
+        pinned.execute("BEGIN")
+        pinned.execute("SELECT count(*) FROM sessions").fetchone()
+        for _ in range(200):
+            _new_session(saga_log, db_path.parent)
+        with closing(sqlite3.connect(db_path)) as other:
+            other.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
+        before = _folder(db_path.parent)
+        with SagaLog.open_readonly(db_path) as log:
+            assert_that(log.list_sessions()).is_length(220)
+        assert_that(_folder(db_path.parent)).is_equal_to(before)
+
+
+def test_explicit_recovery_after_reopen(
     db_path: Path,
     tmp_path: Path,
 ) -> None:
@@ -323,6 +698,7 @@ def test_reopen_marks_running_work_interrupted(
         first.append_command(session_id=session_id, command=_move(tmp_path, "a"))
 
     with SagaLog(db_path) as reopened:
+        assert_that(reopened.mark_interrupted()).is_equal_to(2)
         session = reopened.get_session(session_id)
         command = reopened.list_commands(session_id)[0]
         again = reopened.mark_interrupted()
