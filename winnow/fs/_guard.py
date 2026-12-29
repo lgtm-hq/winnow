@@ -121,6 +121,7 @@ def replace_backed(
             or entry_identity(staged) != record.identity
             # The published file can be the source itself, saved to by its new name.
             or take_snapshot(staged) != record.snapshot
+            or (undo is not None and file_evidence(staged) != undo.published)
             or (original is not None and not same_content(staged, original))
         ):
             raise OSError("the published entry changed during recovery")

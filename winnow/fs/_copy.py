@@ -145,6 +145,8 @@ def apply_copy(
         else:
             temp_path.replace(destination)
         published = True
+        if inside is not None and destination_tombstone is not None:
+            original = destination_tombstone / inside
         copied = copied.published_at(destination)
         sync_directory(destination.parent)
     except (OSError, shutil.Error) as error:
@@ -160,6 +162,7 @@ def apply_copy(
                 backups=backups,
                 ledger=ledger,
             )
+            ledger.set_aside.follow(destination)
             destination_tombstone = None
         failure = _copy_failure(
             source=source,
@@ -176,8 +179,6 @@ def apply_copy(
         drop_empty_directories(backup_directories)
         raise failure from error
 
-    if inside is not None and destination_tombstone is not None:
-        original = destination_tombstone / inside
     ledger.set_aside.add(destination_tombstone)
     log = OperationLog(
         undo=undo,

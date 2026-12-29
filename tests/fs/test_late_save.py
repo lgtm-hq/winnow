@@ -254,9 +254,10 @@ def test_save_at_exchange(
     assert_that(describe_tree(tmp_path)).is_equal_to(expected)
 
 
+@pytest.mark.parametrize("tick", [False, True], ids=["later", "same-tick"])
 @pytest.mark.parametrize("op", ["move", "cross", "copy"])
 def test_second_save_in_place(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, op: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, op: str, tick: bool
 ) -> None:
     """A save into the published file is named, and never handed to the source."""
     a, b = tmp_path / "source", tmp_path / "disk" / "target"
@@ -273,7 +274,9 @@ def test_second_save_in_place(
         """Save twice: before the swap was noticed, and during the comparison."""
         held.append(entry)
         entry.write_bytes(b"late")
-        b.write_bytes(b"second")
+        b.write_bytes(b"SECOND")
+        if tick:
+            os.utime(b, ns=(10**18, 10**18))
         return matches(entry, *rest)
 
     monkeypatch.setattr(_guard, "_matches", save_again)
@@ -281,7 +284,7 @@ def test_second_save_in_place(
         (CopyFile if op == "copy" else MoveFile)(a, b).execute()
     tree = describe_tree(tmp_path)
     assert_that(tree["disk/target"]).is_equal_to(b"late")
-    assert_that(tree[str(held[0].relative_to(tmp_path))]).is_equal_to(b"second")
+    assert_that(tree[str(held[0].relative_to(tmp_path))]).is_equal_to(b"SECOND")
     assert_that(str(caught.value)).contains(str(held[0]), str(b))
     assert_that(tree.get("source", b"source")).is_equal_to(b"source")
 
@@ -322,6 +325,49 @@ def test_failure_after_publishing_a_copy(
         atomic_copy(a, b, backup=backup)
     assert_that(describe_tree(tmp_path)).is_equal_to(before)
     assert_that(list(tmp_path.rglob("*.bak"))).is_empty()
+
+
+@pytest.mark.parametrize("backup", [True, False], ids=["backed", "unbacked"])
+@pytest.mark.parametrize("source", ["b", "b/sub"], ids=["itself", "inside"])
+def test_failure_after_publishing_a_copy_over_its_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str, backup: bool
+) -> None:
+    """The source is found where the swap put it, and everything goes back."""
+    (tmp_path / "b" / "sub").mkdir(parents=True)
+    (tmp_path / "b" / "sub" / "f").write_bytes(b"source")
+    (tmp_path / "b" / "g").write_bytes(b"prev")
+    before = describe_tree(tmp_path)
+
+    def fail(_: Path) -> None:
+        raise OSError(errno.EIO, "disk error")
+
+    monkeypatch.setattr("winnow.fs._copy.sync_directory", fail)
+    with pytest.raises(FileSystemOperationError, match="disk error"):
+        atomic_copy(tmp_path / source, tmp_path / "b", backup=backup)
+    assert_that(describe_tree(tmp_path)).is_equal_to(before)
+
+
+def test_commit_after_a_caught_failure_leaves_nothing_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A step that failed and was undone does not hide what earlier ones set aside."""
+    folder, target = tmp_path / "folder", tmp_path / "target"
+    folder.mkdir()
+    (folder / "f").write_bytes(b"one")
+    (tmp_path / "other").write_bytes(b"other")
+
+    def fail(_: Path) -> None:
+        raise OSError(errno.EIO, "disk error")
+
+    with FileSystemTransaction() as transaction:
+        transaction.copy(folder, target)
+        transaction.delete(target / "f")
+        with monkeypatch.context() as patch:
+            patch.setattr("winnow.fs._copy.sync_directory", fail)
+            with pytest.raises(FileSystemOperationError, match="disk error"):
+                transaction.copy(tmp_path / "other", target)
+    assert_that(list(tmp_path.rglob(".*.tmp"))).is_empty()
+    assert_that(target.is_dir()).is_true()
 
 
 @pytest.mark.parametrize("op", ["copy", "delete"])
