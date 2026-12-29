@@ -403,7 +403,11 @@ class ImageHasher:
         Shrinking is most of the work. Pillow's filter treats left and right, and top
         and bottom, alike, so a mirrored picture is shrunk once and then mirrored. It
         shrinks one axis after the other and rounds in between, so a picture turned on
-        its side needs its own. The tests compare each result with a turned picture.
+        its side needs its own.
+
+        The filter's weights are rounded, so a mirrored picture could in theory differ
+        by a level. That only showed in pictures a few pixels wide or high, which are
+        turned at full size instead. These hashes only propose pairs.
 
         Args:
             gray: The displayed picture.
@@ -411,15 +415,15 @@ class ImageHasher:
         Yields:
             Each orientation with the picture, for pHash already in its small size.
         """
-        if self.algorithm is not HashAlgorithm.PHASH:
+        side = self.hash_size * _PHASH_FACTOR
+        if self.algorithm is not HashAlgorithm.PHASH or min(gray.size) < side:
             yield 1, gray
             for orientation, transform in ORIENTATION_TRANSFORMS.items():
                 yield orientation, gray.transpose(transform)
             return
-        size = (self.hash_size * _PHASH_FACTOR,) * 2
         on_side = gray.transpose(Image.Transpose.TRANSPOSE)
         for picture, orientations in ((gray, _UPRIGHT), (on_side, _ON_SIDE)):
-            small = picture.resize(size, Image.Resampling.LANCZOS)
+            small = picture.resize((side, side), Image.Resampling.LANCZOS)
             for orientation, mirror in orientations:
                 yield orientation, small if mirror is None else small.transpose(mirror)
 

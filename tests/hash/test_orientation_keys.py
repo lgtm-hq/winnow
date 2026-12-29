@@ -314,3 +314,15 @@ def test_noise_of_any_shape_hashes_like_each_turned_picture(
         assert_that(hasher.hash_orientations(noise)).is_equal_to(
             {1: hasher.hash(noise)} | {o: hasher.hash(p) for o, p in turned.items()},
         )
+
+
+def test_a_strip_one_pixel_high_hashes_like_its_mirror_image() -> None:
+    """Rounding shows in such a picture, so it is turned at full size."""
+    strip = Image.new("L", (1511, 1))
+    strip.putpixel((297, 0), 222)
+    strip.putpixel((288, 0), 110)
+    hasher = ImageHasher(hash_size=86)
+
+    mirrored = hasher.hash(strip.transpose(Image.Transpose.FLIP_LEFT_RIGHT))
+
+    assert_that(hasher.hash_orientations(strip)[2]).is_equal_to(mirrored)
