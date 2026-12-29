@@ -420,9 +420,8 @@ class PictureMeasurements(BaseModel):
         coverage_b: Share of picture ``b`` that lies in the shared region.
         tone_map: The fitted global colour mapping.
         changed_area: Share of the shared region that still differs after it.
-        changed_area_unmapped: The same share measured without the mapping. Only
-            when both are 0 are the pictures unchanged; with 0 here missing, the
-            colours of all or of a part were changed.
+        changed_area_unmapped: The same share measured without the mapping. The
+            pictures are unchanged only when both are 0.
         changed_boxes: Bounding boxes of changed regions in pixels of ``b``.
         structure_retained: Share of the more detailed picture's edges that survive.
         axis_scale_ratio: Larger axis scale divided by the smaller one.
@@ -482,6 +481,7 @@ class PictureMeasurements(BaseModel):
             raise ValueError("a transform needs a verified shared region")
         if self.complete and (
             self.tone_map is None
+            or self.changed_area_unmapped is None
             or any(getattr(self, name) is None for name in Measurement)
         ):
             raise ValueError("a completed alignment needs every measurement")

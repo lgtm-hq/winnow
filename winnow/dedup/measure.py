@@ -150,8 +150,12 @@ def _group_boxes(grow: Any, seed: Any) -> tuple[int, list[PixelBox]]:
     return kept, boxes
 
 
-def _coherent_change(delta: Any) -> Any:
-    """Average signed residuals over 16px tiles, wider for subsampled chroma."""
+def _coherent_change(delta: Any, *, mapped: bool) -> Any:
+    """Average signed residuals over 16px tiles, wider for subsampled chroma.
+
+    A tone map leaves small colour errors in wide areas. Without one, compression
+    moves no block by more than 3 levels, so a much smaller shift is an edit.
+    """
     h, w = delta.shape[:2]
 
     def blocks(values: Any, step: int) -> Any:
@@ -166,11 +170,14 @@ def _coherent_change(delta: Any) -> Any:
     # Limit the contribution of sharp edges that fall between pixel centres.
     clipped = np.clip(delta, -24 / 255, 24 / 255)
     luma = np.abs(blocks(clipped[..., :1], 16)[..., 0]) > 8.5 / 255
-    chroma = np.abs(blocks(clipped[..., 1:], 48)).max(-1) > 13 / 255
-    return expand(luma, 16) | expand(chroma, 48)
+    step, limit = (48, 13) if mapped else (24, 6)
+    chroma = np.abs(blocks(clipped[..., 1:], step)).max(-1) > limit / 255
+    return expand(luma, 16) | expand(chroma, step)
 
 
-def _changed_regions(src: Any, dst: Any) -> tuple[int, list[PixelBox]]:
+def _changed_regions(
+    src: Any, dst: Any, *, mapped: bool = True
+) -> tuple[int, list[PixelBox]]:
     """Count changed pixels and locate them on the overlap grid."""
     yca, ycb = src @ _YCBCR_T, dst @ _YCBCR_T
     y3a, y3b = _win3(yca[..., 0], None), _win3(ycb[..., 0], None)
@@ -188,7 +195,7 @@ def _changed_regions(src: Any, dst: Any) -> tuple[int, list[PixelBox]]:
         count, boxes = _group_boxes(grow, seed)
         if count:
             return count, boxes
-    coarse = _coherent_change(yca - ycb)
+    coarse = _coherent_change(yca - ycb, mapped=mapped)
     return _group_boxes(coarse, coarse) if np.any(coarse) else (0, [])
 
 
@@ -302,7 +309,7 @@ def _measure_ordered(
     dst = _refine_target(mapped, ov_d)
     count, raw = _changed_regions(mapped, dst)
     # The map can take a recoloured object for a new tone. Look without it too.
-    unmapped, _ = _changed_regions(ov_s, _refine_target(ov_s, ov_d))
+    unmapped, _ = _changed_regions(ov_s, _refine_target(ov_s, ov_d), mapped=False)
     area = unmapped_area = 0.0
     if count or unmapped:
         y0, y1, x0, x1 = _trim_plain_border(ov_a, ov_b)

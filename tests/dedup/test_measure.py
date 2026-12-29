@@ -136,6 +136,20 @@ def test_recolouring_the_brightest_object_shows_without_the_map(
     assert_that((copy.changed_area, copy.changed_area_unmapped)).is_equal_to((0.0, 0.0))
 
 
+@pytest.mark.parametrize("quality", [50, 90])
+def test_a_spot_with_another_hue_shows_without_the_map(quality: int) -> None:
+    """A shift of hue at the same brightness is small per pixel, but coherent."""
+    src = _family_picture(5)
+    spot = np.asarray(src).astype(np.int32)
+    height, width = spot.shape[:2]
+    part = (slice(height // 3, height // 2), slice(width // 3, width // 2))
+    spot[part] += (-20, 10, 0)
+    edited = Image.fromarray(spot.clip(0, 255).astype(np.uint8))
+    assert_that(_m(src, _jpeg(edited, 90)).changed_area_unmapped).is_greater_than(0.0)
+    copy = _m(src, _jpeg(src, quality))
+    assert_that(copy.changed_area_unmapped).is_equal_to(0.0)
+
+
 def test_a_tint_that_lifts_black_is_no_edit() -> None:
     """Sepia turns black into brown, which needs an offset beside the matrix."""
     src = _family_picture(9)
