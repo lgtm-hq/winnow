@@ -21,6 +21,17 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+## [0.46.0] - 2026-12-29
+
+### Added
+
+- **dedup**: measure what changed in an aligned picture pair (#629) (7ad213a)
+
+### Fixed
+
+- **fs**: keep a file that is saved while it is being replaced or deleted (#633)
+  (b45444d)
+
 ## [0.45.0] - 2026-12-29
 
 ### Added
