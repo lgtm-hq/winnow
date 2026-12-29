@@ -21,6 +21,17 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+## [0.51.0] - 2026-12-29
+
+### Added
+
+- **dedup**: verify proposed image pairs and keep their evidence (#659) (e8272e6)
+
+### Fixed
+
+- **report**: keep the run's times when it is exported again (#661) (1416ac6)
+- **cli**: ask only for settings that work in init (#662) (064ea77)
+
 ## [0.50.0] - 2026-12-29
 
 ### Added
