@@ -40,6 +40,7 @@ from winnow.fs.errors import (
     FileSystemOperationError,
     FileSystemRecoveryError,
 )
+from winnow.fs.operation_log import UndoProgress
 from winnow.pipeline._command_fields import (
     Decoder,
     decode_backup,
@@ -56,6 +57,8 @@ _ENVELOPE_KEYS = frozenset({"command", "schema"})
 
 class UndoConflictError(PipelineError):
     """The operation could not be reversed safely. Inspect the recovery paths."""
+
+    progress: UndoProgress | None = None
 
 
 @dataclass(slots=True)
@@ -83,6 +86,10 @@ class Command(ABC):
         init=False,
         repr=False,
         compare=False,
+    )
+
+    _last_undo: OperationLog | None = field(
+        default=None, init=False, repr=False, compare=False
     )
 
     def execute(self) -> OperationLog:
@@ -114,32 +121,40 @@ class Command(ABC):
                 path=getattr(self, self._execute_path_field),
             ) from error
         self._log = log
+        self._last_undo = None
         return log
 
-    def undo(self) -> None:
+    def undo(self) -> UndoProgress:
         """Reverse a previously executed command.
 
         Reversal needs recorded evidence and exclusive rename support.
         A conflict names all potential recovery paths. Keep
-        them until the conflict is resolved. A failed undo may be partial.
+        them until the conflict is resolved. Retry with this command or its
+        updated operation log to verify completed steps and finish the rest.
+
+        Returns:
+            The completed steps, including any verified on a retry.
 
         Raises:
             PipelineError: When the command has not run or cannot be reversed.
         """
-        if self._log is None:
+        log = self._log or self._last_undo
+        if log is None:
             raise PipelineError(
                 "cannot undo a command that has not been executed",
                 operation=f"pipeline.{self.command_name}.undo",
             )
         try:
-            self._revert(self._log)
+            self._revert(log)
         except FileSystemRecoveryError as error:
-            raise UndoConflictError(
+            conflict = UndoConflictError(
                 error.message,
                 operation=f"pipeline.{self.command_name}.undo",
                 file_path=error.context.file_path,
                 details=error.context.details,
-            ) from error
+            )
+            conflict.progress = log.progress
+            raise conflict from error
         except _FS_ERRORS as error:
             raise _wrap_error(
                 error,
@@ -147,7 +162,10 @@ class Command(ABC):
                 path=getattr(self, self._undo_path_field),
                 undo=True,
             ) from error
+        if log.progress is not None:
+            self._last_undo = log
         self._log = None
+        return log.progress or UndoProgress(complete=True)
 
     def to_dict(self) -> dict[str, object]:
         """Serialize the command to a JSON-friendly dict.
