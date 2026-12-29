@@ -155,7 +155,10 @@ def candidate_pairs(
 
 
 class BandIndex:
-    """Exact Hamming-ball index over distinct equal-width digests."""
+    """Exact Hamming-ball index over distinct equal-width digests.
+
+    ``query_count``, the number of questions to come, helps to choose the bands.
+    """
 
     __slots__ = (
         "_bands",
@@ -168,7 +171,12 @@ class BandIndex:
     )
 
     def __init__(
-        self, *, values: Sequence[int], bit_length: int, threshold: int
+        self,
+        *,
+        values: Sequence[int],
+        bit_length: int,
+        threshold: int,
+        query_count: int = 0,
     ) -> None:
         self.bit_length = bit_length
         self.threshold = threshold
@@ -183,7 +191,9 @@ class BandIndex:
             self._tables: tuple[dict[int, list[int]], ...] = ()
             return
         self._bands = _plan_bands(
-            bit_length=bit_length, threshold=threshold, item_count=len(unique)
+            bit_length=bit_length,
+            threshold=threshold,
+            item_count=max(len(unique), query_count),
         )
         self._flips = tuple((0, *_flip_masks(b.width, b.radius)) for b in self._bands)
         tables: list[dict[int, list[int]]] = []
