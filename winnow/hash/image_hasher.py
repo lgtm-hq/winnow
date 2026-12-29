@@ -26,6 +26,11 @@ from PIL import Image, UnidentifiedImageError
 
 from winnow._image_open import ImageReadError, open_image_file
 from winnow.exceptions import HashError
+from winnow.hash.content_region import (
+    CONTENT_REGION_KEY_VERSION,
+    CandidateHashes,
+    extract_content_region_hash,
+)
 from winnow.hash.digest import hamming_distance
 from winnow.hash.normalize import (
     HASH_PROFILE_ID,
@@ -369,6 +374,46 @@ class ImageHasher:
             operation="orientation_cache_algorithm",
         )
 
+    def content_region_cache_algorithm(self) -> str:
+        """Return the versioned cache key identity for the content region."""
+        return f"{self.cache_algorithm}:content-region-v{CONTENT_REGION_KEY_VERSION}"
+
+    def hash_candidate_keys(
+        self, image: Image.Image, *, include_orientations: bool = False
+    ) -> CandidateHashes:
+        """Compute upright, optional orientations and content region from one image."""
+        if not isinstance(image, Image.Image):
+            raise HashError("image must be a PIL.Image.Image", operation="hash_keys")
+        try:
+            disp = normalize_orientation(image).image
+            gray = disp if disp.mode == "L" else disp.convert("L")
+            if include_orientations:
+                turned = {o: self._hash_gray(img) for o, img in self._turned(gray)}
+                upright = turned[1]
+                orientations = tuple((o, turned[o]) for o in ORIENTATION_TRANSFORMS)
+            else:
+                upright, orientations = self._hash_gray(gray), ()
+            return CandidateHashes(
+                upright=upright,
+                orientations=orientations,
+                content_region=extract_content_region_hash(gray, self._hash_gray),
+            )
+        except (ValueError, TypeError, OSError) as err:
+            raise HashError("candidate hash failed", operation="hash_keys") from err
+
+    def hash_file_candidate_keys(
+        self, path: str | PathLike[str], *, include_orientations: bool = False
+    ) -> CandidateHashes:
+        """Open an image once and compute upright, optional orientations and region."""
+        fp = Path(path)
+        try:
+            with open_image_file(fp, load=True) as image:
+                return self.hash_candidate_keys(
+                    image, include_orientations=include_orientations
+                )
+        except (OSError, UnidentifiedImageError, ValueError, ImageReadError) as err:
+            raise HashError("read failed", operation="hash_keys", file_path=fp) from err
+
     def hash_orientations(self, image: Image.Image) -> dict[int, PerceptualHash]:
         """Compute perceptual hashes for orientations ``1..8`` from one image."""
         if not isinstance(image, Image.Image):
@@ -376,22 +421,12 @@ class ImageHasher:
                 "image must be a PIL.Image.Image instance",
                 operation="hash_orientations",
             )
-        hash_fn = _HASH_FUNCTIONS[self.algorithm]
         try:
             displayed = normalize_orientation(image).image
             # Grayscale conversion is per-pixel and commutes with transpose.
             gray = displayed if displayed.mode == "L" else displayed.convert("L")
             return {
-                orientation: PerceptualHash(
-                    self.algorithm,
-                    self.hash_size,
-                    str(
-                        hash_fn(
-                            turned,
-                            hash_size=self.hash_size,
-                        ),
-                    ),
-                )
+                orientation: self._hash_gray(turned)
                 for orientation, turned in self._turned(gray)
             }
         except (ValueError, TypeError, OSError) as error:
@@ -399,6 +434,11 @@ class ImageHasher:
                 "failed to compute oriented perceptual hashes",
                 operation="hash_orientations",
             ) from error
+
+    def _hash_gray(self, gray: Image.Image) -> PerceptualHash:
+        """Hash a greyscale picture as it is, without looking at its orientation."""
+        digest = _HASH_FUNCTIONS[self.algorithm](gray, hash_size=self.hash_size)
+        return PerceptualHash(self.algorithm, self.hash_size, str(digest))
 
     def _turned(self, gray: Image.Image) -> Iterator[tuple[int, Image.Image]]:
         """Give a greyscale image in each of the eight orientations.
