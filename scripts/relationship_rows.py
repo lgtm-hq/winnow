@@ -113,6 +113,7 @@ class Row(_Record):
         why: Why that follows from the recipe.
         truth: What the recipe did to the picture.
         source: The source; below the output directory once it is a :class:`Case`.
+        filename: Explicit relative output name, also for pairs of existing files.
         metadata: What is left of the camera EXIF and the ICC profile.
         orientation_tag: EXIF Orientation of the copy, or ``None`` for no such tag.
         preferred: Which file to keep, where the recipe settles it.
@@ -127,7 +128,10 @@ class Row(_Record):
     why: str
     truth: Truth = _truth()
     source: str = "source.png"
-    metadata: Literal["kept", "orientation+icc", "icc", "none"] = "kept"
+    filename: str | None = None
+    metadata: Literal["kept", "orientation+icc", "icc", "none", "export", "screen"] = (
+        "kept"
+    )
     orientation_tag: int | None = 1
     preferred: Literal["source"] | None = None
     tracked_by: int | None = None
@@ -136,6 +140,8 @@ class Row(_Record):
     @property
     def requires(self) -> str | None:
         """The optional format that the recipe writes, if any."""
+        if "heic" in self.source.split("/"):
+            return "heic"
         written = self.recipe[-1][0]
         return str(written) if written in FORMATS else None
 
@@ -162,12 +168,14 @@ class Source(_Record):
     Args:
         path: Path below the output directory.
         recipe: The steps that draw and write it, with the seed of a family.
+        orientation_tag: Camera orientation before decoding.
         metadata: As for a :class:`Row`.
     """
 
     path: str
     recipe: tuple[Step, ...]
-    metadata: Literal["kept", "none"] = "kept"
+    metadata: Literal["kept", "none", "wide", "second"] = "kept"
+    orientation_tag: int | None = 1
 
 
 class CaseManifest(_Record):
@@ -179,7 +187,7 @@ class CaseManifest(_Record):
         cases: The copies.
     """
 
-    schema_version: Literal[1] = 1
+    schema_version: Literal[2] = 2
     sources: tuple[Source, ...]
     cases: tuple[Case, ...]
 
@@ -253,6 +261,7 @@ ROWS: Final = (
         T2,
         _PNG,
         why="only EXIF is gone",
+        preferred="source",
         metadata="icc",
         orientation_tag=None,
     ),
@@ -434,3 +443,185 @@ def unrelated_row(other: str) -> Row:
         why="drawn from another seed: another subject in other colours",
         truth=_NOTHING,
     )
+
+
+CAMERAS: Final = (
+    ("heic", "IMG_0001.HEIC", "IMG_0002.HEIC"),
+    ("jpg", "CAM_0704.JPG", "CAM_0705.JPG"),
+)
+_SCREEN: Final = ("resize", 320, 240, "LANCZOS")
+_HALF: Final = _truth(0.5, 0.5)
+_DIM: Final = ("levels", 0.7, 0)
+_SEND: Final = (_SCREEN, ("jpeg", 50, 2))
+
+
+def _phone_rows(kind: str, original: str, sideways: str) -> tuple[Row, ...]:
+    """Simulate exports and two successive sends from one camera."""
+    sent, twice = "IMG-20190704-WA0007.jpg", "IMG-20190704-WA0008.jpg"
+    jpg, low = ("jpeg", 90, 0), _SEND[-1]
+    quarter, tiny = ("resize", 160, 120, "LANCZOS"), ("resize", 80, 60, "LANCZOS")
+    srgb = ("srgb",)
+    full, dimmed = _truth(), _truth(tone=_DIM)
+
+    def make(
+        name: str,
+        filename: str,
+        *steps: Step,
+        source: str = original,
+        metadata: str = "none",
+        truth: Truth = full,
+    ) -> Row:
+        expected, why = {
+            "copy": (T1, "same bytes"),
+            "rewrite": (T2, "only EXIF replaced"),
+        }.get(str(steps[0][0]), (T3, _AGAIN))
+        return _row(
+            f"{kind}-{name}",
+            expected,
+            *steps,
+            source=f"{kind}/{source}",
+            filename=f"{kind}/{filename}",
+            metadata=metadata,
+            truth=truth,
+            orientation_tag=None if metadata == "none" else 1,
+            why=why,
+        )
+
+    return (
+        make("renamed", f"photo.{kind}", ("copy",), metadata="kept"),
+        make("rewritten", f"album.{kind}", ("rewrite",), metadata="export"),
+        make("full", "export.jpg", jpg, metadata="export"),
+        make(
+            "reduced", "small.jpg", srgb, _SCREEN, jpg, metadata="export", truth=_HALF
+        ),
+        make("upright", "upright.jpg", jpg, source=sideways, metadata="export"),
+        make("edited", "IMG_E0001.JPG", _DIM, jpg, metadata="export", truth=dimmed),
+        make("sent", sent, srgb, *_SEND, truth=_HALF),
+        make("forward", twice, quarter, low, source=sent, truth=_HALF),
+        make("twice", twice, ALREADY_DRAWN, truth=_truth(0.25, 0.25)),
+        make(
+            "sideways", "upright-sent.jpg", srgb, *_SEND, source=sideways, truth=_HALF
+        ),
+        make("file", f"attachment.{kind}", ("copy",), metadata="kept"),
+        make("heavy", "tiny.jpg", srgb, tiny, low, truth=_truth(0.125, 0.125)),
+    )
+
+
+_WINDOW: Final = (("resize", 960, 720, "LANCZOS"), ("window",))
+_MARKED: Final = "Screenshot 2026-01-02 at 10.11.12.png"
+
+
+def _stripped(name: str, expected: Expected, *steps: Step, **rest: Any) -> Row:
+    """Remove camera tags and the colour profile."""
+    return _row(name, expected, *steps, metadata="none", orientation_tag=None, **rest)
+
+
+_UNMARKED: Final = "An unmarked borderless capture looks exactly like a resized export."
+SCREENS: Final = (
+    _stripped(
+        "phone-status",
+        T4,
+        ("resize", 1170, 878, "LANCZOS"),
+        ("phone",),
+        ("fill", 60, 60, 60, 0, 0, 1170, 64),
+        _PNG,
+        filename="phone/" + _MARKED,
+        truth=_truth(1170 / WIDTH, 878 / HEIGHT, shift=(0, 827), canvas=(1170, 2532)),
+        why=_AROUND,
+    ),
+    _stripped(
+        "covered",
+        T4,
+        *_WINDOW,
+        ("fill", 32, 32, 32, 1200, 104, 1320, 824),
+        _PNG,
+        truth=_truth(1.5, 1.5, shift=(360, 104), canvas=(1440, 900)).model_copy(
+            update={
+                "coverage_source": 840 / 960,
+                "coverage_derived": 840 * 720 / (1440 * 900),
+            }
+        ),
+        tracked_by=405,
+        why="overlay hides the last 120 columns",
+    ),
+    _row(
+        "marked",
+        T3,
+        _SCREEN,
+        _PNG,
+        filename=_MARKED,
+        metadata="screen",
+        orientation_tag=None,
+        truth=_HALF,
+        why="screen-capture evidence not read (#541)",
+    ),
+    _stripped("unmarked", T3, _SCREEN, _PNG, truth=_HALF, why=_UNMARKED),
+    _stripped(
+        "same-screen",
+        T2,
+        ALREADY_DRAWN,
+        source=_MARKED,
+        filename="unmarked.png",
+        truth=_truth(),
+        why="only the marker and name changed",
+    ),
+)
+
+
+def _patch(size: int) -> Row:
+    """Enlarge a red patch around the centre."""
+    x, y = WIDTH // 2, HEIGHT // 2
+    box = (x - size, y - size, x + size, y + size)
+    truth = Truth(
+        transform=_truth().transform,
+        changed_box=box,
+        changed_area=4 * size**2 / (WIDTH * HEIGHT),
+    )
+    return _row(
+        f"patch-{size}",
+        Expected(bounds=("max_changed_area",), never=_EXACT),
+        ("fill", 255, 0, 0, *box),
+        _PNG,
+        truth=truth,
+        why="painted square",
+    )
+
+
+SIMULATIONS: Final = (
+    _tone("white-balance", ("balance", 0.8, 1.2)).model_copy(update={"problem": False}),
+    *(
+        _crop(f"right-{w}", (0, 0, w, HEIGHT), problem=False)
+        for w in (634, 620, 610, 609, 576, 512, 448)
+    ),
+    *(
+        _crop(f"inset-{x}-{y}", (x, y, WIDTH - x, HEIGHT - y), problem=False)
+        for x, y in ((2, 1), (5, 4), (8, 5), (8, 6), (16, 12), (36, 27), (52, 39))
+    ),
+    _crop("square", (80, 0, 560, HEIGHT), problem=False),
+    _crop("wide", (0, 60, WIDTH, 420), problem=False),
+    *(_patch(size) for size in (12, 20, 32, 48)),
+    _stripped(
+        "edit-sent", T3, _DIM, *_SEND, truth=_truth(0.5, 0.5, tone=_DIM), why=_AGAIN
+    ),
+    _stripped(
+        "crop-sent",
+        _BY_COVERAGE,
+        ("crop", 0, 0, 576, 432),
+        ("resize", 288, 216, "LANCZOS"),
+        _SEND[-1],
+        truth=_truth(0.5, 0.5, canvas=(288, 216)),
+        why="crop before sending",
+    ),
+    *(row for camera in CAMERAS for row in _phone_rows(*camera)),
+    _row("brightness-map", T3, _PNG, source="dual.jpg", why="brightness map lost"),
+    _row(
+        "stripped-resave",
+        T3,
+        ("jpeg", 75, 2),
+        metadata="icc",
+        orientation_tag=None,
+        preferred="source",
+        why=_AGAIN,
+    ),
+    *SCREENS,
+)

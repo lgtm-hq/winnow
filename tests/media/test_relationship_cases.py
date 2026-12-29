@@ -275,7 +275,7 @@ def test_missing_formats_are_reported_not_dropped(
 
     absent = {case.derived for case in cases if case.unavailable}
     needed = {case.derived for case in cases if case.requires}
-    assert_that(absent).is_equal_to(needed).is_length(3)
+    assert_that(absent).is_equal_to(needed).is_length(14)
 
 
 @pytest.mark.parametrize(

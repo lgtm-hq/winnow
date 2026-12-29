@@ -14,6 +14,7 @@ from assertpy import assert_that
 from PIL import Image, ImageDraw, ImageFont
 
 from scripts.relationship_cases import _family_picture, _levels
+from scripts.relationship_rows import ROWS
 from tests.relation_support import FIRST, SECOND, A, B, snapshots
 from tests.relationship_support import GeneratedCases
 from winnow import dedup
@@ -416,7 +417,7 @@ def test_unchecked_and_changed_snapshots_prevent_a_verdict() -> None:
 def test_strictest_profile_from_generated_controls(
     relationship_cases: GeneratedCases,
 ) -> None:
-    """Recompute all four bounds from #406 and check every resize and re-encode."""
+    """Recompute all four bounds from the original #406 calibration rows."""
     cases = relationship_cases
     profile = dedup.DEFAULT_COMPARISON_PROFILE
     assert_that((profile.hash_profile_id, profile.hash_profile_version)).is_equal_to(
@@ -436,7 +437,8 @@ def test_strictest_profile_from_generated_controls(
 
     controls = {"trim-control", "stretched-control", "flattened-control"}
     flat, positives = [], []
-    for case in cases.manifest.cases:
+    baseline = {row.name for row in ROWS}
+    for case in (c for c in cases.manifest.cases if c.name in baseline):
         if case.name == "flattened-control":
             # A constant image retains zero edges. Alignment cannot measure
             # a shared region on it, so use the generator's recorded truth.
