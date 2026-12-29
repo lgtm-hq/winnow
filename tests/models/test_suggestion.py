@@ -125,8 +125,10 @@ def test_damaged_date_is_not_a_missing_date() -> None:
     damaged = dto(_DATE).model_copy(
         update={"status": m.ParseStatus.MALFORMED, "value": None}
     )
-    d = _exact(observations=[_read(FIRST, *_SHOT), _read(SECOND, damaged)])
-    assert_that(d.status).is_equal_to("insufficient_evidence")
+    as_text = dto(_DATE).model_copy(update={"value": _DATE})
+    for tag in (damaged, as_text):
+        d = _exact(observations=[_read(FIRST, *_SHOT), _read(SECOND, tag)])
+        assert_that(d.status).is_equal_to("insufficient_evidence")
 
 
 @pytest.mark.parametrize(
@@ -270,10 +272,14 @@ def test_screen_capture(source: m.SourceKind) -> None:
     reverse = [_read(SECOND, _CAMERA, dto(_DATE)), reads[0]]
     other = suggest_best([B, A], relations=[pair], observations=reverse)
     assert_that(d).is_equal_to(other)
-    plain = suggest_best(
-        [A, B], relations=[pair], observations=[_read(FIRST, marker), _read(SECOND)]
-    )
-    assert_that(plain.preferred_ids).is_empty()
+    # Without a camera original no capped pair is decided, whichever file is marked.
+    for bare in (
+        [_read(FIRST, marker), _read(SECOND)],
+        [_read(FIRST), _read(SECOND, marker)],
+    ):
+        d = suggest_best([A, B], relations=[pair], observations=bare)
+        assert_that(d.status).is_equal_to("insufficient_evidence")
+        assert_that(d.rule_results[0].reason).contains("uncertain")
     missing = suggest_best(
         [A, B], relations=[pair], observations=[_read(FIRST), reads[1]]
     )
