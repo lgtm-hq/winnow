@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
+import sqlite3
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
+from multiprocessing.synchronize import Barrier
 from pathlib import Path
 
 import pytest
@@ -160,6 +164,207 @@ def test_export_run_is_idempotent_with_run_id(
     assert_that(second_id).is_equal_to(first_id)
     assert_that(_row_counts(report_db, run_id=first_id)).is_equal_to(before)
     assert_that(_row_counts(report_db)).is_equal_to(before)
+
+
+def test_reexport_preserves_run_timestamps(report_db: ReportDatabase) -> None:
+    """A later export must keep both times recorded by the first export."""
+    now = "2024-03-05T10:00:00.123Z"
+    report_db._require_connection().create_function("strftime", 2, lambda *_: now)
+    export = RunExport(root_path=ROOT, files=())
+    run_id = export_run(report_db, export)
+    query = "SELECT started_at, completed_at FROM report_runs WHERE id = ?"
+    before = tuple(report_db._query(query, (run_id,))[0])
+
+    now = "2024-03-06T09:00:00.123Z"
+    export_run(report_db, export, run_id=run_id)
+
+    assert_that(tuple(report_db._query(query, (run_id,))[0])).is_equal_to(before)
+
+
+def _snapshot(db: ReportDatabase) -> list[list[sqlite3.Row]]:
+    """Read every column, including linked ids and operation timestamps."""
+    return [
+        db._query("SELECT * FROM report_runs ORDER BY id"),
+        db._query("SELECT * FROM media_files ORDER BY id"),
+        db._query("SELECT * FROM duplicate_groups ORDER BY id"),
+        db._query("SELECT * FROM operations ORDER BY id"),
+    ]
+
+
+def test_reexport_preserves_every_run_column(
+    report_db: ReportDatabase,
+    sample_export: RunExport,
+) -> None:
+    """An identical replacement also keeps every dependent row intact."""
+    now = "2024-03-05T10:00:00.123Z"
+    report_db._require_connection().create_function("strftime", 2, lambda *_: now)
+    run_id = export_run(report_db, sample_export)
+    before = _snapshot(report_db)
+    now = "2024-03-06T09:00:00.123Z"
+    export_run(report_db, sample_export, run_id=run_id)
+    assert_that(_snapshot(report_db)).is_equal_to(before)
+
+
+def test_failed_reexport_restores_first_export(
+    report_db: ReportDatabase,
+    sample_export: RunExport,
+) -> None:
+    """An operation insert failure rolls back the replacement and its cascades."""
+    run_id = export_run(report_db, sample_export)
+    before = _snapshot(report_db)
+    report_db._write(
+        "CREATE TRIGGER fail BEFORE INSERT ON operations BEGIN "
+        "SELECT RAISE(ABORT, 'injected'); END",
+        (),
+    )
+    changed = replace(
+        sample_export, started_at=CREATED, completed_at=CREATED, notes="new"
+    )
+    with pytest.raises(ReportError, match="write failed"):
+        export_run(report_db, changed, run_id=run_id)
+    assert_that(_snapshot(report_db)).is_equal_to(before)
+
+
+def test_export_writes_given_timestamps(report_db: ReportDatabase) -> None:
+    """Convert offsets before truncating, then round-trip the exact UTC text."""
+    start = CREATED.replace(microsecond=123999)
+    end = CREATED.replace(
+        hour=16, microsecond=999999, tzinfo=timezone(timedelta(hours=5, minutes=30))
+    )
+    export = RunExport(root_path=ROOT, files=(), started_at=start, completed_at=end)
+    run_id = export_run(report_db, export)
+    (run,) = report_db.list_runs()
+    assert_that(run.started_at).is_equal_to("2024-03-05T10:00:00.123Z")
+    assert_that(run.completed_at).is_equal_to("2024-03-05T10:30:00.999Z")
+    replay = replace(
+        export,
+        started_at=datetime.fromisoformat(run.started_at),
+        completed_at=datetime.fromisoformat(str(run.completed_at)),
+    )
+    export_run(report_db, replay, run_id=run_id)
+    assert_that(report_db.get_run(run_id)).is_equal_to(run)
+
+
+@pytest.mark.parametrize("start", [True, False])
+def test_naive_timestamp_rejected(report_db: ReportDatabase, start: bool) -> None:
+    """Either naive timestamp is rejected before the first write."""
+    naive = CREATED.replace(tzinfo=None)
+    export = RunExport(
+        root_path=ROOT,
+        files=(),
+        started_at=naive if start else None,
+        completed_at=None if start else naive,
+    )
+    with pytest.raises(ReportError, match="timezone-aware") as exc:
+        export_run(report_db, export)
+    assert_that(exc.value.context.operation).is_equal_to("export_run")
+    assert_that(report_db.list_runs()).is_empty()
+
+
+def test_completion_before_start_rejected(report_db: ReportDatabase) -> None:
+    """Validate both explicit instants and a finish against an inherited start."""
+    export = RunExport(
+        root_path=ROOT, files=(), started_at=CREATED, completed_at=CREATED
+    )
+    run_id = export_run(report_db, export)
+    before = _snapshot(report_db)
+    for invalid in (
+        replace(export, started_at=CREATED.replace(microsecond=1)),
+        replace(export, started_at=None, completed_at=CREATED - timedelta(seconds=1)),
+    ):
+        with pytest.raises(ReportError, match="precedes"):
+            export_run(report_db, invalid, run_id=run_id)
+        assert_that(_snapshot(report_db)).is_equal_to(before)
+
+
+def test_reexport_with_new_status_sets_completed_at(report_db: ReportDatabase) -> None:
+    """Finishing records the transition time and reopening clears it."""
+    now = "2024-03-05T10:01:00.000Z"
+    report_db._require_connection().create_function("strftime", 2, lambda *_: now)
+    running = RunExport(root_path=ROOT, files=(), status=RunStatus.RUNNING)
+    run_id = export_run(report_db, replace(running, started_at=CREATED))
+    for status in (RunStatus.COMPLETED, RunStatus.FAILED):
+        export_run(report_db, replace(running, status=status), run_id=run_id)
+        (run,) = report_db.list_runs()
+        assert_that(run.completed_at).is_equal_to(now)
+        now = "2024-03-05T10:02:00.000Z"
+    export_run(report_db, running, run_id=run_id)
+    (reopened,) = report_db.list_runs()
+    assert_that(reopened.started_at).is_equal_to("2024-03-05T10:00:00.000Z")
+    assert_that(reopened.completed_at).is_none()
+
+
+def test_clock_set_back_during_a_run(report_db: ReportDatabase) -> None:
+    """A finish taken from the clock is never earlier than the start."""
+    now = "2024-03-05T09:59:00.000Z"
+    report_db._require_connection().create_function("strftime", 2, lambda *_: now)
+    export_run(report_db, RunExport(root_path=ROOT, files=(), started_at=CREATED))
+    (run,) = report_db.list_runs()
+    assert_that(run.completed_at).is_equal_to(run.started_at)
+    assert_that(run.started_at).is_equal_to("2024-03-05T10:00:00.000Z")
+
+
+def test_reexport_with_a_file_added_before_the_others(
+    report_db: ReportDatabase, sample_export: RunExport
+) -> None:
+    """A new row must not take the number an old row is about to get back."""
+    run_id = export_run(report_db, sample_export)
+    old = {f.path: f.id for f in report_db.list_media_files(run_id)}
+    files = [_media("new.jpg"), *sample_export.files]
+    export_run(report_db, replace(sample_export, files=files), run_id=run_id)
+    new = {f.path: f.id for f in report_db.list_media_files(run_id)}
+    assert_that(new).is_length(len(old) + 1)
+    assert_that({path: new[path] for path in old}).is_equal_to(old)
+
+
+def test_existing_database_keeps_times(tmp_path: Path) -> None:
+    """A pre-existing terminal row can even have an unknown completion."""
+    path = tmp_path / "legacy.db"
+    with ReportDatabase(path) as db:
+        run_id = db.create_run(root_path=ROOT, status=RunStatus.COMPLETED)
+        before = _snapshot(db)
+    with ReportDatabase(path) as db:
+        export_run(db, RunExport(root_path=ROOT, files=()), run_id=run_id)
+        assert_that(_snapshot(db)).is_equal_to(before)
+
+
+def _write_run(path: Path, run_id: int, hour: int, barrier: Barrier) -> None:
+    """Start competing replacements using separate database connections."""
+    with ReportDatabase(path) as db:
+        instant = CREATED.replace(hour=hour)
+        export = RunExport(
+            root_path=ROOT,
+            files=[_media(f"{hour}.jpg")],
+            notes=str(hour),
+            started_at=instant,
+            completed_at=instant,
+        )
+        barrier.wait(timeout=30)
+        export_run(db, export, run_id=run_id)
+
+
+def test_concurrent_replacements(tmp_path: Path) -> None:
+    """Both writers succeed and the final times and file belong to one writer."""
+    path = tmp_path / "runs.db"
+    with ReportDatabase(path) as db:
+        run_id = db.create_run(root_path=ROOT)
+        ctx = multiprocessing.get_context("spawn")
+        barrier = ctx.Barrier(2)
+        writers = [
+            ctx.Process(target=_write_run, args=(path, run_id, hour, barrier))
+            for hour in (11, 12)
+        ]
+        for writer in writers:
+            writer.start()
+        for writer in writers:
+            writer.join(timeout=45)
+            assert_that(writer.exitcode).is_equal_to(0)
+        (run,) = db.list_runs()
+        (file,) = db.list_media_files(run_id)
+        assert_that(run.notes).is_in("11", "12")
+        assert_that(file.filename).is_equal_to(f"{run.notes}.jpg")
+        assert_that(run.started_at).is_equal_to(f"2024-03-05T{run.notes}:00:00.000Z")
+        assert_that(run.completed_at).is_equal_to(run.started_at)
 
 
 def test_export_run_with_unknown_run_id_raises_and_writes_nothing(

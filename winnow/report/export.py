@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 from winnow.exceptions import ReportError
@@ -51,6 +52,8 @@ class RunExport:
         notes: Free-form provenance annotation (for example a saga session id).
         content_hashes: Content hash per file path, when computed.
         quality_scores: Quality score per file path, when computed.
+        started_at: Aware run start, stored in UTC to millisecond precision.
+        completed_at: Aware finish time, stored in the same format.
     """
 
     root_path: Path
@@ -61,6 +64,8 @@ class RunExport:
     notes: str | None = None
     content_hashes: Mapping[Path, str] = field(default_factory=dict)
     quality_scores: Mapping[Path, float] = field(default_factory=dict)
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
 
 
 def _validate(export: RunExport) -> None:
@@ -70,9 +75,12 @@ def _validate(export: RunExport) -> None:
         export: Run facts to validate.
 
     Raises:
-        ReportError: If ``files`` repeats a path, a group references a path
-            that is not in ``files``, or a path belongs to more than one group.
+        ReportError: If a time is naive, a file path repeats, or a group
+            member is missing or repeated.
     """
+    for value in (export.started_at, export.completed_at):
+        if value is not None and value.utcoffset() is None:
+            raise ReportError("run times must be timezone-aware", operation=_OPERATION)
     seen: set[str] = set()
     grouped: set[str] = set()
     for media in export.files:
@@ -115,7 +123,11 @@ def export_run(
     With ``run_id`` unset a new ``report_runs`` row is created. With
     ``run_id`` set the existing run and every row that cascades from it are
     deleted and re-inserted under the same identifier, so repeated exports of
-    the same run never double-count.
+    the same run never double-count. A replacement keeps the stored
+    ``started_at`` when omitted and the stored ``completed_at`` when omitted
+    and the status is unchanged. New starts and finishes default to now.
+    Returning to running clears the completion unless explicitly supplied.
+    Supplied times are truncated to milliseconds after conversion to UTC.
 
     Args:
         database: Connected report database to write to.
@@ -132,14 +144,23 @@ def export_run(
     """
     _validate(export)
     with database.transaction() as cursor:
-        inserted = _insert_run(cursor, export=export, run_id=run_id)
-        file_ids = _insert_media_files(cursor, export=export, run_id=inserted)
-        _insert_groups(cursor, export=export, run_id=inserted, file_ids=file_ids)
+        inserted, previous = _insert_run(cursor, export=export, run_id=run_id)
+        file_ids = _insert_media_files(
+            cursor, export=export, run_id=inserted, previous=previous.files
+        )
+        _insert_groups(
+            cursor,
+            export=export,
+            run_id=inserted,
+            file_ids=file_ids,
+            previous=previous.groups,
+        )
         _insert_operations(
             cursor,
             export=export,
             run_id=inserted,
             file_ids=file_ids,
+            previous=previous.operations,
         )
     return inserted
 
