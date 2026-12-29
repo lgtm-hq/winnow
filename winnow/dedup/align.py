@@ -16,6 +16,8 @@ from winnow.models.relations import PictureTransform
 ALIGNMENT_TOLERANCE_PX: Final[float] = 2.0
 _WORK_SIDE: Final = 640
 _MIN_OVERLAP_PX: Final = 16
+_MAX_ELONGATION: Final = 16
+"""A longer strip keeps too few pixels across on the small search copies."""
 _BIL: Final = Image.Resampling.BILINEAR
 _Size = tuple[int, int]
 
@@ -147,6 +149,9 @@ def align_picture_pair(first: Image.Image, second: Image.Image) -> AlignmentResu
     """
     if first.width < 1 or first.height < 1 or second.width < 1 or second.height < 1:
         raise ValueError("images must have positive width and height")
+    first, second = _search.opaque_8bit(first), _search.opaque_8bit(second)
+    if any(max(p.size) > _MAX_ELONGATION * min(p.size) for p in (first, second)):
+        return AlignmentResult(False, False)
     if not _canonical_swap(first, second):
         return _align_ordered(first, second)
     res = _align_ordered(second, first)

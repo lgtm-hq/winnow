@@ -533,6 +533,10 @@ def test_outcome_refuses_a_contradiction(
         pytest.param({"changed_boxes": ((10, 10, 10, 20),)}, id="empty-box"),
         pytest.param({"changed_boxes": ((20, 10, 10, 20),)}, id="inverted-box"),
         pytest.param(
+            {"changed_area": 0.0, "changed_boxes": ((1, 2, 3, 4),)},
+            id="box-without-changed-area",
+        ),
+        pytest.param(
             {"transform": None, "changed_boxes": ((1, 2, 3, 4),)},
             id="boxes-without-transform",
         ),

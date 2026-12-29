@@ -13,13 +13,32 @@ from winnow.models.relations import PictureTransform
 _COARSE: Final = 48
 _FAST_STOP: Final = 0.78
 _MIN_COARSE: Final = 0.25
-_LADDER: Final = (0.36, 0.45, 0.56, 0.68, 0.82, 0.91, 1.1, 1.18, 1.44, 1.76, 2.16, 2.66)
+_LADDER: Final = (
+    *(0.36, 0.45, 0.56, 0.69, 0.76, 0.83, 0.91),
+    *(1.09, 1.19, 1.30, 1.45, 1.76, 2.16, 2.66),
+)
 _HUBER: Final = 0.05
 _LUMA_W: Final = np.array((0.299, 0.587, 0.114), dtype=np.float32)
 _BIL: Final = Image.Resampling.BILINEAR
 _Cand = tuple[float, int, float, float, float, float]
 _Size = tuple[int, int]
 _Params = tuple[float, float, float, float]
+
+
+def opaque_8bit(image: Image.Image) -> Image.Image:
+    """Return the picture as seen on white paper, with at most 8 bits a channel.
+
+    Pillow cuts 16-bit greyscale at 255 when it converts it, and drops an alpha
+    channel together with what it hides. Other pictures are returned as they are.
+    """
+    if image.mode == "I" or image.mode.startswith("I;16"):
+        deep = np.asarray(image)
+        shift = 8 if image.mode != "I" or int(deep.max()) > 255 else 0
+        return Image.fromarray(np.clip(deep >> shift, 0, 255).astype(np.uint8))
+    if not image.has_transparency_data:
+        return image
+    paper = Image.new("RGBA", image.size, "white")
+    return Image.alpha_composite(paper, image.convert("RGBA")).convert("RGB")
 
 
 def prepare_working(image: Image.Image, max_side: int) -> tuple[Image.Image, Any]:
@@ -162,11 +181,14 @@ def _fft_shift(la: Any, lb: Any, gb: Any | None = None) -> tuple[float, int, int
 
 
 def _dedup(cands: list[_Cand], limit: int) -> list[_Cand]:
-    """Keep top candidates with at most two per orientation."""
+    """Keep different top candidates with at most two per orientation."""
     seen: dict[int, int] = {}
+    known: set[tuple[float, ...]] = set()
     out: list[_Cand] = []
     for item in sorted(cands, key=lambda c: c[0], reverse=True):
-        if seen.get(item[1], 0) < 2:
+        place = (item[1], *(round(v, 2) for v in item[2:4]), *map(round, item[4:]))
+        if place not in known and seen.get(item[1], 0) < 2:
+            known.add(place)
             out.append(item)
             seen[item[1]] = seen.get(item[1], 0) + 1
             if len(out) >= limit:
@@ -323,10 +345,9 @@ def find_transform(
                 sc = (0.5 * gn + 0.5 * ln) * (0.5 + 0.5 * max(ca, cb))
             fsx, fsy = lsx * fa_x / fb_x, lsy * fa_y / fb_y
             next_pool.append((sc, o, fsx, fsy, ltx / fb_x, lty / fb_y))
-        next_pool.sort(key=lambda item: item[0], reverse=True)
-        if not next_pool or next_pool[0][0] < min_sc:
+        pool = _dedup(next_pool, keep)
+        if not pool or pool[0][0] < min_sc:
             return None
-        pool = next_pool[:keep]
     _, o, sx, sy, tx, ty = pool[0]
     return PictureTransform(
         orientation=o, scale_x=sx, scale_y=sy, translate_x=tx, translate_y=ty

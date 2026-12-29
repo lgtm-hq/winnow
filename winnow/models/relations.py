@@ -466,6 +466,8 @@ class PictureMeasurements(BaseModel):
                 ratio, boxes have no transform, or a completed alignment lacks a
                 measurement.
         """
+        if self.changed_boxes and not self.changed_area:
+            raise ValueError("changed_boxes need a changed_area above 0")
         if self.transform is None:
             if self.changed_boxes:
                 raise ValueError("changed_boxes need a transform")

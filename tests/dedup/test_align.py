@@ -5,11 +5,12 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
+import numpy as np
 import pytest
 from assertpy import assert_that
 from PIL import Image, ImageDraw, ImageOps
 
-from scripts.relationship_cases import PINNED
+from scripts.relationship_cases import PINNED, _family_picture, _pinned_picture
 from tests.relationship_support import GeneratedCases, case_params
 from winnow.dedup import align as al
 from winnow.models.relations import PictureTransform
@@ -140,3 +141,44 @@ def test_invert_transform_round_trips_all_orientations(orientation: int) -> None
     for attr in ("scale_x", "scale_y", "translate_x", "translate_y"):
         ok = math.isclose(getattr(again, attr), getattr(fwd, attr), abs_tol=1e-9)
         assert_that(ok).is_true()
+
+
+def test_a_resized_crop_is_not_mistaken_for_a_small_other_part() -> None:
+    """The issue's picture against its enlarged middle gives the true geometry."""
+    picture = _pinned_picture()
+    result = al.align_picture_pair(
+        picture, picture.crop((64, 48, 576, 432)).resize((640, 480))
+    )
+    transform = result.transform
+    if transform is None:
+        raise AssertionError("no match")
+    assert_that(transform.orientation).is_equal_to(1)
+    assert_that(transform.scale_x).is_close_to(1.25, 0.01)
+    assert_that(transform.translate_x).is_close_to(-80, 2)
+    assert_that(transform.translate_y).is_close_to(-60, 2)
+    assert_that(result.coverage_a).is_close_to(0.64, 0.02)
+
+
+@pytest.mark.parametrize("side", [384, 320])
+def test_16_bit_greyscale_matches_its_8_bit_copy(side: int) -> None:
+    """High values are scaled down, not cut off at white."""
+    grey = _family_picture(1).convert("L").crop((0, 0, side, side))
+    deep = Image.fromarray(np.asarray(grey).astype(np.uint16) * 257)
+    for other in (deep.copy(), grey):
+        assert_that(al.align_picture_pair(deep, other).coverage_a).is_close_to(1, 0.01)
+
+
+def test_hidden_pixels_are_not_a_match() -> None:
+    """A fully transparent copy shows nothing, whatever colours it hides."""
+    hidden = _family_picture(1).convert("RGBA")
+    hidden.putalpha(0)
+    result = al.align_picture_pair(_family_picture(1), hidden)
+    assert_that((result.complete, result.shared_region)).is_equal_to((False, False))
+    assert_that(result.flat_sides).is_equal_to((False, True))
+
+
+def test_a_long_strip_is_reported_as_not_measured() -> None:
+    """A strip too narrow for the search is never called a different picture."""
+    picture = _family_picture(1)
+    result = al.align_picture_pair(picture, picture.resize((640, 32)))
+    assert_that((result.complete, result.shared_region)).is_equal_to((False, False))
