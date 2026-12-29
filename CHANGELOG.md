@@ -21,6 +21,13 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+## [0.52.1] - 2026-12-29
+
+### Fixed
+
+- **cli**: recheck missing directories and refuse unsafe settings writes first (#677)
+  (d0c10ca)
+
 ## [0.52.0] - 2026-12-29
 
 ### Added
