@@ -996,7 +996,10 @@ def test_retire_copy(
         assert_that(str(caught.value)).contains(str(path))
 
 
-def test_retire_copy_rereads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("changed", ["held", "source"])
+def test_retire_copy_rereads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: str
+) -> None:
     """Keep an edit that a coarse clock hides from the times of the file."""
     from winnow.fs._compare import file_version
 
@@ -1008,7 +1011,7 @@ def test_retire_copy_rereads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
 
     def edit(path: Path, held: Path) -> None:
         rename(path, held)
-        held.write_bytes(b"modified")
+        (held if changed == "held" else a).write_bytes(b"modified")
 
     monkeypatch.setattr(_exclusive_rename, "rename_exclusive", edit)
     monkeypatch.setattr(
@@ -1021,12 +1024,14 @@ def test_retire_copy_rereads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
         assert_that(str(caught.value)).contains(str(path))
 
 
-def test_undo_folder_became_link(tmp_path: Path) -> None:
-    """Refuse when both names now lead to one file and a backup is waiting."""
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_undo_folder_became_link(tmp_path: Path, overwrite: bool) -> None:
+    """Refuse when both names now lead to one file, with or without a backup."""
     a, b = tmp_path / "one" / "a", tmp_path / "two" / "a"
     for path in (a, b):
         path.parent.mkdir()
-        path.write_bytes(path.parent.name.encode())
+        if overwrite or path == a:
+            path.write_bytes(path.parent.name.encode())
     command = MoveFile(a, b)
     command.execute()
     a.parent.rmdir()
