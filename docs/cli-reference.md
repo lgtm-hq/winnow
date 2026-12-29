@@ -3,9 +3,7 @@
 This document covers every command and option available on the current Winnow CLI
 surface, plus the standard flag conventions that all future subcommands will follow.
 
-> **Status:** Pre-alpha. Only the root command (`winnow`) ships today. Subcommands are
-> tracked in [open issues](https://github.com/lgtm-hq/winnow/issues) (see the parent
-> epic at [#2](https://github.com/lgtm-hq/winnow/issues/2)).
+> **Status:** Pre-alpha. Run `winnow --help` for the list of commands in your version.
 
 ---
 
@@ -252,8 +250,9 @@ default file is `.winnow-config.yaml` in the working directory. If the file exis
 With `--config`, `init` writes JSON for `.json` and YAML for other writable paths,
 including names without a suffix. Suffixes are case-insensitive. It refuses TOML
 (`.toml`, `.tml`), INI (`.ini`, `.conf`, `.properties`) and Python (`.py`) before asking
-any questions. Existing files keep their permissions. A symbolic link stays in place and
-must point to a regular file of the same format in its directory or a subdirectory.
+any questions. It also refuses write-protected files and unsafe links before prompting.
+Existing files keep their permissions. A symbolic link stays in place and must point to
+a writable regular file of the same format in its directory or a subdirectory.
 
 | Flag            | Description                                                     |
 | --------------- | --------------------------------------------------------------- |
@@ -292,9 +291,9 @@ back in its own format:
   `"source_dirs": ["/a", "/b"]` in an indented file is spread over one line per item.
 - CRLF line endings, a UTF-8 byte order mark and a missing final newline are kept.
 - The file is replaced, not rewritten in place, so the user running `set` becomes its
-  owner. It keeps its permission bits, but not setuid, setgid or sticky bits. A
-  symlinked file is written through its link; a link to a missing file creates that file
-  and keeps the link.
+  owner. It keeps its permission bits, but not setuid, setgid or sticky bits. A symbolic
+  link stays in place. `config set` follows it even outside its directory and creates
+  the target if it is missing.
 - Setting `follow_symlinks` or `symlink_policy` also sets the other only when the file
   would otherwise contradict itself.
 - When the file already sets the key to the value as written, nothing is written.
@@ -354,7 +353,8 @@ is not refused above as YAML.
 Replaces all settings in the file with validated defaults. Like
 [`winnow init`](#winnow-init), this writes JSON for `.json` and YAML for other writable
 paths, keeps file permissions and follows only links to the same format under the link's
-directory. TOML, INI and Python files are left untouched.
+directory. It refuses write-protected files, unsafe links, TOML, INI and Python files
+before asking for confirmation. These checks also apply to `--dry-run`.
 
 | Flag            | Description                                                   |
 | --------------- | ------------------------------------------------------------- |

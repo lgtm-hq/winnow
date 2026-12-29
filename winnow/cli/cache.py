@@ -243,12 +243,12 @@ def prune(
             return
         plan = hash_cache.prune_plan()
         paths = plan.missing_paths
-        summary = _path_count(paths, "stale")
+        groups = [_path_count(paths, "stale")] if paths else []
         if dry_run:
             _preview(console, plan, include_unavailable)
         if include_unavailable and plan.unavailable_paths:
             paths += plan.unavailable_paths
-            summary += " and " + _path_count(plan.unavailable_paths, "unavailable")
+            groups.append(_path_count(plan.unavailable_paths, "unavailable"))
         elif plan.unavailable_locations and not dry_run:
             rows = plan.unavailable_rows
             locations = plan.unavailable_locations
@@ -260,6 +260,7 @@ def prune(
                 f"(for example {_display(str(locations[0].root))}).",
                 soft_wrap=True,
             )
+        summary = " and ".join(groups)
         if not paths:
             console.print("No stale entries.")
         elif dry_run:

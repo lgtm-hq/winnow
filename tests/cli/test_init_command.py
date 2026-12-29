@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import stat
 from pathlib import Path
 
@@ -207,3 +208,40 @@ def test_init_yes_keeps_link_and_permissions(tmp_path: Path) -> None:
     assert_that(link.is_symlink()).is_true()
     assert_that(target.read_bytes()).is_equal_to(b"hash_algorithm: phash\n")
     assert_that(stat.S_IMODE(target.stat().st_mode)).is_equal_to(0o644)
+
+
+@pytest.mark.parametrize(
+    ("destination", "message"),
+    [
+        ("missing.yaml", "cannot resolve"),
+        ("settings.json", "same format"),
+        ("../outside.yaml", "outside"),
+        ("protected.yaml", "not writable"),
+    ],
+)
+def test_init_refuses_before_asking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, destination: str, message: str
+) -> None:
+    """Check links and permissions before asking to overwrite or choose a hash."""
+    folder = tmp_path / "configs"
+    folder.mkdir()
+    monkeypatch.chdir(folder)
+    path = Path("config.yaml")
+    target = Path(destination)
+    if destination != "missing.yaml":
+        target.write_bytes(b"{}")
+    if destination == "protected.yaml":
+        path = target
+        monkeypatch.setattr(
+            "winnow.config._writer.os.access", lambda p, mode: mode != os.W_OK
+        )
+    else:
+        path.symlink_to(target)
+    result = CliRunner().invoke(
+        main, ["init", "--config", str(path)], env={"COLUMNS": "512"}
+    )
+    assert_that(result.exit_code).is_equal_to(ExitCode.FAILURE)
+    assert_that(result.stdout).is_empty()
+    assert_that(result.stderr).contains(message)
+    if destination.startswith(".."):
+        assert_that(result.stderr).contains(f"edit {target.resolve()} directly")

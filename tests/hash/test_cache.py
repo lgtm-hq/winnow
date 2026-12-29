@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock
@@ -690,9 +691,43 @@ def test_stale_paths_treats_unreadable_directory_as_unavailable(
     """A failed parent stat must keep even apparently missing children."""
     key = CacheKey(path=tmp_path / "a", algorithm="test", mtime=0, size=1)
     cache.set(key=key, digest="test")
+    cache.prune_plan()  # Let coverage locate the source before mocking stat.
     lookup = Mock(side_effect=[FileNotFoundError(), error, tmp_path.parent.stat()])
     with monkeypatch.context() as context:
         context.setattr("os.stat", lookup)
         plan = cache.prune_plan()
     assert_that(plan.missing_paths).is_empty()
     assert_that(plan.unavailable_locations[0].root).is_equal_to(tmp_path)
+
+
+def test_prune_rechecks_missing_files_after_scan(
+    cache: HashCache, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A drive removed after its first lookup must keep all rows by default."""
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    first, second = drive / "a", drive / "b"
+    second.touch()
+    for path in (first, second):
+        cache.set(
+            key=CacheKey(path=path, algorithm="test", mtime=0, size=1), digest="x"
+        )
+    cache.prune_plan()  # Let coverage locate the source before mocking stat.
+    calls = []
+    lookup = os.stat
+
+    def unplug(path: str) -> os.stat_result:
+        if path == str(second):
+            second.unlink()
+            drive.rmdir()
+        if path == str(drive):
+            calls.append(path)
+        return lookup(path)
+
+    with monkeypatch.context() as context:
+        context.setattr("winnow.storage.paths.os.stat", unplug)
+        plan = cache.prune_plan()
+    assert_that(plan.missing_paths).is_empty()
+    assert_that(plan.unavailable_paths).contains_only(str(first), str(second))
+    assert_that(plan.unavailable_rows).is_equal_to(2)
+    assert_that(calls).is_length(2)

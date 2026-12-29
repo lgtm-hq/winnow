@@ -205,3 +205,22 @@ def test_config_validate_unparseable_yaml_shows_parser_message(
     assert_that(result.stderr).contains("while parsing a flow sequence")
     assert_that(result.stderr).does_not_contain("winnow config validate")
     assert_that(result.stdout).is_empty()
+
+
+@pytest.mark.parametrize("suffix", [".toml", ".tml", ".ini", ".py"])
+@pytest.mark.parametrize("flags", [[], ["--dry-run"]])
+def test_reset_refuses_before_prompt_or_preview(
+    tmp_path: Path, suffix: str, flags: list[str]
+) -> None:
+    """A file reset cannot write gets neither confirmation nor a success preview."""
+    path = tmp_path / f"settings{suffix}"
+    path.write_bytes(b"workers = 7\n")
+    result = CliRunner().invoke(
+        main, ["config", "reset", "--config", str(path), *flags]
+    )
+    assert_that(result.exit_code).is_equal_to(ExitCode.FAILURE)
+    assert_that(result.stdout).is_empty()
+    assert_that(result.stderr).contains(
+        "TOML" if suffix.startswith(".t") else "not supported"
+    )
+    assert_that(path.read_bytes()).is_equal_to(b"workers = 7\n")

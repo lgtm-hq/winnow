@@ -138,7 +138,9 @@ def export_run(
     deleted and re-inserted under the same identifier, so repeated exports of
     the same run never double-count. A replacement keeps the stored
     ``started_at`` when omitted and the stored ``completed_at`` when omitted
-    and the status is unchanged. New starts and finishes default to now.
+    and the status is unchanged. A new run defaults to starting now or at
+    the supplied finish, whichever is earlier. A terminal run without a
+    supplied or preserved finish defaults to now or its start, whichever is later.
     Returning to running clears the completion unless explicitly supplied.
     Supplied times are truncated to milliseconds after conversion to UTC.
     File operations keep their ids and times only while the whole list is

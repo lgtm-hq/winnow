@@ -18,6 +18,7 @@ from winnow.config import (
     validate_config,
 )
 from winnow.config._shape import MAX_DEPTH, text_depth
+from winnow.config._writer import check_config_target
 from winnow.exceptions import ConfigError
 
 __all__ = ["config"]
@@ -147,6 +148,7 @@ def reset(
         ConfigError: If the configuration cannot be written.
     """
     target = config_path or find_config_path() or cwd_config_path()
+    check_config_target(target, command="config reset")
     if dry_run:
         click.echo(f"Would reset configuration to defaults at {target}")
         return
@@ -155,7 +157,7 @@ def reset(
             "Reset configuration to defaults?",
             abort=True,
         )
-    reset_config(config_path=config_path)
+    reset_config(config_path=target)
 
     click.echo(f"Reset configuration to defaults at {target}")
 

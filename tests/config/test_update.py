@@ -78,3 +78,9 @@ def test_with_changes_rejects_conflicting_dotted_keys() -> None:
         with pytest.raises(ConfigError, match="routing.screenshots"):
             with_changes(WinnowConfig(), updates)
     assert_that(routing).is_equal_to({"review": "Check"})
+
+
+def test_with_changes_rejects_duplicate_spellings() -> None:
+    """Case and redundant separators must not turn a conflict into last-wins."""
+    with pytest.raises(ConfigError, match="Conflicting keys"):
+        with_changes(WinnowConfig(), {"routing.review": "A", "Routing..Review": "B"})
