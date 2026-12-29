@@ -6,6 +6,7 @@ import struct
 from functools import cache, lru_cache
 from io import BytesIO
 from itertools import product
+from math import isclose
 from threading import Lock
 
 from PIL import ExifTags, Image, ImageChops, ImageCms
@@ -23,7 +24,10 @@ _MAX_ICC = 4 << 20
 _BUILD = Lock()
 _SPACES = {"RGB": b"RGB ", "RGBA": b"RGB ", "L": b"GRAY", "CMYK": b"CMYK"}
 _SRGB_CHROMA = (0.3127, 0.329, 0.64, 0.33, 0.3, 0.6, 0.15, 0.06)
-_FALLBACK = "colour_profile_treated_as_srgb"
+_ROUNDING = 1e-4
+"""Writers round or cut PNG gamma and chromaticity values in the last digits."""
+COLOUR_FALLBACK = "colour_profile_treated_as_srgb"
+"""Warning that a picture was read as sRGB. Stored in the hash cache."""
 _Result = tuple[Image.Image, str | None]
 
 
@@ -57,9 +61,12 @@ def _declaration(
                 "transfer_characteristics", 0
             )
         return 0, 0
+    measured = (info.get("gamma", 0.45455), *info.get("chromaticity", _SRGB_CHROMA))
     if "srgb" in info or (
-        info.get("gamma", 0.45455) == 0.45455
-        and info.get("chromaticity", _SRGB_CHROMA) == _SRGB_CHROMA
+        all(
+            isclose(value, wanted, rel_tol=0, abs_tol=_ROUNDING)
+            for value, wanted in zip(measured, (0.45455, *_SRGB_CHROMA), strict=True)
+        )
         and _srgb_exif(exif)
     ):
         return 1, 13
@@ -78,12 +85,16 @@ def _srgb_exif(exif: Image.Exif) -> bool:
     )
 
 
-def _fits(data: bytes, mode: str) -> bool:
-    """Reject incompatible headers before entering LittleCMS."""
-    return (
-        132 <= len(data) <= _MAX_ICC
-        and int.from_bytes(data[:4], "big") == len(data)
-        and data[8] in (2, 4)
+def _checked(data: object, mode: str) -> bytes | None:
+    """Return the profile without padding, or reject it before LittleCMS sees it."""
+    if not isinstance(data, bytes) or not 132 <= len(data) <= _MAX_ICC:
+        return None
+    size = int.from_bytes(data[:4], "big")
+    if not 132 <= size <= len(data):
+        return None
+    data = data[:size]
+    fits = (
+        data[8] in (2, 4)
         and data[12:16] in (b"mntr", b"scnr", b"prtr", b"spac")
         and data[16:20] == _SPACES.get(mode)
         and data[20:24] in (b"XYZ ", b"Lab ")
@@ -92,6 +103,7 @@ def _fits(data: bytes, mode: str) -> bool:
         < int.from_bytes(data[128:132], "big")
         <= min(256, (len(data) - 132) // 12)
     )
+    return data if fits else None
 
 
 def _identity(transform: ImageCms.ImageCmsTransform, mode: str) -> bool:
@@ -125,21 +137,21 @@ def to_srgb(
     """Return original or converted pixels and a warning for unusable colour data."""
     try:
         if "icc_profile" in image.info and cicp is None:
-            data = image.info["icc_profile"]
+            stored = image.info["icc_profile"]
         else:
             codes = _declaration(image, exif, cicp)
             if codes == (1, 13):
                 return image, None
             if codes != (12, 13):
-                return image, _FALLBACK
-            data = _display_p3()
+                return image, COLOUR_FALLBACK
+            stored = _display_p3()
         factor = min(4, min(image.size) // 1000) if for_hash else 1
         mode = image.mode
         if mode in ("P", "RGB", "RGBA"):
             # Hashing ignores alpha. Avoid premultiplication in Image.reduce.
             mode = "RGBA" if not for_hash and image.has_transparency_data else "RGB"
-        if not isinstance(data, bytes) or not _fits(data, mode):
-            return image, _FALLBACK
+        if (data := _checked(stored, mode)) is None:
+            return image, COLOUR_FALLBACK
         with _BUILD:
             transform = _build(data, mode)
         if transform is None:
@@ -150,4 +162,4 @@ def to_srgb(
             result.putalpha(image.convert("RGBA").getchannel("A"))
         return result, None
     except _COLOUR_ERRORS:
-        return image, _FALLBACK
+        return image, COLOUR_FALLBACK

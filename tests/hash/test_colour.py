@@ -30,7 +30,7 @@ from winnow.hash import (
     normalize,
     normalize_orientation,
 )
-from winnow.hash.normalize import display_pixels
+from winnow.hash.normalize import NormalizedImage, display_pixels
 from winnow.models.media import MediaType
 from winnow.models.relations import ContentDigest, RelationTier
 
@@ -99,6 +99,40 @@ def test_shared_profile_needs_no_conversion(monkeypatch: pytest.MonkeyPatch) -> 
         verify_image_pair(
             picture, brighter, snapshots_first=FIRST, snapshots_second=SECOND
         )
+
+
+@pytest.mark.parametrize("field", ["nclx_profile", "cICP"])
+def test_shared_short_declaration_needs_no_conversion(
+    monkeypatch: pytest.MonkeyPatch, field: str
+) -> None:
+    """A picture can name its colours without carrying a whole profile."""
+    codes = {"color_primaries": 12, "transfer_characteristics": 13}
+    picture, copy = _family_picture(1), _family_picture(1)
+    for image in (picture, copy):
+        image.info[field] = codes if field == "nclx_profile" else b"\x0c\x0d\0\x01"
+    calls: list[bool] = []
+    original = normalize._normalize
+
+    def spy(
+        image: Image.Image,
+        *,
+        convert_colour: bool,
+        independent: bool,
+        for_hash: bool = False,
+    ) -> NormalizedImage:
+        calls.append(convert_colour)
+        return original(
+            image,
+            convert_colour=convert_colour,
+            independent=independent,
+            for_hash=for_hash,
+        )
+
+    monkeypatch.setattr(normalize, "_normalize", spy)
+    normalize.comparable_pixels(picture, copy)
+    copy.info.pop(field)
+    normalize.comparable_pixels(picture, copy)
+    assert_that(calls).is_equal_to([False, False, True, True])
 
 
 def test_equal_samples_can_show_different_colours() -> None:
@@ -184,12 +218,100 @@ def test_damage_and_incompatible_spaces_are_reported(mode: str) -> None:
         assert_that(normalize_orientation(image).colour_warning).is_not_none()
 
 
+def _resized(profile: bytes, size: int) -> bytes:
+    """Pad a profile and let its header say so."""
+    return struct.pack(">I", size) + profile[4:] + bytes(size - len(profile))
+
+
+def _tag_count(profile: bytes, count: int) -> bytes:
+    return profile[:128] + struct.pack(">I", count) + profile[132:]
+
+
+@pytest.mark.parametrize(
+    "case", ["over 4 MiB", "size too large", "size too small", "257 tags", "no room"]
+)
+def test_unfit_profiles_never_reach_the_library(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Each profile is sound except for the one thing named."""
+    profile = _p3()
+    room = (len(profile) - 132) // 12
+    data = {
+        "over 4 MiB": _resized(profile, (4 << 20) + 1),
+        "size too large": struct.pack(">I", len(profile) + 1) + profile[4:],
+        "size too small": struct.pack(">I", 131) + profile[4:],
+        "257 tags": _tag_count(_resized(profile, 1 << 16), 257),
+        "no room": _tag_count(profile, room + 1),
+    }[case]
+
+    def build(*_: object) -> None:
+        raise AssertionError("reached")
+
+    monkeypatch.setattr(_colour, "_build", build)
+    image = _family_picture(2)
+    image.info["icc_profile"] = data
+    assert_that(display_pixels(image).colour_warning).is_not_none()
+    image.info["icc_profile"] = _resized(profile, 4 << 20)
+    with pytest.raises(AssertionError, match="reached"):
+        display_pixels(image)
+
+
+def test_padding_after_a_profile_is_ignored() -> None:
+    image = _family_picture(2)
+    image.info["icc_profile"] = _p3() + bytes(3)
+    result = display_pixels(image)
+    assert_that(result.colour_warning).is_none()
+    assert_that(result.image.tobytes()).is_equal_to(
+        _export(_family_picture(2)).tobytes()
+    )
+
+
+def test_profile_counts_behind_many_text_chunks(tmp_path: Path) -> None:
+    """The search for a short declaration gives up, the profile is known already."""
+    image = _family_picture(2)
+    pictures = []
+    for count in (0, 130):
+        png = PngImagePlugin.PngInfo()
+        for index in range(count):
+            png.add_text(f"note {index}", "text")
+        path = tmp_path / f"{count}.png"
+        image.save(path, icc_profile=_p3(), pnginfo=png)
+        with open_image_file(path) as source:
+            result = normalize_orientation(source)
+        assert_that(result.colour_warning).is_none()
+        pictures.append(result.image.tobytes())
+    assert_that(pictures[0]).is_equal_to(pictures[1])
+
+
+@pytest.mark.parametrize("field", ["cICP", "nclx_profile", "mode"])
+def test_equal_profiles_alone_are_not_a_shared_colour_space(
+    monkeypatch: pytest.MonkeyPatch, field: str
+) -> None:
+    """Another declaration, or samples of another kind, need the conversion."""
+    first, second = _family_picture(1), _family_picture(1)
+    if field == "mode":
+        first, second = first.convert("RGBA"), second.convert("RGBA")
+    else:
+        second.info[field] = b"\1\x0d\0\1" if field == "cICP" else {}
+    for image in (first, second):
+        image.info["icc_profile"] = _p3()
+    converted: list[Image.Image] = []
+
+    def convert(image: Image.Image, *_: object, **__: object) -> tuple[object, None]:
+        converted.append(image)
+        return image, None
+
+    monkeypatch.setattr(normalize, "to_srgb", convert)
+    normalize.comparable_pixels(first, second)
+    assert_that(converted).is_length(2)
+
+
 def test_warning_survives_repeated_batches_and_verification(tmp_path: Path) -> None:
     path = tmp_path / "invalid.png"
     picture = _family_picture(3)
     picture.save(path, icc_profile=b"bad")
     with HashCache(db_path=tmp_path / "cache.db") as cache:
-        for _ in range(2):
+        for cached in (False, True):
             batch = hash_media_files(
                 [_media(path)],
                 hashers={MediaType.IMAGE: ImageHasher()},
@@ -197,7 +319,20 @@ def test_warning_survives_repeated_batches_and_verification(tmp_path: Path) -> N
                 include_content_region=True,
                 cache=cache,
             )
-            assert_that(batch.hashed[0].perceptual_hash.colour_warning).is_not_none()
+            hashed = batch.hashed[0]
+            assert_that(hashed.from_cache).is_equal_to(cached)
+            for item in (
+                hashed.perceptual_hash,
+                *dict(hashed.orientation_hashes).values(),
+            ):
+                assert_that(item.colour_warning).is_equal_to(_colour.COLOUR_FALLBACK)
+        key = CacheKey.from_file(path, ImageHasher().cache_algorithm)
+        row = cache.get_many([key])[key]
+        cache.set(key, row + "?")
+        again = hash_media_files(
+            [_media(path)], hashers={MediaType.IMAGE: ImageHasher()}, cache=cache
+        )
+        assert_that(again.hashed[0].from_cache).is_false()
     with open_image_file(path) as image:
         pair = verify_image_pair(
             image, picture, snapshots_first=FIRST, snapshots_second=SECOND
@@ -238,12 +373,26 @@ def test_png_and_exif_declarations() -> None:
     image.info["chromaticity"] = (0.3127, 0.329, 0.64, 0.33, 0.3, 0.6, 0.15, 0.06)
     assert_that(display_pixels(image).image).is_same_as(image)
     assert_that(display_pixels(image).colour_warning).is_none()
+    image.info["gamma"] = 0.45454
+    image.info["chromaticity"] = (0.31269, 0.32899, 0.63999, 0.33, 0.3, 0.6, 0.15, 0.06)
+    assert_that(display_pixels(image).colour_warning).is_none()
+    image.info["chromaticity"] = (0.3127, 0.329, 0.68, 0.32, 0.265, 0.69, 0.15, 0.06)
+    assert_that(display_pixels(image).colour_warning).is_not_none()
+    image.info.pop("chromaticity")
     image.info["gamma"] = 1.0
     assert_that(display_pixels(image).colour_warning).is_not_none()
     image.info["srgb"] = 0
     assert_that(display_pixels(image).colour_warning).is_none()
     exif = Image.Exif()
     exif.get_ifd(ExifTags.IFD.Exif)[ExifTags.Base.ColorSpace] = 2
+    image.info = {"exif": exif.tobytes()}
+    assert_that(display_pixels(image).colour_warning).is_not_none()
+    exif = Image.Exif()
+    exif.get_ifd(ExifTags.IFD.Exif)[ExifTags.Base.ColorSpace] = 65535
+    image.info = {"exif": exif.tobytes()}
+    assert_that(display_pixels(image).colour_warning).is_none()
+    # Cameras name Adobe RGB only in the interoperability index.
+    exif.get_ifd(ExifTags.IFD.Exif)[ExifTags.IFD.Interop] = {1: "R03"}
     image.info = {"exif": exif.tobytes()}
     assert_that(display_pixels(image).colour_warning).is_not_none()
 

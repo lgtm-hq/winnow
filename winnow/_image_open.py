@@ -126,6 +126,9 @@ def png_cicp(image: Image.Image) -> bytes | None:
                 image.info["cICP"] = value
                 return value
             fp.seek(size + 4, 1)
+        # Too many chunks to tell. A whole profile is known, so it decides then.
+        if "icc_profile" in image.info:
+            return None
         image.info["cICP"] = b""
         return b""
     finally:

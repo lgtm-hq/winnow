@@ -141,12 +141,14 @@ def comparable_pixels(
     faster, and a new brightness stays the simple change it was: after a conversion
     each channel would depend on all three.
     """
-    keys = ("icc_profile", "nclx_profile")
+    declared = [
+        (image.info.get("icc_profile"), image.info.get("nclx_profile"), png_cicp(image))
+        for image in (first, second)
+    ]
     shared = (
         first.mode == second.mode == "RGB"
-        and png_cicp(first) == png_cicp(second)
-        and first.info.get("icc_profile") is not None
-        and all(first.info.get(key) == second.info.get(key) for key in keys)
+        and declared[0] == declared[1]
+        and any(declared[0])
     )
     one, two = (
         _normalize(image, convert_colour=not shared, independent=False)
