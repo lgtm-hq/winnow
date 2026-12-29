@@ -26,6 +26,7 @@ from winnow.fs._path_ops import temporary_path
 from winnow.fs._recovery import RecoveryReport, check_undo, restore_entry
 from winnow.fs.backup import create_backup
 from winnow.fs.backup_options import BackupOptions
+from winnow.fs.errors import BackupRequiredError
 from winnow.fs.operation_log import OperationLog, UndoEvidence
 from winnow.fs.operations import FileOperation
 
@@ -52,6 +53,8 @@ def apply_delete(
     Raises:
         FileSystemOperationError: When the path cannot be deleted.
     """
+    if undo is not None and not backup_options.enabled:
+        raise BackupRequiredError(FileOperation.DELETE, path)
     try:
         validate_source(source=path, operation=FileOperation.DELETE)
     except OSError as error:
@@ -77,6 +80,8 @@ def apply_delete(
         if backup_path is not None:
             backups.append(backup_path)
             ledger.record_backup(backup_path)
+        elif undo is not None:
+            raise OSError("could not keep a backup of the entry to delete")
         path.replace(tombstone)
     except (OSError, shutil.Error) as error:
         failure = operation_error(

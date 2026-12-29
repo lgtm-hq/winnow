@@ -51,6 +51,7 @@ from winnow.fs._recovery import (
 )
 from winnow.fs.backup import create_backup
 from winnow.fs.backup_options import BackupOptions
+from winnow.fs.errors import BackupRequiredError
 from winnow.fs.operation_log import OperationLog, UndoEvidence
 from winnow.fs.operations import FileOperation
 
@@ -89,6 +90,8 @@ def apply_copy(
         ) from error
     given, destination = destination, locate_entry(destination)
     target_vacant = not path_exists(destination)
+    if not target_vacant and undo is not None and not backup_options.enabled:
+        raise BackupRequiredError(FileOperation.COPY, given)
     temp_path = temporary_path(destination)
     destination_tombstone: Path | None = None
     destination_renamed = False
@@ -101,7 +104,9 @@ def apply_copy(
             _exclusive_rename.check_exclusive_rename_support(destination.parent)
         _stage_source_copy(source=source, temp_path=temp_path, ledger=ledger)
         original = locate_entry(source)
-        if not target_vacant and path_exists(destination):
+        # A command that planned an overwrite must obtain its backup even if
+        # the destination disappeared while the source was being copied.
+        if not target_vacant and (undo is not None or path_exists(destination)):
             replaced = entry_identity(destination)
             inside = _path_inside(source, destination)
             destination_tombstone, destination_renamed = _stage_existing_destination(
@@ -457,6 +462,8 @@ def _stage_existing_destination(
     if backup_path is not None:
         backups.append(backup_path)
         ledger.record_backup(backup_path)
+    elif undo is not None:
+        raise OSError("could not keep a backup of the destination")
     return stage_destination_for_replace(destination)
 
 

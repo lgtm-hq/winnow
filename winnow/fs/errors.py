@@ -8,10 +8,28 @@ from pathlib import Path
 
 from winnow.exceptions import WinnowError
 from winnow.fs._compare import entry_present
+from winnow.fs.operations import FileOperation
 
 
 class FileSystemOperationError(WinnowError):
     """Raised when an atomic filesystem operation cannot be applied."""
+
+
+class BackupRequiredError(FileSystemOperationError):
+    """A reversible operation would discard an entry without a backup.
+
+    Args:
+        operation: Command operation that requires a backup.
+        path: Entry that would be deleted or overwritten.
+    """
+
+    def __init__(self, operation: FileOperation, path: Path) -> None:
+        message = (
+            "To delete this entry, keep a backup for undo."
+            if operation == FileOperation.DELETE
+            else "To replace an existing entry, keep a backup or choose a free name."
+        )
+        super().__init__(message, operation=f"fs.{operation.value}", file_path=path)
 
 
 class FileSystemRecoveryError(FileSystemOperationError):

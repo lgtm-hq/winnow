@@ -57,7 +57,8 @@ class FileSystemTransaction:
     Args:
         backup: Backup configuration for destructive operations. Passing ``False``
             disables user-visible backups while preserving rollback staging.
-        record_undo: Capture content evidence for later command reversal.
+        record_undo: Capture content evidence for later command reversal and
+            require a persistent backup before deleting or overwriting an entry.
     """
 
     def __init__(
@@ -397,6 +398,8 @@ def atomic_copy(
 ) -> OperationLog:
     """Atomically copy a path outside an explicit transaction.
 
+    With ``backup=False``, an overwritten destination cannot be recovered.
+
     Args:
         source: Existing file, directory, or symlink to copy.
         destination: Destination path to create or replace.
@@ -415,6 +418,8 @@ def atomic_delete(
     backup: bool | BackupOptions = True,
 ) -> OperationLog:
     """Atomically delete a path outside an explicit transaction.
+
+    With ``backup=False``, the deleted entry cannot be recovered.
 
     Args:
         path: Existing file, directory, or symlink to delete.
@@ -456,6 +461,8 @@ def atomic_move(
     backup: bool | BackupOptions = True,
 ) -> OperationLog:
     """Atomically move a path outside an explicit transaction.
+
+    With ``backup=False``, an overwritten destination cannot be recovered.
 
     Args:
         source: Existing file, directory, or symlink to move.
