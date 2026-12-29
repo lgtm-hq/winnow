@@ -6,6 +6,12 @@ applies a change and records enough state to reverse it, while :meth:`undo`
 restores the prior filesystem state. Commands serialize to and from plain dicts so
 a saga can persist them in a transaction log and reconstruct them later.
 
+The low-level atomic helpers allow irreversible changes. Commands now refuse
+deletes and overwrites with backups disabled, even for previously stored
+commands. A move or copy to a free name needs no backup and uses an exclusive
+rename to protect late arrivals. Older logs remain readable, but undo cannot
+recover discarded content or proceed without recorded evidence.
+
 The base :class:`Command` owns the shared lifecycle (re-execution guards, error
 wrapping, log bookkeeping) and derives serialization from dataclass fields, so
 each concrete command only supplies its filesystem call and its reversal.
@@ -29,7 +35,11 @@ from winnow.fs import (
     atomic_mkdir,
 )
 from winnow.fs._undo import undo_file
-from winnow.fs.errors import FileSystemOperationError, FileSystemRecoveryError
+from winnow.fs.errors import (
+    BackupRequiredError,
+    FileSystemOperationError,
+    FileSystemRecoveryError,
+)
 from winnow.pipeline._command_fields import (
     Decoder,
     decode_backup,
@@ -91,6 +101,12 @@ class Command(ABC):
             )
         try:
             log = self._apply()
+        except BackupRequiredError as error:
+            raise PipelineError(
+                error.message,
+                operation=f"pipeline.{self.command_name}.execute",
+                file_path=error.context.file_path,
+            ) from error
         except _FS_ERRORS as error:
             raise _wrap_error(
                 error,
@@ -310,7 +326,7 @@ class DeleteFile(Command):
 
     Args:
         path: Existing path to delete.
-        backup: Backup configuration. A backup is required for :meth:`undo`.
+        backup: Backup configuration. A backup is required for :meth:`execute`.
     """
 
     command_name: ClassVar[str] = "delete_file"

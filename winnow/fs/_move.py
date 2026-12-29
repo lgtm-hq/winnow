@@ -63,6 +63,7 @@ from winnow.fs._recovery import (
 )
 from winnow.fs.backup import create_backup
 from winnow.fs.backup_options import BackupOptions
+from winnow.fs.errors import BackupRequiredError
 from winnow.fs.operation_log import OperationLog, UndoEvidence
 from winnow.fs.operations import FileOperation
 
@@ -157,6 +158,8 @@ def apply_move(
             commit=lambda: None,
         )
     target_vacant = not path_exists(destination) or same_entry(source, destination)
+    if not target_vacant and undo is not None and not backup_options.enabled:
+        raise BackupRequiredError(FileOperation.MOVE, given_destination)
     staging = _MoveStaging(
         source_folder=entry_folder(source),
         destination_folder=entry_folder(destination),
@@ -689,6 +692,8 @@ def _stage_existing_destination(
     if destination_backup is not None:
         staging.backups.append(destination_backup)
         ledger.record_backup(destination_backup)
+    elif undo is not None:
+        raise OSError("could not keep a backup of the destination")
     replaced = entry_identity(destination)
     tombstone, _ = stage_destination_for_replace(destination)
     staging.destination_tombstone = tombstone

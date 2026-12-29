@@ -8,13 +8,21 @@ from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import ClassVar
+from unittest.mock import patch
 
 import pytest
 from assertpy import assert_that
 
 from tests.fs.rollback_helpers import split_devices
 from winnow.exceptions import PipelineError
-from winnow.fs import BackupOptions, FileOperation, OperationLog, _exclusive_rename
+from winnow.fs import (
+    BackupOptions,
+    FileOperation,
+    OperationLog,
+    _exclusive_rename,
+    transaction,
+)
+from winnow.fs._compare import LeaveOut
 from winnow.pipeline import (
     Command,
     CopyFile,
@@ -184,20 +192,6 @@ def test_delete_file_execute_and_undo_round_trip(
     command.undo()
 
     assert_that(target.read_text(encoding="utf-8")).is_equal_to("payload\n")
-
-
-def test_delete_file_undo_without_backup_raises(tmp_path: Path) -> None:
-    """DeleteFile without a backup cannot be undone and raises PipelineError."""
-    target = tmp_path / "target.txt"
-    target.write_text("payload\n", encoding="utf-8")
-
-    command = DeleteFile(path=target, backup=False)
-    command.execute()
-
-    with pytest.raises(PipelineError) as excinfo:
-        command.undo()
-
-    assert_that(str(excinfo.value)).contains("without a retained backup")
 
 
 def test_create_directory_execute_and_undo(tmp_path: Path) -> None:
@@ -686,11 +680,160 @@ def _inventory(root: Path) -> dict[Path, bytes]:
 @pytest.fixture(params=["move", "copy", "delete"])
 def transfer(
     request: pytest.FixtureRequest, tmp_path: Path
-) -> tuple[Command, Path, Path]:
+) -> tuple[MoveFile | CopyFile | DeleteFile, Path, Path]:
     """Exercise all three commands on the same pair of names."""
     a, b = tmp_path / "a", tmp_path / "b"
-    command = {"move": MoveFile(a, b), "copy": CopyFile(a, b), "delete": DeleteFile(a)}
+    command: dict[str, MoveFile | CopyFile | DeleteFile] = {
+        "move": MoveFile(a, b),
+        "copy": CopyFile(a, b),
+        "delete": DeleteFile(a),
+    }
     return command[request.param], a, b
+
+
+@pytest.fixture(params=[False, BackupOptions(enabled=False)], ids=["flag", "options"])
+def disabled(request: pytest.FixtureRequest) -> bool | BackupOptions:
+    """Exercise both ways a caller can disable backups."""
+    backup: bool | BackupOptions = request.param
+    return backup
+
+
+@pytest.mark.parametrize("stored", [False, True], ids=["direct", "stored"])
+@pytest.mark.parametrize("folder", [False, True], ids=["file", "folder"])
+def test_refuse_without_backup(
+    transfer: tuple[MoveFile | CopyFile | DeleteFile, Path, Path],
+    disabled: bool | BackupOptions,
+    stored: bool,
+    folder: bool,
+) -> None:
+    """Refuse before staging anything, including after decoding a stored command."""
+    operation, a, b = transfer
+    operation.backup = disabled
+    for entry, data in ((a, b"ORIGINAL"), (b, b"OLD-DEST")):
+        if folder:
+            entry.mkdir()
+        path = entry / "child" if folder else entry
+        path.write_bytes(data)
+    command = (
+        Command.from_dict(json.loads(json.dumps(operation.to_dict())))
+        if stored
+        else operation
+    )
+    before = _inventory(a.parent)
+    names = set(a.parent.rglob("*"))
+    with patch.object(transaction, "copy_path", wraps=transaction.copy_path) as copy:
+        with pytest.raises(PipelineError) as caught:
+            command.execute()
+        copy.assert_not_called()
+    assert_that(caught.value.message).contains("keep a backup")
+    if not isinstance(command, DeleteFile):
+        assert_that(caught.value.message).contains("free name")
+    assert_that(_inventory(a.parent)).is_equal_to(before)
+    assert_that(set(a.parent.rglob("*"))).is_equal_to(names)
+    with pytest.raises(PipelineError, match="has not been executed"):
+        command.undo()
+
+
+def test_missing_entry_is_named_before_the_backup(tmp_path: Path) -> None:
+    """Advice about backups does not help when there is nothing to delete."""
+    with pytest.raises(PipelineError) as caught:
+        DeleteFile(tmp_path / "gone", backup=False).execute()
+    assert_that(str(caught.value)).does_not_contain("keep a backup")
+
+
+def test_undo_without_retained_backup_raises(
+    transfer: tuple[Command, Path, Path],
+) -> None:
+    """Older commands that discarded a version still cannot claim successful undo."""
+    command, a, b = transfer
+    a.write_bytes(b"ORIGINAL")
+    b.write_bytes(b"OLD-DEST")
+    log = command.execute()
+    log.backups[0].unlink()
+    if log.undo is not None:
+        log.undo.backup = None
+    record = log.as_dict()
+    record.pop("backups")
+    restored = Command.from_dict({**command.to_dict(), "backup": False})
+    restored._log = OperationLog.from_dict(record)
+    before = _inventory(a.parent)
+    with pytest.raises(PipelineError, match="without a retained backup"):
+        restored.undo()
+    assert_that(_inventory(a.parent)).is_equal_to(before)
+
+
+def test_requested_backup_unavailable(
+    transfer: tuple[Command, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The backup helper may find no entry even though its caller saw one."""
+    command, a, b = transfer
+    a.write_bytes(b"ORIGINAL")
+    b.write_bytes(b"OLD-DEST")
+    before = _inventory(a.parent)
+    monkeypatch.setattr("winnow.fs.backup.path_exists", lambda _: False)
+    with pytest.raises(PipelineError, match="could not keep a backup"):
+        command.execute()
+    assert_that(_inventory(a.parent)).is_equal_to(before)
+
+
+def test_copy_target_vanishes_during_staging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A missing overwrite target must not let a copy skip its requested backup."""
+    a, b, away = tmp_path / "a", tmp_path / "b", tmp_path / "away"
+    a.write_bytes(b"ORIGINAL")
+    b.write_bytes(b"OLD-DEST")
+    copy = transaction.copy_path
+
+    def withdraw(*, source: Path, destination: Path, leave_out: LeaveOut) -> None:
+        """Move the target away once the copy is staged."""
+        copy(source=source, destination=destination, leave_out=leave_out)
+        b.rename(away)
+
+    monkeypatch.setattr(transaction, "copy_path", withdraw)
+    with pytest.raises(PipelineError, match="backup"):
+        CopyFile(a, b).execute()
+    assert_that(_inventory(tmp_path)).is_equal_to({a: b"ORIGINAL", away: b"OLD-DEST"})
+
+
+@pytest.mark.parametrize("kind", [MoveFile, CopyFile], ids=["move", "copy"])
+def test_free_name_without_backup(
+    tmp_path: Path, disabled: bool | BackupOptions, kind: type[MoveFile | CopyFile]
+) -> None:
+    """A decoded transfer to a free name needs no backup to undo."""
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.write_bytes(b"ORIGINAL")
+    command = Command.from_dict(kind(a, b, backup=disabled).to_dict())
+    log = command.execute()
+    assert_that(log.backups).is_empty()
+    assert_that(b.read_bytes()).is_equal_to(b"ORIGINAL")
+    command.undo()
+    assert_that(_inventory(tmp_path)).is_equal_to({a: b"ORIGINAL"})
+
+
+@pytest.mark.parametrize("op", ["move", "copy", "cross"])
+def test_arrival_at_publish(
+    tmp_path: Path, op: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The exclusive rename must protect a name taken at publication."""
+    a, b = tmp_path / "a", tmp_path / "disk" / "b"
+    b.parent.mkdir()
+    a.write_bytes(b"ORIGINAL")
+    rename = _exclusive_rename.rename_exclusive
+
+    def arrive(source: Path, destination: Path) -> None:
+        """Claim the target at the last instant."""
+        if destination == b:
+            b.write_bytes(b"arrival")
+        rename(source, destination)
+
+    monkeypatch.setattr(_exclusive_rename, "rename_exclusive", arrive)
+    if op == "cross":
+        split_devices(monkeypatch)
+    kind = CopyFile if op == "copy" else MoveFile
+    with pytest.raises(PipelineError):
+        kind(a, b, backup=False).execute()
+    assert_that(_inventory(tmp_path)).is_equal_to({a: b"ORIGINAL", b: b"arrival"})
 
 
 @pytest.mark.parametrize(
@@ -918,11 +1061,12 @@ def test_undo_chain(tmp_path: Path, chain: str) -> None:
 
 
 @pytest.mark.parametrize("name", ["a", "A", "é", "e\u0301"])
-def test_undo_spelling(tmp_path: Path, name: str) -> None:
+@pytest.mark.parametrize("backup", [True, False], ids=["backed", "unbacked"])
+def test_undo_spelling(tmp_path: Path, name: str, backup: bool) -> None:
     """Accept self-moves and case or accent aliases where the volume has them."""
     a = tmp_path / ("a" if name.isascii() else "é")
     a.write_bytes(b"only")
-    command = MoveFile(a, tmp_path / name)
+    command = MoveFile(a, tmp_path / name, backup=backup)
     command.execute()
     command.undo()
     assert_that(a.read_bytes()).is_equal_to(b"only")
@@ -931,8 +1075,6 @@ def test_undo_spelling(tmp_path: Path, name: str) -> None:
 @pytest.mark.parametrize("kind", ["alias", "occupied", "hardlink", "unreadable"])
 def test_entry_names(tmp_path: Path, kind: str) -> None:
     """Separate hard links are distinct entries. A symlinked parent is not."""
-    from unittest.mock import patch
-
     a, b = tmp_path / "a", tmp_path / "b"
     a.write_bytes(b"only")
     if kind == "alias":
