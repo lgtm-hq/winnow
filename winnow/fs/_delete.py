@@ -53,8 +53,6 @@ def apply_delete(
     Raises:
         FileSystemOperationError: When the path cannot be deleted.
     """
-    if undo is not None and not backup_options.enabled:
-        raise BackupRequiredError(FileOperation.DELETE, path)
     try:
         validate_source(source=path, operation=FileOperation.DELETE)
     except OSError as error:
@@ -63,6 +61,8 @@ def apply_delete(
             path=path,
             error=error,
         ) from error
+    if undo is not None and not backup_options.enabled:
+        raise BackupRequiredError(FileOperation.DELETE, path)
     given, path = path, locate_entry(path)
     folder = entry_folder(path)
     tombstone = temporary_path(path)

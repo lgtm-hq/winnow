@@ -734,6 +734,13 @@ def test_refuse_without_backup(
         command.undo()
 
 
+def test_missing_entry_is_named_before_the_backup(tmp_path: Path) -> None:
+    """Advice about backups does not help when there is nothing to delete."""
+    with pytest.raises(PipelineError) as caught:
+        DeleteFile(tmp_path / "gone", backup=False).execute()
+    assert_that(str(caught.value)).does_not_contain("keep a backup")
+
+
 def test_undo_without_retained_backup_raises(
     transfer: tuple[Command, Path, Path],
 ) -> None:
@@ -764,7 +771,7 @@ def test_requested_backup_unavailable(
     b.write_bytes(b"OLD-DEST")
     before = _inventory(a.parent)
     monkeypatch.setattr("winnow.fs.backup.path_exists", lambda _: False)
-    with pytest.raises(PipelineError, match="backup"):
+    with pytest.raises(PipelineError, match="could not keep a backup"):
         command.execute()
     assert_that(_inventory(a.parent)).is_equal_to(before)
 
