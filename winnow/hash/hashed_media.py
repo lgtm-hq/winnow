@@ -23,6 +23,8 @@ class HashedMedia:
         hash_profile_version: Version of that preprocessing.
         orientation_hashes: Optional ``(orientation, hash)`` pairs for EXIF
             orientations ``2..8``, computed under the same hash profile.
+        content_region_hash: Optional upright hash of the border-trimmed content
+            region, under the same hash profile.
     """
 
     media: MediaFile
@@ -31,3 +33,4 @@ class HashedMedia:
     hash_profile_id: str | None = None
     hash_profile_version: int | None = None
     orientation_hashes: tuple[tuple[int, PerceptualHash], ...] = ()
+    content_region_hash: PerceptualHash | None = None

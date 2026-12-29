@@ -28,6 +28,12 @@ from winnow.hash.content import (
     ContentHasher,
     ContentHasherProtocol,
 )
+from winnow.hash.content_region import (
+    CONTENT_REGION_KEY_VERSION,
+    CandidateHashes,
+    has_sufficient_detail,
+    trim_uniform_borders,
+)
 from winnow.hash.digest import (
     DecodedDigest,
     decode_digest,
@@ -55,6 +61,7 @@ from winnow.hash.normalize import (
 from winnow.hash.protocol import PerceptualHasher
 
 __all__ = [
+    "CONTENT_REGION_KEY_VERSION",
     "DEFAULT_HASH_SIZE",
     "HASH_PROFILE_ID",
     "HASH_PROFILE_VERSION",
@@ -65,6 +72,7 @@ __all__ = [
     "CacheKey",
     "CachePolicy",
     "CacheStats",
+    "CandidateHashes",
     "DecodedDigest",
     "HashCache",
     "ImageHasher",
@@ -74,10 +82,12 @@ __all__ = [
     "PerceptualHasher",
     "decode_digest",
     "hamming_distance",
+    "has_sufficient_detail",
     "hash_image",
     "normalize_orientation",
     "open_hash_cache",
     "parse_digest",
+    "trim_uniform_borders",
     "BatchHashResult",
     "HashFailure",
     "HashedMedia",

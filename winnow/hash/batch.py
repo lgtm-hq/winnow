@@ -24,6 +24,7 @@ from winnow.exceptions import CacheError, HashError
 from winnow.hash.cache_entry import CacheEntry
 from winnow.hash.cache_key import CacheKey
 from winnow.hash.cache_policy import CachePolicy
+from winnow.hash.content_region import CandidateHashes
 from winnow.hash.hash_failure import HashFailure
 from winnow.hash.hashed_media import HashedMedia
 from winnow.hash.image_hasher import PerceptualHash
@@ -67,6 +68,16 @@ class _OrientationHasher(Protocol):
     def hash_file_orientations(self, path: Path) -> dict[int, PerceptualHash]: ...
 
 
+@runtime_checkable
+class _ContentRegionHasher(Protocol):
+    """Hasher capability for computing border-trimmed content-region keys."""
+
+    def content_region_cache_algorithm(self) -> str: ...
+    def hash_file_candidate_keys(
+        self, path: Path, *, include_orientations: bool = False
+    ) -> CandidateHashes: ...
+
+
 def _orientation_keys(
     key: CacheKey, hasher: PerceptualHasher
 ) -> tuple[tuple[int, CacheKey], ...]:
@@ -89,6 +100,7 @@ class _Job:
         hasher: Hasher selected for ``media.media_type``.
         key: Cache key identifying the file for ``hasher``.
         include_orientations: Whether to resolve and cache orientations 2..8.
+        include_content_region: Whether to resolve and cache the content region.
     """
 
     index: int
@@ -96,6 +108,7 @@ class _Job:
     hasher: PerceptualHasher
     key: CacheKey
     include_orientations: bool = False
+    include_content_region: bool = False
 
 
 def _changes_since(job: _Job, key: CacheKey) -> tuple[str, ...]:
@@ -153,7 +166,18 @@ def _hash_job(job: _Job) -> tuple[CacheKey, HashedMedia | HashFailure]:
             if attempt:
                 key = CacheKey.from_file(path, job.hasher.cache_algorithm)
             orientation_hashes: tuple[tuple[int, PerceptualHash], ...] = ()
-            if job.include_orientations and isinstance(job.hasher, _OrientationHasher):
+            content_hash: PerceptualHash | None = None
+            if job.include_content_region and isinstance(
+                job.hasher, _ContentRegionHasher
+            ):
+                got = job.hasher.hash_file_candidate_keys(
+                    key.path, include_orientations=job.include_orientations
+                )
+                perceptual_hash = got.upright
+                orientation_hashes, content_hash = got.orientations, got.content_region
+            elif job.include_orientations and isinstance(
+                job.hasher, _OrientationHasher
+            ):
                 all_hashes = job.hasher.hash_file_orientations(key.path)
                 if not all(ori in all_hashes for ori in (1, *ORIENTATION_TRANSFORMS)):
                     raise HashError(
@@ -167,10 +191,12 @@ def _hash_job(job: _Job) -> tuple[CacheKey, HashedMedia | HashFailure]:
                 )
             else:
                 perceptual_hash = job.hasher.hash_file(key.path)
-            if not all(
-                _fits_hasher(h, job.hasher)
-                for h in (perceptual_hash, *(h for _, h in orientation_hashes))
-            ):
+            all_digests = (
+                perceptual_hash,
+                *(h for _, h in orientation_hashes),
+                *((content_hash,) if content_hash is not None else ()),
+            )
+            if not all(_fits_hasher(h, job.hasher) for h in all_digests):
                 raise HashError(
                     "hasher returned a hash that does not fit its own description",
                     operation=_OPERATION,
@@ -186,6 +212,7 @@ def _hash_job(job: _Job) -> tuple[CacheKey, HashedMedia | HashFailure]:
                     hash_profile_id=job.hasher.hash_profile_id,
                     hash_profile_version=job.hasher.hash_profile_version,
                     orientation_hashes=orientation_hashes,
+                    content_region_hash=content_hash,
                 )
             logger.debug("{} changed while it was hashed: {}", path, changes)
     except (HashError, CacheError) as exc:
@@ -252,23 +279,51 @@ def _from_cache(job: _Job, digest: str) -> HashedMedia | None:
     )
 
 
+def _attach_content(
+    job: _Job, hit: HashedMedia, cached: Mapping[CacheKey, str]
+) -> HashedMedia | None:
+    """Attach a cached content-region hash, or return ``None`` on a miss."""
+    if not isinstance(job.hasher, _ContentRegionHasher):
+        return hit
+    ck = replace(job.key, algorithm=job.hasher.content_region_cache_algorithm())
+    raw = cached.get(ck)
+    if raw == "":
+        return hit
+    if raw is None or (c_hit := _from_cache(job, raw)) is None:
+        return None
+    return replace(hit, content_region_hash=c_hit.perceptual_hash)
+
+
 def _from_cache_with_orientations(
     job: _Job,
     cached: Mapping[CacheKey, str],
 ) -> HashedMedia | None:
-    """Rebuild a cached result including orientations 2..8 when requested."""
+    """Rebuild a cached result including orientations and content region if asked."""
     raw = cached.get(job.key)
     hit = _from_cache(job, raw) if raw is not None else None
-    if hit is None or not job.include_orientations:
-        return hit
-    oris: list[tuple[int, PerceptualHash]] = []
-    for ori, ori_key in _orientation_keys(job.key, job.hasher):
-        ori_raw = cached.get(ori_key)
-        ori_hit = _from_cache(job, ori_raw) if ori_raw is not None else None
-        if ori_hit is None:
-            return None
-        oris.append((ori, ori_hit.perceptual_hash))
-    return replace(hit, orientation_hashes=tuple(oris))
+    if hit is None:
+        return None
+    if job.include_orientations:
+        oris: list[tuple[int, PerceptualHash]] = []
+        for ori, ori_key in _orientation_keys(job.key, job.hasher):
+            ori_raw = cached.get(ori_key)
+            ori_hit = _from_cache(job, ori_raw) if ori_raw is not None else None
+            if ori_hit is None:
+                return None
+            oris.append((ori, ori_hit.perceptual_hash))
+        hit = replace(hit, orientation_hashes=tuple(oris))
+    return _attach_content(job, hit, cached) if job.include_content_region else hit
+
+
+def _cr_entry(job: _Job, key: CacheKey, out: HashedMedia) -> tuple[CacheEntry, ...]:
+    """Return the content-region cache entry when enabled for ``job``."""
+    if not (
+        job.include_content_region and isinstance(job.hasher, _ContentRegionHasher)
+    ):
+        return ()
+    ck = replace(key, algorithm=job.hasher.content_region_cache_algorithm())
+    ch = out.content_region_hash
+    return (CacheEntry(key=ck, digest="" if ch is None else ch.serialize()),)
 
 
 def _prepare_jobs(
@@ -276,6 +331,7 @@ def _prepare_jobs(
     hashers: Mapping[MediaType, PerceptualHasher],
     *,
     include_orientations: bool = False,
+    include_content_region: bool = False,
 ) -> tuple[list[_Job], list[Path], dict[int, HashFailure]]:
     """Pair each file with a hasher and cache key.
 
@@ -284,6 +340,7 @@ def _prepare_jobs(
         hashers: Hasher to use per media type.
         include_orientations: Whether to also compute and cache orientations 2..8
             for hashers that support them.
+        include_content_region: Whether to also compute and cache the content region.
 
     Returns:
         The jobs to run, the skipped paths, and per-index failures for files
@@ -305,7 +362,8 @@ def _prepare_jobs(
             failures[index] = HashFailure(path=media.path, error=exc)
             continue
         with_ori = include_orientations and isinstance(hasher, _OrientationHasher)
-        jobs.append(_Job(index, media, hasher, key, with_ori))
+        with_cr = include_content_region and isinstance(hasher, _ContentRegionHasher)
+        jobs.append(_Job(index, media, hasher, key, with_ori, with_cr))
     return jobs, skipped, failures
 
 
@@ -337,6 +395,7 @@ def hash_media_files(
     cache_policy: CachePolicy = CachePolicy.USE,
     workers: int = 1,
     include_orientations: bool = False,
+    include_content_region: bool = False,
 ) -> BatchHashResult:
     """Hash media files cache-first, in parallel, preserving input order.
 
@@ -361,6 +420,7 @@ def hash_media_files(
         include_orientations: When ``True``, compute and cache the seven other
             whole-picture orientations from the same decode for hashers that
             support them.
+        include_content_region: When ``True``, compute and cache the content region.
 
     Returns:
         Hashed, skipped, and failed files. ``hashed`` follows input order.
@@ -381,6 +441,7 @@ def hash_media_files(
         files,
         hashers,
         include_orientations=include_orientations,
+        include_content_region=include_content_region,
     )
     outcomes: dict[int, HashedMedia | HashFailure] = dict(failures)
 
@@ -392,6 +453,12 @@ def hash_media_files(
             for job in jobs
             if job.include_orientations
             for _, ok in _orientation_keys(job.key, job.hasher)
+        )
+        keys.extend(
+            replace(job.key, algorithm=job.hasher.content_region_cache_algorithm())
+            for job in jobs
+            if job.include_content_region
+            and isinstance(job.hasher, _ContentRegionHasher)
         )
         cached = cache.get_many(keys)
     misses: list[_Job] = []
@@ -424,6 +491,7 @@ def hash_media_files(
                         strict=True,
                     )
                 ),
+                *_cr_entry(job, key, outcome),
             )
         )
 
