@@ -120,9 +120,9 @@ def test_an_extra_host_fails() -> None:
         _assert_type_check(job)
 
 
-def test_the_project_config_covers_the_package_and_its_tests() -> None:
-    """``mypy`` with no arguments must check both trees, strictly."""
+def test_the_project_config_covers_the_package_its_tests_and_scripts() -> None:
+    """``mypy`` with no arguments must check all three trees, strictly."""
     config = tomllib.loads((_ROOT / "pyproject.toml").read_text())["tool"]["mypy"]
-    assert_that(config["files"]).is_equal_to(["winnow", "tests"])
+    assert_that(config["files"]).is_equal_to(["winnow", "tests", "scripts"])
     assert_that(config["strict"]).is_true()
     assert_that(config).does_not_contain_key("ignore_missing_imports", "ignore_errors")

@@ -226,7 +226,11 @@ def _crop(name: str, box: Box, tracked_by: int | None = None, **rest: Any) -> Ro
     """Cut the source down to a box; the profile's coverage bound decides."""
     left, top, right, bottom = box
     truth = _truth(shift=(-left, -top), canvas=(right - left, bottom - top))
-    fields = {"expected": _BY_COVERAGE, "tracked_by": tracked_by, "problem": True}
+    fields: dict[str, Any] = {
+        "expected": _BY_COVERAGE,
+        "tracked_by": tracked_by,
+        "problem": True,
+    }
     why = "only edges are gone; the rest is at the same size"
     recipe = (("crop", *box), _PNG)
     return Row(name=name, recipe=recipe, why=why, truth=truth, **fields | rest)
