@@ -755,21 +755,23 @@ def test_failed_move_names_a_source_it_never_set_aside(
     template, destination = pair
     source = tmp_path / "staged.jpg"
     split_devices(monkeypatch)
-    split_replace = Path.replace
+    split_rename = _exclusive_rename.rename_exclusive
 
-    def fail_to_stage_source(self: Path, target: str | Path) -> Path:
+    def fail_to_stage_source(self: Path, target: Path) -> None:
         """Rewrite both paths, then refuse to set the source aside."""
         if self == source and Path(target).parent == source.parent:
             source.write_bytes(NEW_SOURCE)
             destination.write_bytes(LATE)
             raise OSError(errno.EIO, "injected")
-        return split_replace(self, target)
+        split_rename(self, target)
 
     transaction = FileSystemTransaction(backup=False)
     with pytest.raises(FileSystemRecoveryError) as failure:
         with transaction as txn:
             txn.copy(template, source)
-            monkeypatch.setattr(Path, "replace", fail_to_stage_source)
+            monkeypatch.setattr(
+                _exclusive_rename, "rename_exclusive", fail_to_stage_source
+            )
             txn.move(source, destination)
 
     assert_that(failure.value.retained_paths).contains(source, destination)

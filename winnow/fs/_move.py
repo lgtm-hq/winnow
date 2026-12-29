@@ -39,7 +39,7 @@ from winnow.fs._copy import (
     reject_recursive_directory_copy,
     stage_destination_for_replace,
 )
-from winnow.fs._guard import BackupConflict, replace_backed
+from winnow.fs._guard import BackupConflict, rename_to_free, replace_backed
 from winnow.fs._ledger import RecoveryLedger
 from winnow.fs._operation import (
     AppliedOperation,
@@ -62,6 +62,7 @@ from winnow.fs._recovery import (
     discard_duplicate,
     restore_entry,
 )
+from winnow.fs._verify_move import Entry, MoveCopy, flush_directory
 from winnow.fs.backup import create_backup
 from winnow.fs.backup_options import BackupOptions
 from winnow.fs.errors import BackupRequiredError
@@ -85,6 +86,7 @@ class _MoveStaging:
         source_touched: Whether the move got as far as reading the source.
         source_moved_to_temp: Whether the source was renamed into staging.
         source_copied: Whether the copy fallback staged a complete copy.
+        verified: Open evidence until a cross-device move finishes.
         stand_in: Identity of the prior destination and of its staged form.
         moved: Evidence that identifies what the move published, used to
             recognize it at the destination during a rollback. Without it a
@@ -104,6 +106,7 @@ class _MoveStaging:
     source_touched: bool = False
     source_moved_to_temp: bool = False
     source_copied: bool = False
+    verified: MoveCopy | None = None
     stand_in: StandIn | None = None
     moved: EntryRecord | None = None
 
@@ -180,34 +183,49 @@ def apply_move(
             left, right = staging.source_folder[0][1], staging.destination_folder[0][1]
             if target_vacant and left and right and left[0] == right[0]:
                 undo.published = file_evidence(source)
-        _stage_source_into_temp(
-            source=source,
-            destination=destination,
-            staging=staging,
-            ledger=ledger,
-            vacant=target_vacant,
-        )
-        if undo is not None and staging.temp_path is not None:
-            undo.copied = staging.source_copied
-            undo.published = file_evidence(staging.temp_path)
-        _execute_replace(
-            source=source,
-            destination=destination,
-            staging=staging,
-            ledger=ledger,
-            undo=undo,
-            exclusive=target_vacant,
-        )
-    except (OSError, shutil.Error) as error:
-        raise _move_failure(
+        with contextlib.ExitStack() as stack:
+            _stage_source_into_temp(
+                source=source,
+                destination=destination,
+                staging=staging,
+                ledger=ledger,
+                vacant=target_vacant,
+                stack=stack,
+            )
+            if undo is not None and staging.temp_path is not None:
+                undo.copied = staging.source_copied
+                undo.published = (
+                    staging.verified.content
+                    if staging.verified
+                    else file_evidence(staging.temp_path)
+                )
+            _execute_replace(
+                source=source,
+                destination=destination,
+                staging=staging,
+                ledger=ledger,
+                undo=undo,
+                exclusive=target_vacant,
+            )
+    except (OSError, shutil.Error, KeyboardInterrupt) as error:
+        failure = _move_failure(
             source=source,
             destination=destination,
             staging=staging,
             ledger=ledger,
             file_path=given_source,
-            error=error,
-        ) from error
+            error=(
+                OSError("interrupted")
+                if isinstance(error, KeyboardInterrupt)
+                else error
+            ),
+        )
+        if isinstance(error, KeyboardInterrupt):
+            error.add_note(str(failure))
+            raise
+        raise failure from error
 
+    staging.verified = None  # Release the tree snapshots before the next step.
     ledger.set_aside.add(staging.destination_tombstone, staging.source_tombstone)
     ledger.set_aside.follow(destination)
     log = OperationLog(
@@ -618,14 +636,31 @@ def _execute_replace(
         staging.temp_path.replace(destination)
     staging.destination_replaced = True
     staging.moved = staging.moved.published_at(destination)
-    sync_directory(destination.parent)
-
-    if not staging.source_moved_to_temp:
-        staging.source_tombstone = temporary_path(source)
-        source.replace(staging.source_tombstone)
+    if staging.verified is None:
+        sync_directory(destination.parent)
+    else:
+        try:
+            flush_directory(destination.parent)
+        except OSError as error:
+            # Publication may or may not survive a crash. Keep every version.
+            report = RecoveryReport()
+            report.watch(
+                source, destination, staging.destination_tombstone, *staging.backups
+            )
+            raise report.to_error(
+                "could not flush the published move",
+                operation="fs.move",
+                file_path=source,
+                details={"error": str(error)},
+            ) from error
+        held = temporary_path(source)
+        rename_to_free(source, held)
+        staging.source_tombstone = held
 
     if source.parent != destination.parent:
         sync_directory(source.parent)
+    if staging.verified and staging.source_tombstone:
+        staging.verified.verify(staging.source_tombstone, destination, renamed=True)
 
 
 def _move_failure(
@@ -665,6 +700,8 @@ def _move_failure(
         staging=staging,
         report=report,
     )
+    if staging.source_tombstone is not None:
+        report.watch(source)
     if isinstance(error, BackupConflict):
         report.add(str(error), *error.paths)
     if not report.problems:
@@ -784,6 +821,7 @@ def _stage_source_into_temp(
     destination: Path,
     staging: _MoveStaging,
     ledger: RecoveryLedger,
+    stack: contextlib.ExitStack,
     vacant: bool = False,
 ) -> None:
     """Move the source directly or into staging, falling back to copy on EXDEV.
@@ -793,6 +831,7 @@ def _stage_source_into_temp(
         destination: Destination path, used for direct rename and recursion guard.
         staging: Staging state to record the rename outcome in.
         ledger: Record shared by all steps. What they set aside is not copied.
+        stack: Keeps verification handles open through retirement.
         vacant: Whether ``destination`` was vacant when checked.
 
     Raises:
@@ -810,6 +849,8 @@ def _stage_source_into_temp(
     except OSError as error:
         if error.errno != errno.EXDEV:
             raise
+        # No private name is ours until the copy claims it.
+        temp_path, staging.temp_path = staging.temp_path, None
         reject_recursive_directory_copy(
             source=source,
             destination=destination,
@@ -817,7 +858,8 @@ def _stage_source_into_temp(
         )
         if vacant:
             _exclusive_rename.check_exclusive_rename_support(destination.parent)
-        temp_path = staging.temp_path or temporary_path(destination)
+        original = Entry.capture(source, stack)
+        temp_path = temp_path or temporary_path(destination)
         staging.temp_path = temp_path
         try:
             _txn.copy_path(
@@ -829,7 +871,10 @@ def _stage_source_into_temp(
             staging.temp_path = None
             raise
         staging.source_copied = True
-        sync_path(temp_path)
+        staging.verified = MoveCopy(
+            original, Entry.capture(temp_path, stack), ledger.set_aside.leave_out
+        )
+        staging.verified.verify(source, temp_path)
 
 
 def _validate_move(

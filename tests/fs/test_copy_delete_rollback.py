@@ -25,6 +25,7 @@ from winnow.fs import (
     FileSystemOperationError,
     FileSystemTransaction,
     OperationStatus,
+    _exclusive_rename,
 )
 from winnow.fs import _recovery as recovery_module
 
@@ -599,19 +600,19 @@ def test_failed_step_that_restored_a_file_does_not_stop_the_undo(
     before = describe_tree(tmp_path)
     split_devices(monkeypatch)
     source = tmp_path / "in" / "b"
-    split_replace = Path.replace
+    split_rename = _exclusive_rename.rename_exclusive
 
-    def refuse_retiring(self: Path, target: str | Path) -> Path:
+    def refuse_retiring(self: Path, target: Path) -> None:
         """Refuse to set the moved source aside after the copy is in place."""
         if self == source and Path(target).parent == source.parent:
             raise OSError(errno.EIO, "injected")
-        return split_replace(self, target)
+        split_rename(self, target)
 
     def steps(txn: FileSystemTransaction) -> None:
         """Copy, fail to move over the copy, and overwrite the copy."""
         txn.copy(tmp_path / "in" / "a", target)
         with monkeypatch.context() as patches:
-            patches.setattr(Path, "replace", refuse_retiring)
+            patches.setattr(_exclusive_rename, "rename_exclusive", refuse_retiring)
             with pytest.raises(FileSystemOperationError):
                 txn.move(source, target)
         assert_that(target.read_bytes()).is_equal_to(A)
