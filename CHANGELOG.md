@@ -21,6 +21,17 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+## [0.44.0] - 2026-12-29
+
+### Added
+
+- **hash**: add cached keys for fixed parts of a picture (#623) (b79b616)
+- **dedup**: align picture pairs across orientations and per-axis scale (#622) (4e3f126)
+
+### Fixed
+
+- **fs**: never overwrite a file that appears during a move or copy (#624) (680c09d)
+
 ## [0.43.0] - 2026-12-29
 
 ### Added
