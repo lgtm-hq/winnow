@@ -429,5 +429,7 @@ def open_hash_cache(
     if not settings.enabled:
         return None
     if directory is not None:
-        settings = settings.model_copy(update={"directory": directory})
+        settings = CacheSettings.model_validate(
+            {**settings.model_dump(), "directory": directory},
+        )
     return HashCache(db_path=_db.default_db_path(settings))

@@ -32,6 +32,7 @@ from winnow.config._files import (
     read_value,
     settings_of,
 )
+from winnow.config._keys import _key_parts
 from winnow.config._paths import _resolve_write_path
 from winnow.config._reader import (
     _CONFIG_LOAD_ERRORS,
@@ -463,22 +464,6 @@ def _same(left: object, right: object) -> bool:
     if isinstance(left, list) and isinstance(right, list):
         return len(left) == len(right) and all(map(_same, left, right))
     return left == right
-
-
-def _key_parts(key: str) -> list[str]:
-    """Split a dotted key into its non-empty parts.
-
-    Raises:
-        ConfigError: If the key has no parts.
-    """
-    key_parts = [part for part in key.split(".") if part]
-    if not key_parts:
-        raise ConfigError(
-            "Configuration key cannot be empty",
-            operation="set_config",
-            details={"key": key},
-        )
-    return key_parts
 
 
 def _updates_for(
