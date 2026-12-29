@@ -124,7 +124,7 @@ python_version = "3.11"
 strict = true
 # A plain ``uv run mypy`` checks what CI checks. Test directories are not
 # packages, so module names come from the repository root.
-files = ["winnow", "tests"]
+files = ["winnow", "tests", "scripts"]
 mypy_path = "."
 explicit_package_bases = true
 

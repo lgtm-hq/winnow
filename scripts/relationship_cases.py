@@ -173,9 +173,10 @@ def _case(
         import pillow_heif
 
         tools["pillow-heif"] = pillow_heif.__version__
-    fields = {name: getattr(row, name) for name in Row.model_fields}
+    fields: dict[str, Any] = {name: getattr(row, name) for name in Row.model_fields}
+    fields["source"] = f"{family}/{row.source}"
     return Case(
-        **fields | {"source": f"{family}/{row.source}"},
+        **fields,
         case_id=f"{family}/{row.name}",
         derived=derived or f"{family}/{row.name}{suffix}",
         unavailable=f"{kind} cannot be written here" if missing else None,
