@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import os
 import shutil
-import subprocess
 import tempfile
 from pathlib import Path
 from struct import pack
+from typing import Any
 
 import pytest
 from assertpy import assert_that
@@ -23,6 +23,7 @@ from tests.media.library_support import _mng
 from tests.media.test_ffprobe_runner import _wait_gone
 from winnow.exceptions import MediaError
 from winnow.media import _stream_probe, probe_video, video
+from winnow.media._ffprobe import BoundedRun, run_bounded, run_command
 
 
 @pytest.fixture
@@ -236,8 +237,13 @@ _MUXERS = {
 
 def _reads_jpegxs() -> bool:
     """Older FFmpeg versions, 8.0 included, cannot read bare JPEG XS."""
-    command = [str(shutil.which("ffprobe")), "-v", "error", "-demuxers"]
-    return b"jpegxs_pipe" in subprocess.run(command, capture_output=True).stdout
+    listing = run_command(
+        argv=[str(shutil.which("ffprobe")), "-v", "error", "-demuxers"],
+        timeout=30,
+        operation="test",
+        path=Path(),
+    )
+    return "jpegxs_pipe" in listing.stdout
 
 
 @needs_ffprobe
@@ -266,6 +272,28 @@ def test_video_containers(
             "ok"
         )
         assert_that(result.streams[0]["codec_type"]).is_equal_to("video")
+
+
+@needs_ffprobe
+@pytest.mark.parametrize("fd", [True, False])
+def test_other_formats_and_protocols_are_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fd: bool
+) -> None:
+    """FFmpeg reads subtitles by itself, so only the list keeps them out."""
+    if not fd:
+        monkeypatch.setattr(_stream_probe, "fd_protocol_supported", lambda _: False)
+    commands: list[list[str]] = []
+
+    def spy(argv: list[str], **options: Any) -> BoundedRun:
+        commands.append(argv)
+        return run_bounded(argv, **options)
+
+    monkeypatch.setattr(video, "run_bounded", spy)
+    path = tmp_path / "movie.mp4"
+    path.write_text("1\n00:00:00,000 --> 00:00:01,000\nHello\n\n")
+    assert_that(probe_video(path).status).is_equal_to("exit-nonzero")
+    allowed = commands[0][commands[0].index("-protocol_whitelist") + 1]
+    assert_that(allowed).is_equal_to("fd" if fd else "file")
 
 
 def _reference_movie(target: Path) -> bytes:
