@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import patch
@@ -274,6 +276,8 @@ def test_prune_counts_paths_in_prompt_and_rows_in_result(
             digest="removed-dhash",
         )
 
+    preview = _invoke(seeded.config_path, "prune", "--dry-run")
+    assert_that(preview.output).contains("Missing files (prune) — 2 rows")
     result = _invoke(seeded.config_path, "prune", input="y\n")
 
     assert_that(result.exit_code).is_equal_to(0)
@@ -393,3 +397,41 @@ def test_interrupted_prune_keeps_rows(seeded: SeededCache) -> None:
         interrupted = _invoke(seeded.config_path, "prune")
     assert_that(interrupted.output).contains("Interrupted.")
     assert_that(_entry_count(seeded.db_path)).is_equal_to(2)
+
+
+def test_prune_unavailable_only(seeded: SeededCache, offline: Path) -> None:
+    """A drive alone needs no stale count in the prompt."""
+    seeded.stale_path.touch()
+    result = _invoke(seeded.config_path, "prune", "--include-unavailable", input="n\n")
+    assert_that(result.output).contains("Prune 1 unavailable path?")
+    assert_that(_entry_count(seeded.db_path)).is_equal_to(4)
+
+
+def test_prune_damaged_path(seeded: SeededCache) -> None:
+    """Two invalid UTF-8 names must not collapse into one replacement character."""
+    with closing(sqlite3.connect(seeded.db_path)) as db, db:
+        for raw in (b"\xfe", b"\xff"):
+            db.execute(
+                "INSERT INTO hash_cache (path, algorithm, mtime, size, hash) "
+                "VALUES (CAST(? AS TEXT), 'test', 0, 0, 'test')",
+                (raw,),
+            )
+    seeded.stale_path.touch()
+    args = ("prune", "--include-unavailable")
+    preview = _invoke(seeded.config_path, *args, "--dry-run")
+    assert_that(preview.output).contains("Unavailable (prune) — 2 rows")
+    result = _invoke(seeded.config_path, *args, input="y\n")
+    assert_that(result.output).contains(
+        "Prune 2 unavailable paths?", "Pruned 2 entries."
+    )
+    assert_that(_entry_count(seeded.db_path)).is_equal_to(2)
+
+
+def test_prune_escapes_control_characters(seeded: SeededCache, tmp_path: Path) -> None:
+    """A newline in a cached name cannot inject a new line in the preview."""
+    path = tmp_path / "a\nPruned 900 entries."
+    with HashCache(db_path=seeded.db_path) as cache:
+        key = CacheKey(path=path, algorithm="test", mtime=0, size=1)
+        cache.set(key=key, digest="test")
+    preview = _invoke(seeded.config_path, "prune", "--dry-run")
+    assert_that(preview.output).contains(repr(str(path))).does_not_contain(str(path))

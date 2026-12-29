@@ -20,6 +20,7 @@ def test_render_config_yaml_handles_yaml_special_strings() -> None:
             "anchor_like": "*not-an-anchor",
             "paths": {"cache": Path("/home/user/winnow-cache")},
             "policies": [SymlinkPolicy.FOLLOW],
+            "source_dirs": (Path("photos"),),
         },
     )
 
@@ -29,6 +30,7 @@ def test_render_config_yaml_handles_yaml_special_strings() -> None:
     assert_that(loaded["anchor_like"]).is_equal_to("*not-an-anchor")
     assert_that(loaded["paths"]["cache"]).is_equal_to("/home/user/winnow-cache")
     assert_that(loaded["policies"]).is_equal_to(["follow"])
+    assert_that(loaded["source_dirs"]).is_equal_to(["photos"])
 
 
 def test_config_digest_is_sha256_hex() -> None:

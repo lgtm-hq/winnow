@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import json
+import os
 import stat
 from collections.abc import Callable
 from functools import partial
@@ -121,7 +122,9 @@ def test_reset_keeps_link_and_permissions(tmp_path: Path) -> None:
     link = tmp_path / "link.json"
     link.symlink_to(target.name)
 
-    reset_config(link)
+    with target.open("rb") as original:
+        reset_config(link)
+        assert_that(original.read()).is_equal_to(b'{"workers": 7}')
 
     assert_that(link.is_symlink()).is_true()
     assert_that(stat.S_IMODE(target.stat().st_mode)).is_equal_to(0o644)
@@ -152,3 +155,18 @@ def test_reset_refuses_unsafe_link(tmp_path: Path, destination: str) -> None:
     assert_that(protected.read_bytes()).is_equal_to(b"workers = 7\n")
     assert_that(yaml.read_bytes()).is_equal_to(b"workers: 7\n")
     assert_that(set(link.parent.iterdir())).is_equal_to({link, protected, yaml})
+
+
+@_WRITERS
+def test_refuse_read_only_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, write: Callable[[Path], object]
+) -> None:
+    """Refuse a protected file even when its directory allows replacement."""
+    path = tmp_path / "settings.yaml"
+    path.write_bytes(b"workers: 7\n")
+    monkeypatch.setattr(
+        "winnow.config._writer.os.access", lambda _, mode: mode != os.W_OK
+    )
+    with pytest.raises(ConfigError, match="not writable"):
+        write(path)
+    assert_that(path.read_bytes()).is_equal_to(b"workers: 7\n")

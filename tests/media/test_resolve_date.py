@@ -1145,11 +1145,14 @@ def test_resolver_does_no_io(
     def refuse(*args: object, **kwargs: object) -> None:
         raise AssertionError("the resolver must not touch the filesystem")
 
-    monkeypatch.setattr(builtins, "open", refuse)
-    monkeypatch.setattr(os, "stat", refuse)
-    capture = resolve_capture_date(evidence_set, policy=default_policy)
-    digitized = resolve_digitized_date(evidence_set, policy=default_policy)
-    monkeypatch.undo()
+    # Let coverage locate both source files before blocking filesystem calls.
+    resolve_capture_date(evidence_set, policy=default_policy)
+    resolve_digitized_date(evidence_set, policy=default_policy)
+    with monkeypatch.context() as context:
+        context.setattr(builtins, "open", refuse)
+        context.setattr(os, "stat", refuse)
+        capture = resolve_capture_date(evidence_set, policy=default_policy)
+        digitized = resolve_digitized_date(evidence_set, policy=default_policy)
 
     assert_that(capture.rule_id).is_equal_to("exif-original-offset")
     assert_that(digitized.rule_id).is_equal_to("undated")

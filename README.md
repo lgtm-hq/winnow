@@ -103,7 +103,7 @@ uv run winnow organize --dry-run
 
 ### Available now
 
-- **CLI** — Click entry point with `--help`, `--version`, and `init`
+- **CLI** — Run `winnow --help` for the [available commands](docs/cli-reference.md).
 - **Domain models** — Pydantic v2 models for media files, duplicates, pipeline steps,
   and configuration ([`winnow/models/`](winnow/models/))
 - **Exception hierarchy** — structured errors with context

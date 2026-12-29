@@ -171,6 +171,8 @@ def _without_measurements(c: Case, pair: PairEvidence) -> bool:
     if c.name.startswith("other-window"):
         # The same window around another picture may look alike, never the same.
         assert_that(pair.tier).is_in(None, RelationTier.SIMILAR)
+        if pair.tier is None:
+            assert_that(pair.reason).is_equal_to(RelationReason.NO_SHARED_REGION)
         return True
     if c.name == "covered":
         # A known miss of #405: 840x720 pixels are visible and not found. Once they

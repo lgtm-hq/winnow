@@ -215,3 +215,20 @@ def test_settings_hold_no_mutable_collection() -> None:
             with pytest.raises(ValidationError, match="frozen_instance"):
                 setattr(model, field, value)
         assert_that(model.model_dump()).is_equal_to(before)
+
+
+def test_default_settings_hold_no_mutable_collection() -> None:
+    """Unvalidated field defaults must also be immutable."""
+    cfg = WinnowConfig()
+    for model in (cfg, cfg.routing, cfg.paths, cfg.cache, cfg.organize):
+        for _, value in model:
+            assert_that(isinstance(value, list | dict | set)).is_false()
+
+
+def test_deep_model_copy_preserves_explicit_fields() -> None:
+    """Updating a deep copy retains explicit defaults and detaches nested models."""
+    cfg = WinnowConfig(workers=1)
+    copy = cfg.model_copy(update={"dry_run": False}, deep=True)
+    assert_that(copy.model_fields_set).is_equal_to({"workers", "dry_run"})
+    assert_that(copy.paths is cfg.paths).is_false()
+    assert_that(cfg.model_fields_set).is_equal_to({"workers"})

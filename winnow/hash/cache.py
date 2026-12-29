@@ -263,9 +263,10 @@ class HashCache:
         """
         try:
             cursor = self._connection.execute(
-                "SELECT path, COUNT(*) FROM hash_cache GROUP BY path",
+                "SELECT CAST(path AS BLOB), COUNT(*) FROM hash_cache GROUP BY path",
             )
-            counts: dict[str, int] = dict(cursor)
+            # Preserve even invalid UTF-8 so distinct keys stay distinct on delete.
+            counts = {raw.decode("utf-8", "surrogateescape"): n for raw, n in cursor}
         except sqlite3.Error as exc:
             raise CacheError(
                 "Hash cache stale scan failed",
@@ -309,13 +310,14 @@ class HashCache:
             deleted = 0
             with self._connection:
                 for chunk in _db.chunked(missing, _db.MAX_SQL_VARIABLES):
-                    placeholders = ", ".join("?" for _ in chunk)
-                    # Only "?" placeholders are interpolated; values are bound.
+                    placeholders = ", ".join("CAST(? AS TEXT)" for _ in chunk)
+                    keys = tuple(p.encode("utf-8", "surrogateescape") for p in chunk)
+                    # Only fixed placeholders are interpolated; values are bound.
                     query = (
                         "DELETE FROM hash_cache "
                         f"WHERE path IN ({placeholders})"  # nosec B608
                     )
-                    result = self._connection.execute(query, tuple(chunk))
+                    result = self._connection.execute(query, keys)
                     deleted += result.rowcount
             return deleted
         except sqlite3.Error as exc:

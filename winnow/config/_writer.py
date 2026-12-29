@@ -674,17 +674,23 @@ def _write_config_file(
         except _CONFIG_LOAD_ERRORS as exc:
             raise _load_error(config_path, exc) from exc
         _validate_new_text(document, target_path=config_path, updates=config)
-    _replace_config(text, config_path, file_format, command=command)
+    target, mode = _replacement_target(config_path, file_format, command=command)
+    _write_text(text, config_path=target, mode=mode)
 
 
-def _replace_config(
-    text: str,
+def check_config_target(path: Path, *, command: str) -> None:
+    """Check before prompting. The writer checks again just before replacement."""
+    file_format = writable_format(path, command=command)
+    _replacement_target(path, file_format, command=command)
+
+
+def _replacement_target(
     path: Path,
     file_format: ConfigFormat,
     *,
     command: str,
-) -> None:
-    """Replace a whole file, preserving local links and permission bits.
+) -> tuple[Path, int | None]:
+    """Resolve the destination and permissions for a whole-file replacement.
 
     Raises:
         ConfigError: If a link points outside its directory, changes the format
@@ -694,10 +700,15 @@ def _replace_config(
         linked = path.is_symlink()
         target = path.resolve(strict=True) if linked else path
         existing = target.is_file()
+        if linked and not target.is_relative_to(path.parent.resolve()):
+            raise ConfigError(
+                f"{command} cannot follow a link outside its folder. "
+                f"Please edit {target} directly.",
+                operation="write_config",
+                file_path=path,
+            )
         if linked and (
-            not existing
-            or not target.is_relative_to(path.parent.resolve())
-            or writable_format(target, command=command) is not file_format
+            not existing or writable_format(target, command=command) is not file_format
         ):
             raise ConfigError(
                 f"{command} requires a link to a file of the same format "
@@ -713,7 +724,7 @@ def _replace_config(
             file_path=path,
             details={"error": str(exc)},
         ) from exc
-    _write_text(text, config_path=target, mode=mode)
+    return target, mode
 
 
 def _write_text(

@@ -262,7 +262,7 @@ def test_naive_timestamp_rejected(report_db: ReportDatabase, start: bool) -> Non
 
 
 def test_completion_before_start_rejected(report_db: ReportDatabase) -> None:
-    """Validate both explicit instants and a finish against an inherited start."""
+    """Reject reversed times even when either endpoint is inherited."""
     export = RunExport(
         root_path=ROOT, files=(), started_at=CREATED, completed_at=CREATED
     )
@@ -271,6 +271,7 @@ def test_completion_before_start_rejected(report_db: ReportDatabase) -> None:
     for invalid in (
         replace(export, started_at=CREATED.replace(microsecond=1)),
         replace(export, started_at=None, completed_at=CREATED - timedelta(seconds=1)),
+        replace(export, started_at=CREATED + timedelta(seconds=1), completed_at=None),
     ):
         with pytest.raises(ReportError, match="precedes"):
             export_run(report_db, invalid, run_id=run_id)
