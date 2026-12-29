@@ -25,6 +25,8 @@ class HashedMedia:
             orientations ``2..8``, computed under the same hash profile.
         content_region_hash: Optional upright hash of the border-trimmed content
             region, under the same hash profile.
+        tile_hashes: Optional ``(tile_name, hash)`` pairs for fixed upright
+            sub-region tiles, under the same hash profile.
     """
 
     media: MediaFile
@@ -34,3 +36,4 @@ class HashedMedia:
     hash_profile_version: int | None = None
     orientation_hashes: tuple[tuple[int, PerceptualHash], ...] = ()
     content_region_hash: PerceptualHash | None = None
+    tile_hashes: tuple[tuple[str, PerceptualHash], ...] = ()
