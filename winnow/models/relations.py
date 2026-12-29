@@ -431,6 +431,8 @@ class PictureMeasurements(BaseModel):
         complete: Whether the verification ran to its end.
         shared_region: Whether a region both pictures share was verified.
         transform: The fitted mapping, or ``None`` when no allowed one was found.
+        reverse_transform: Opposite mapping before rounding, or equal displayed
+            pixels for which both orders give the very same measurements.
         frame_match: Frame established by fitted corners or a full-frame check.
         corner_error_px: Largest edge displacement in smaller-picture pixels.
         coverage_a: Share of picture ``a`` that lies in the shared region.
@@ -449,6 +451,7 @@ class PictureMeasurements(BaseModel):
     complete: StrictBool
     shared_region: StrictBool
     transform: PictureTransform | None = None
+    reverse_transform: PictureTransform | Literal["equal_pixels"] | None = None
     frame_match: Literal["corners", "full_frame"] | None = None
     corner_error_px: Annotated[float, Field(ge=0)] | None = None
     coverage_a: Fraction01 | None = None

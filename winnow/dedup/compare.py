@@ -22,7 +22,6 @@ from winnow._image_open import (
     open_image_file,
 )
 from winnow.dedup._orientation_candidates import _SQUARE_LIMIT
-from winnow.dedup.align import invert_transform
 from winnow.dedup.finder import CandidateBatch, CandidatePair
 from winnow.dedup.tiers import TIER_RULE_ID, TIER_RULE_VERSION, cap_screen_capture
 from winnow.dedup.verify import DEFAULT_COMPARISON_PROFILE, verify_image_pair
@@ -202,24 +201,31 @@ class _Result:
     failure: Reason | None = None
     warnings: tuple[str, ...] = ()
 
-    def reverse(self, a: _Picture, b: _Picture) -> _Result | None:
+    def reverse(self) -> _Result | None:
         m = self.measured
-        if self.warnings or (m and m.changed_boxes):
+        if m and m.changed_boxes:
             # Boxes are rounded outwards in b. Recovering a's from them is lossy.
             return None
-        if m and m.transform and m.tone_map:
+        if m and m.transform and m.reverse_transform != "equal_pixels":
+            if not m.reverse_transform or not m.tone_map:
+                return None
             source = "b" if m.tone_map.source == "a" else "a"
             m = m.model_copy(
                 update={
-                    "transform": invert_transform(
-                        m.transform, a.image.size, b.image.size
-                    ),
+                    "transform": m.reverse_transform,
+                    "reverse_transform": m.transform,
                     "coverage_a": m.coverage_b,
                     "coverage_b": m.coverage_a,
                     "tone_map": m.tone_map.model_copy(update={"source": source}),
                 }
             )
-        return _Result(self.second, self.first, m)
+        # Verifier colour warnings precede the extra-picture warnings.
+        swapped = [
+            ("b" if w[0] == "a" else "a") + w[1:] if w.startswith(("a_", "b_")) else w
+            for w in self.warnings
+        ]
+        swapped.sort(key=lambda w: (w.endswith(rel.OTHER_PICTURES_WARNING), w[:2]))
+        return _Result(self.second, self.first, m, self.failure, tuple(swapped))
 
 
 def _exact(method: Method, match: bool) -> rel.PassOutcome:
@@ -292,12 +298,16 @@ class _Scan:
         return self._compare(a, b)
 
     def _compare(self, a: _File, b: _File) -> _Result:
-        first = self.pictures.get(a)
+        # If both decodes fail, the reason must be independent of copy IDs.
+        swap = (a.before.size, a.digest or "") > (b.before.size, b.digest or "")
+        first = self.pictures.get(b if swap else a)
         if isinstance(first, Reason):
             return _Result(failure=first)
-        second = self.pictures.get(b)
+        second = self.pictures.get(a if swap else b)
         if isinstance(second, Reason):
             return _Result(failure=second)
+        if swap:
+            first, second = second, first
         result = _Result(first.content, second.content)
         if not first.content or first.content != second.content:
             evidence = verify_image_pair(
@@ -317,7 +327,7 @@ class _Scan:
             )
         if a.digest or b.digest:
             self.results[a.key, b.key] = result
-            reverse = result.reverse(first, second)
+            reverse = result.reverse()
             if reverse:
                 self.results[b.key, a.key] = reverse
         return result

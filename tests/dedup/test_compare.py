@@ -210,14 +210,14 @@ def test_turning_a_result_round_equals_a_new_measurement(turned: bool) -> None:
     part = part.point(lambda value: value * 4 // 5)
     if turned:
         part = part.transpose(Image.Transpose.ROTATE_90)
-    a, b = (compare._Picture(image, None, 0) for image in (whole, part))
     there, back = _measured(whole, part), _measured(part, whole)
-    reverse = compare._Result(measured=there).reverse(a, b)
+    reverse = compare._Result(measured=there).reverse()
     if there.changed_boxes:
         raise AssertionError("choose a pair without changed areas")
     if reverse is None or reverse.measured is None:
         raise AssertionError("not reversed")
     got = reverse.measured
+    assert_that(got).is_equal_to(back)
     assert_that(there.coverage_a).is_not_equal_to(there.coverage_b)
     assert_that(got.coverage_a).is_close_to(back.coverage_a, 0.01)
     assert_that(got.coverage_b).is_close_to(back.coverage_b, 0.01)
@@ -238,9 +238,8 @@ def test_result_with_changed_areas_is_measured_again() -> None:
     """Rounded areas of one picture do not give those of the other."""
     first, second = _family_picture(1), _family_picture(1)
     second.paste("red", (40, 40, 120, 120))
-    a, b = (compare._Picture(image, None, 0) for image in (first, second))
     result = compare._Result(measured=_measured(first, second))
-    assert_that(result.reverse(a, b)).is_none()
+    assert_that(result.reverse()).is_none()
 
 
 def test_kept_pictures_stay_within_the_budget(tmp_path: Path) -> None:
