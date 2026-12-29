@@ -1,10 +1,8 @@
-"""Orientation-aware candidate edge streaming for :mod:`winnow.dedup.finder`.
+"""Orientation-, content-region- and tile-aware candidate edge streaming.
 
-Queries an upright-only :class:`~winnow.dedup._band_index.BandIndex` with each
-file's optional EXIF ``2..8`` hashes (and optional border-trimmed content-region
-hash). Only the unique minimum ``(distance, edge_code, side)`` across a pair's
-comparisons emits it, avoiding duplicates in ``O(N)`` memory with no global
-``seen`` set.
+Orientation and content-region hashes query the upright index. Tiles query the
+upright and content-region hashes. Only the unique minimum ``(distance, code,
+side)`` per pair emits an edge, using linear memory without a global seen set.
 """
 
 from __future__ import annotations
@@ -16,8 +14,9 @@ from itertools import combinations, product
 from pathlib import Path
 from typing import Final, Literal, Protocol
 
-from winnow.dedup._band_index import BandIndex, candidate_pairs
+from winnow.dedup._band_index import BandIndex, candidate_pairs, tile_pairs
 from winnow.exceptions import DuplicateError, HashError
+from winnow.hash.content_region import TILE_INDEX, TILE_NAMES
 from winnow.hash.digest import DecodedDigest, decode_digest
 from winnow.hash.normalize import INVERSE_ORIENTATION, ORIENTATION_TRANSFORMS
 from winnow.models.enums import HashAlgorithm
@@ -28,18 +27,27 @@ _CAP_BUFFER_MIN: Final[int] = 4096
 _CAP_BUFFER_PER_FILE: Final[int] = 4
 _CODE_CONTENT: Final[int] = 16
 _CODE_CONTENT_BOTH: Final[int] = 18
+_CODE_TILE_UP: Final[int] = 20
+_CODE_TILE_CR: Final[int] = _CODE_TILE_UP + 2 * len(TILE_NAMES)
+_Tiles = dict[int, dict[int, int]]
 
-EDGE_INFO: Final[dict[int, tuple[int, str, KeySide]]] = {
-    1: (1, "upright", "both"),
-    **{o: (o, "orientation", "both") for o in range(2, 9)},
-    _CODE_CONTENT: (1, "content_region", "a"),
-    _CODE_CONTENT + 1: (1, "content_region", "b"),
-    _CODE_CONTENT_BOTH: (1, "content_region", "both"),
+EDGE_INFO: Final[dict[int, tuple[int, str, KeySide, str | None]]] = {
+    1: (1, "upright", "both", None),
+    **{o: (o, "orientation", "both", None) for o in range(2, 9)},
+    _CODE_CONTENT: (1, "content_region", "a", None),
+    _CODE_CONTENT + 1: (1, "content_region", "b", None),
+    _CODE_CONTENT_BOTH: (1, "content_region", "both", None),
+    **{
+        base + 2 * i + s: (1, "tile", "b" if s else "a", name)
+        for base in (_CODE_TILE_UP, _CODE_TILE_CR)
+        for i, name in enumerate(TILE_NAMES)
+        for s in (0, 1)
+    },
 }
 
 
 class _OrientedInput(Protocol):
-    """Minimal ``HashedFile`` view needed to decode orientation hashes."""
+    """Minimal ``HashedFile`` view needed to decode extra candidate keys."""
 
     @property
     def path(self) -> Path: ...
@@ -47,16 +55,21 @@ class _OrientedInput(Protocol):
     def orientation_hashes(self) -> tuple[tuple[int, str], ...]: ...
     @property
     def content_region_hash(self) -> str | None: ...
+    @property
+    def tile_hashes(self) -> tuple[tuple[str, str], ...]: ...
 
 
-def _bad(msg: str, path: Path, ori: int | None = None) -> DuplicateError:
-    """Build a ``DuplicateError`` for an invalid orientation hash input."""
-    return DuplicateError(
-        msg,
-        operation="DuplicateFinder.iter_candidate_batches",
-        file_path=path,
-        details=None if ori is None else {"orientation": ori},
+def _bad(
+    msg: str, path: Path, ori: int | None = None, tile: object | None = None
+) -> DuplicateError:
+    """Build a ``DuplicateError`` for an invalid candidate key input."""
+    details: dict[str, object] | None = (
+        {"orientation": ori} if ori is not None else None
     )
+    if tile is not None:
+        details = {"tile": tile}
+    op = "DuplicateFinder.iter_candidate_batches"
+    return DuplicateError(msg, operation=op, file_path=path, details=details)
 
 
 def decode_orientations(
@@ -118,9 +131,39 @@ def decode_content_regions(
     return out
 
 
+def decode_tiles(
+    items: Sequence[_OrientedInput],
+    decoded: Sequence[DecodedDigest],
+    assume_algorithm: HashAlgorithm | str | None,
+) -> _Tiles:
+    """Validate tile identities and digests before streaming any candidates."""
+    tiles: _Tiles = {}
+    assumed = None if assume_algorithm is None else str(assume_algorithm)
+    for index, (item, upright) in enumerate(zip(items, decoded, strict=True)):
+        if not item.tile_hashes:
+            continue
+        row: dict[int, int] = {}
+        for name, raw in item.tile_hashes:
+            if not isinstance(name, str) or name not in TILE_INDEX:
+                raise _bad("unknown tile name", item.path, tile=name)
+            tid = TILE_INDEX[name]
+            if tid in row:
+                raise _bad("duplicate tile hash for file", item.path, tile=name)
+            try:
+                digest = decode_digest(raw)
+            except HashError as err:
+                raise _bad("failed to parse tile hash", item.path, tile=name) from err
+            alg = assumed if digest.algorithm is None else digest.algorithm
+            if digest.bit_length != upright.bit_length or alg != upright.algorithm:
+                raise _bad("tile hash mismatches upright", item.path, tile=name)
+            row[tid] = digest.value
+        tiles[index] = row
+    return tiles
+
+
 @dataclass(frozen=True, slots=True)
 class _PartitionScan:
-    """Prepared lookup tables for orientation-aware search in one partition."""
+    """Prepared lookup tables for multi-key candidate search in one partition."""
 
     upright: list[int]
     orientations: dict[int, tuple[int | None, ...]]
@@ -132,6 +175,9 @@ class _PartitionScan:
     content: dict[int, int]
     c_buckets: dict[int, list[int]]
     c_ordered: list[int]
+    tiles: _Tiles
+    t_buckets: dict[int, int | list[int]]
+    t_values: list[int]
 
     def _better_content(self, left: int, right: int, key: tuple[int, int, int]) -> bool:
         """Return whether a content-region comparison beats ``key``."""
@@ -146,6 +192,25 @@ class _PartitionScan:
                 and ((c_l ^ c_r).bit_count(), _CODE_CONTENT_BOTH, 0) < key
             )
         )
+
+    def _better_tile_side(
+        self, src: int, other: int, side: int, key: tuple[int, int, int]
+    ) -> bool:
+        """Return whether any tile of ``src`` vs ``other`` beats ``key``."""
+        row = self.tiles.get(src)
+        if not row:
+            return False
+        upright, content = self.upright[other], self.content.get(other)
+        for tid, value in row.items():
+            rank = 2 * tid + side
+            if ((value ^ upright).bit_count(), _CODE_TILE_UP + rank, 0) < key:
+                return True
+            if (
+                content is not None
+                and ((value ^ content).bit_count(), _CODE_TILE_CR + rank, 0) < key
+            ):
+                return True
+        return False
 
     def is_best(self, left: int, right: int, dist: int, ori: int, side: int) -> bool:
         """Return whether ``(dist, ori, side)`` is the unique winning proposal."""
@@ -166,7 +231,16 @@ class _PartitionScan:
             for m, v in zip(_INV, r_o, strict=True)
         ):
             return False
-        return not self.content or not self._better_content(left, right, key)
+        if self.content and self._better_content(left, right, key):
+            return False
+        return (
+            not self.t_values
+            or (dist == 0 and ori < _CODE_TILE_UP)
+            or not (
+                self._better_tile_side(left, right, 0, key)
+                or self._better_tile_side(right, left, 1, key)
+            )
+        )
 
     def iter_query_hits(
         self, entries: int | list[int], targets: list[int], dist: int
@@ -186,8 +260,45 @@ class _PartitionScan:
                     if self.is_best(left, right, dist, mapped, side):
                         yield (left, right, dist, mapped)
 
+    def _tile_hits(
+        self, value: int, targets: list[int], dist: int, base: int
+    ) -> Iterator[tuple[int, int, int, int]]:
+        """Emit only the closest key, breaking tile ties by target, tile, then side."""
+        entries = self.t_buckets[value]
+        for packed in (entries,) if isinstance(entries, int) else entries:
+            src, tid = divmod(packed, len(TILE_NAMES))
+            for dst in targets:
+                if src == dst:
+                    continue
+                left, right = (src, dst) if src < dst else (dst, src)
+                code = base + 2 * tid + int(src > dst)
+                if self.is_best(left, right, dist, code, 0):
+                    yield left, right, dist, code
+
+    def _tile_edges(
+        self, threshold: int, exact_distance: int | None = None
+    ) -> Iterator[tuple[int, int, int, int]]:
+        """Compare tiles only to the upright and trimmed picture, never to tiles."""
+        for ordered, buckets, base in (
+            (self.u_ordered, self.u_buckets, _CODE_TILE_UP),
+            (self.c_ordered, self.c_buckets, _CODE_TILE_CR),
+        ):
+            if not ordered:
+                continue
+            if threshold == 0:
+                for value in ordered:
+                    if value in self.t_buckets:
+                        yield from self._tile_hits(value, buckets[value], 0, base)
+                continue
+            for query, target in tile_pairs(
+                self.t_values, ordered, self.bit_length, threshold
+            ):
+                dist = (query ^ target).bit_count()
+                if dist and (exact_distance is None or dist == exact_distance):
+                    yield from self._tile_hits(query, buckets[target], dist, base)
+
     def iter_exact(self) -> Iterator[tuple[int, int, int, int]]:
-        """Yield all distance-0 pairs via direct dict lookups (no BandIndex)."""
+        """Yield all distance-0 pairs via direct dict lookups."""
         for val in self.u_ordered:
             for left, right in combinations(self.u_buckets[val], 2):
                 yield (left, right, 0, 1)
@@ -199,6 +310,8 @@ class _PartitionScan:
             for left, right in combinations(self.c_buckets[c_val], 2):
                 if self.is_best(left, right, 0, _CODE_CONTENT_BOTH, 0):
                     yield (left, right, 0, _CODE_CONTENT_BOTH)
+        if self.t_values:
+            yield from self._tile_edges(0)
 
     def _iter_content_near(
         self, threshold: int, exact_distance: int | None
@@ -233,8 +346,15 @@ class _PartitionScan:
                     yield (left, right, dist, 1)
         if self.c_ordered:
             yield from self._iter_content_near(threshold, exact_distance)
-        if not self.q_ordered:
-            return
+        if self.q_ordered:
+            yield from self._iter_queries_near(threshold, exact_distance)
+        if self.t_values:
+            yield from self._tile_edges(threshold, exact_distance)
+
+    def _iter_queries_near(
+        self, threshold: int, exact_distance: int | None
+    ) -> Iterator[tuple[int, int, int, int]]:
+        """Keep the original order of orientation and content-region proposals."""
         index = BandIndex(
             values=self.u_ordered,
             bit_length=self.bit_length,
@@ -286,19 +406,37 @@ def _add_q(q_buckets: dict[int, int | list[int]], val: int, packed: int) -> None
         cur.append(packed)
 
 
+def _tile_buckets(
+    indices: list[int], tiles: _Tiles, upright: list[int], content: dict[int, int]
+) -> dict[int, int | list[int]]:
+    """Pack file and tile positions in canonical order, dropping redundant probes."""
+    buckets: dict[int, int | list[int]] = {}
+    for idx in indices:
+        if idx not in tiles:
+            continue
+        # Upright and content win ties, followed by tiles in profile order.
+        seen = {upright[idx], content.get(idx)}
+        for tid, value in sorted(tiles[idx].items()):
+            if value not in seen:
+                _add_q(buckets, value, idx * len(TILE_NAMES) + tid)
+                seen.add(value)
+    return buckets
+
+
 def iter_orientation_edges(
     *,
     decoded: Sequence[DecodedDigest],
     orientations: dict[int, tuple[int | None, ...]],
-    bit_length: int,
     indices: list[int],
     threshold: int,
     closest_first: bool,
-    content_regions: dict[int, int] | None = None,
+    content_regions: dict[int, int],
+    tiles: _Tiles,
 ) -> Iterator[tuple[int, int, int, int]]:
     """Stream canonical ``(left, right, distance, edge_code)`` pairs lazily."""
     if len(indices) < 2:
         return
+    bit_length = decoded[indices[0]].bit_length
     upright = [digest.value for digest in decoded]
     u_buckets: dict[int, list[int]] = defaultdict(list)
     q_buckets: dict[int, int | list[int]] = {}
@@ -312,11 +450,12 @@ def iter_orientation_edges(
                 if val is None or val == upright[idx]:
                     continue  # As close as the upright hash, which wins a tie.
                 _add_q(q_buckets, val, (idx << 5) | ori)
-        c_val = None if content_regions is None else content_regions.get(idx)
+        c_val = content_regions.get(idx)
         if c_val is not None and c_val != upright[idx]:
             eff_c[idx] = c_val
             c_buckets[c_val].append(idx)
             _add_q(q_buckets, c_val, (idx << 5) | _CODE_CONTENT)
+    t_buckets = _tile_buckets(indices, tiles, upright, eff_c) if tiles else {}
     scan = _PartitionScan(
         upright,
         orientations,
@@ -328,6 +467,9 @@ def iter_orientation_edges(
         eff_c,
         c_buckets,
         sorted(c_buckets),
+        tiles,
+        t_buckets,
+        list(t_buckets),
     )
     yield from scan.iter_exact()
     largest = min(threshold, bit_length)
@@ -343,5 +485,6 @@ __all__ = [
     "KeySide",
     "decode_content_regions",
     "decode_orientations",
+    "decode_tiles",
     "iter_orientation_edges",
 ]

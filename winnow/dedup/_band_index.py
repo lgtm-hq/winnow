@@ -14,10 +14,15 @@ import math
 from collections import defaultdict
 from collections.abc import Iterator, Sequence
 from itertools import combinations
-from typing import Final, NamedTuple
+from typing import Any, Final, NamedTuple
+
+import numpy as np
 
 _MAX_SUB_RADIUS: Final[int] = 2
 _HIT_COST_WEIGHT: Final[float] = 2.5
+_MAX_DENSE_BITS: Final[int] = 64
+_MAX_DENSE_WIDTH: Final[int] = 22
+_MAX_PAIR_CHUNK: Final[int] = 262_144
 
 
 class _BandSpec(NamedTuple):
@@ -154,6 +159,85 @@ def candidate_pairs(
         prior.append(band)
 
 
+def _slice_pairs(
+    targets: Any, queries: Any, starts: Any, lengths: Any
+) -> Iterator[tuple[Any, Any]]:
+    """Expand matching query slices without materializing a whole bucket product."""
+    nonempty = np.flatnonzero(lengths)
+    if not nonempty.size:
+        return
+    sizes = lengths[nonempty]
+    ends = np.cumsum(sizes, dtype=np.int64)
+    # Slice i begins at starts[i] in queries and ends[i] - sizes[i] in the
+    # flattened product. Map just one chunk of product positions back at a time.
+    offsets = starts[nonempty] - (ends - sizes)
+    for first in range(0, int(ends[-1]), _MAX_PAIR_CHUNK):
+        positions = np.arange(first, min(first + _MAX_PAIR_CHUNK, int(ends[-1])))
+        rows = np.searchsorted(ends, positions, side="right")
+        yield queries[positions + offsets[rows]], targets[nonempty[rows]]
+
+
+def _join_dense_band(
+    queries: Any,
+    targets: Any,
+    band: _BandSpec,
+    prior: Sequence[_BandSpec],
+    threshold: int,
+) -> Iterator[tuple[int, int]]:
+    """Group queries by band, then probe whole arrays of target keys per flip."""
+    query_bands = ((queries >> band.start) & band.mask).astype(np.int32)
+    ordered = queries[np.argsort(query_bands, kind="stable")]
+    counts = np.bincount(query_bands, minlength=band.mask + 1)
+    offsets = np.empty(counts.size + 1, dtype=np.intp)
+    offsets[0] = 0
+    np.cumsum(counts, out=offsets[1:])
+    del counts
+    target_bands = ((targets >> band.start) & band.mask).astype(np.int32)
+    for flip in (0, *_flip_masks(band.width, band.radius)):
+        lookup = target_bands ^ flip
+        starts = offsets[lookup]
+        lengths = offsets[lookup + 1] - starts
+        for query, target in _slice_pairs(targets, ordered, starts, lengths):
+            diff = query ^ target
+            keep = np.flatnonzero(np.bitwise_count(diff) <= threshold)
+            for earlier in prior:
+                if not keep.size:
+                    break
+                sub = (diff[keep] >> earlier.start) & earlier.mask
+                keep = keep[np.bitwise_count(sub) > earlier.radius]
+            if keep.size:
+                yield from zip(query[keep].tolist(), target[keep].tolist(), strict=True)
+
+
+def tile_pairs(
+    queries: Sequence[int], targets: Sequence[int], bit_length: int, threshold: int
+) -> Iterator[tuple[int, int]]:
+    """Join distinct tiles to distinct targets once per pair, in bounded chunks."""
+    # Match the pair count of an equally sized self-join when planning bands.
+    count = math.isqrt(len(queries) * len(targets))
+    bands: tuple[_BandSpec, ...] = ()
+    if 0 < threshold < bit_length <= _MAX_DENSE_BITS:
+        bands = _plan_bands(
+            bit_length=bit_length, threshold=threshold, item_count=count
+        )
+    max_slots = max(65536, 16 * len(queries))
+    if not bands or any(
+        b.width > _MAX_DENSE_WIDTH or b.mask >= max_slots for b in bands
+    ):
+        index = BandIndex(
+            values=targets,
+            bit_length=bit_length,
+            threshold=threshold,
+            query_count=len(queries),
+        )
+        yield from index.query_many(queries)
+        return
+    q = np.asarray(queries, dtype=np.uint64)
+    t = np.asarray(targets, dtype=np.uint64)
+    for i, band in enumerate(bands):
+        yield from _join_dense_band(q, t, band, bands[:i], threshold)
+
+
 class BandIndex:
     """Exact Hamming-ball index over distinct equal-width digests.
 
@@ -280,4 +364,4 @@ class BandIndex:
             prior.append(band)
 
 
-__all__ = ["BandIndex", "candidate_pairs"]
+__all__ = ["BandIndex", "candidate_pairs", "tile_pairs"]

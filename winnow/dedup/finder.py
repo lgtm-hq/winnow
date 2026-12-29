@@ -33,6 +33,7 @@ from winnow.dedup._orientation_candidates import (
     EDGE_INFO,
     decode_content_regions,
     decode_orientations,
+    decode_tiles,
     iter_orientation_edges,
 )
 from winnow.dedup._union_find import UnionFind
@@ -68,6 +69,8 @@ class HashedFile:
             profile as ``perceptual_hash``.
         content_region_hash: Optional upright hash of the border-trimmed content
             region under the same algorithm, width and hash profile.
+        tile_hashes: Optional ``(tile_name, hash)`` pairs for upright fixed
+            sub-region tiles under the same algorithm, width and hash profile.
     """
 
     path: Path
@@ -77,6 +80,7 @@ class HashedFile:
     hash_profile_version: int | None = None
     orientation_hashes: tuple[tuple[int, str], ...] = ()
     content_region_hash: str | None = None
+    tile_hashes: tuple[tuple[str, str], ...] = ()
 
     @classmethod
     def from_hashed_media(cls, item: HashedMedia) -> Self:
@@ -87,6 +91,7 @@ class HashedFile:
             if item.content_region_hash is None
             else item.content_region_hash.serialize()
         )
+        tiles = tuple((name, h.serialize()) for name, h in item.tile_hashes)
         return cls(
             path=item.media.path,
             perceptual_hash=item.perceptual_hash.serialize(),
@@ -95,6 +100,7 @@ class HashedFile:
             hash_profile_version=item.hash_profile_version,
             orientation_hashes=oris,
             content_region_hash=content,
+            tile_hashes=tiles,
         )
 
 
@@ -104,9 +110,10 @@ class CandidatePair:
 
     ``orientation`` is the EXIF orientation ``1..8`` applied to ``path_a`` to
     align it with ``path_b`` (``1`` means upright). ``key`` names the winning
-    candidate key (``"upright"``, ``"orientation"``, or ``"content_region"``),
-    and ``key_side`` names whose content region was compared. It is ``"both"`` for
-    the other keys, where ``orientation`` already says how the two line up.
+    candidate key (``"upright"``, ``"orientation"``, ``"content_region"``, or
+    ``"tile"``), ``key_side`` names whose content region or tile was compared
+    (``"both"`` for the other keys), and ``key_tile`` names the winning tile
+    when ``key == "tile"`` (``None`` otherwise).
     """
 
     path_a: Path
@@ -117,6 +124,7 @@ class CandidatePair:
     orientation: int = 1
     key: str = "upright"
     key_side: Literal["both", "a", "b"] = "both"
+    key_tile: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -236,22 +244,23 @@ class DuplicateFinder:
         )
         orientations = decode_orientations(items, decoded, assume_algorithm)
         content_regions = decode_content_regions(items, decoded, assume_algorithm)
+        tiles = decode_tiles(items, decoded, assume_algorithm)
         paths = [item.path for item in items]
         closest_first = max_candidates_per_file is not None
         for key in sorted(partitions, key=_partition_sort_key):
             indices = partitions[key]
-            has_extra = (orientations or content_regions) and any(
-                i in orientations or i in content_regions for i in indices
+            has_extra = (orientations or content_regions or tiles) and any(
+                i in orientations or i in content_regions or i in tiles for i in indices
             )
             edges = (
                 iter_orientation_edges(
                     decoded=decoded,
                     orientations=orientations,
-                    bit_length=key.bit_length,
                     indices=indices,
                     threshold=self.threshold,
                     closest_first=closest_first,
                     content_regions=content_regions,
+                    tiles=tiles,
                 )
                 if has_extra
                 else self._iter_partition_edges(
@@ -424,7 +433,7 @@ class DuplicateFinder:
         media_type = key.media_type
         bit_length = key.bit_length
         for left, right, distance, code in edges:
-            orientation, key_name, key_side = EDGE_INFO[code]
+            orientation, key_name, key_side, key_tile = EDGE_INFO[code]
             pair = CandidatePair(
                 path_a=paths[left],
                 path_b=paths[right],
@@ -434,6 +443,7 @@ class DuplicateFinder:
                 orientation=orientation,
                 key=key_name,
                 key_side=key_side,
+                key_tile=key_tile,
             )
             if (
                 cap is not None
