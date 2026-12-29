@@ -772,25 +772,47 @@ class PairEvidence(PassOutcome):
 
     @property
     def colours_changed(self) -> bool | None:
-        """Tell whether the pictures differ beyond the bound before tone fitting.
+        """Tell whether the pictures differ before a new tone is allowed for.
 
-        A recoloured object can look like a global tone change. Even a
-        ``same_picture`` pair with this flag set must never be shown as unchanged
-        by a report, a best-copy choice or a file action.
+        This is what to say about a ``same_picture`` pair: same picture, other
+        colours. It does not follow the profile's bound. Very strong compression
+        sets it too. For "nothing changed" use :attr:`unchanged`.
 
         Returns:
-            Whether the unmapped changed area exceeds the profile's bound, or
-            ``None`` when unknown. False alone does not establish unchanged content.
+            Whether any area differs without the tone map, or ``None`` when that
+            was not measured or the result does not stand, as for a changed file.
         """
         measured = self.measurements
         if (
-            self.bounds is None
+            self.status == ComparisonStatus.INCONCLUSIVE
             or measured is None
             or not measured.complete
             or measured.changed_area_unmapped is None
         ):
             return None
-        return measured.changed_area_unmapped > self.bounds.max_changed_area
+        return measured.changed_area_unmapped > 0
+
+    @property
+    def unchanged(self) -> bool:
+        """Tell whether the pair is the same picture with no change found at all.
+
+        The only thing a report, a best-copy choice or a file action may take for
+        "nothing changed". What the measurement cannot see stays unseen here; see
+        :func:`winnow.dedup.measure.measure_picture_pair`. It is never proof that
+        two files are interchangeable: that takes an exact tier.
+
+        Returns:
+            True for an exact tier, or for ``same_picture`` with no changed area,
+            with and without the tone map. False also when it is unknown.
+        """
+        if self.tier in (RelationTier.IDENTICAL_BYTES, RelationTier.IDENTICAL_CONTENT):
+            return True
+        return (
+            self.tier == RelationTier.SAME_PICTURE
+            and self.measurements is not None
+            and self.measurements.changed_area == 0
+            and self.colours_changed is False
+        )
 
     @model_validator(mode="after")
     def _check_evidence(self) -> Self:

@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from assertpy import assert_that
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 
 from scripts.relationship_cases import _family_picture, _levels
 from tests.relation_support import FIRST, SECOND, A, B, snapshots
@@ -19,7 +19,7 @@ from winnow.dedup.align import (
     coverage_tolerance,
     invert_transform,
 )
-from winnow.dedup.measure import CHANGED_AREA_TOLERANCE
+from winnow.dedup.measure import CHANGED_AREA_TOLERANCE, DEFAULT_TONE_CURVE_POINTS
 from winnow.hash import (
     HASH_PROFILE_ID,
     HASH_PROFILE_VERSION,
@@ -211,12 +211,80 @@ def test_recoloured_object_cannot_be_presented_as_unchanged() -> None:
     at_bound = dedup.verify_image_pair(
         first, second, snapshots_first=FIRST, snapshots_second=SECOND, profile=profile
     )
-    assert_that(at_bound.colours_changed).is_false()
+    assert_that(at_bound.colours_changed).is_true()
+    assert_that((pair.unchanged, at_bound.unchanged)).is_equal_to((False, False))
     assert_that(at_bound.bounds).is_equal_to(profile.bounds())
     assert_that((at_bound.profile_id, at_bound.profile_version)).is_equal_to(
         ("test", 5)
     )
     assert_that(at_bound.calibration_version).is_equal_to("test-calibration")
+
+
+def _drawing(word: str, ink: str) -> Image.Image:
+    """Draw shapes and a word on a transparent ground."""
+    image = Image.new("RGBA", (640, 480), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    for i in range(6):
+        draw.ellipse(
+            (40 + i * 95, 40 + i * 20, 110 + i * 95, 120 + i * 30), (200, 60, 30)
+        )
+    draw.text((180, 330), word, font=ImageFont.load_default(size=80), fill=ink)
+    return image
+
+
+@pytest.mark.parametrize("ink", ["white", "black", "blue"])
+def test_marks_on_a_transparent_ground_are_seen(ink: str) -> None:
+    """White on transparent vanishes on white paper, black on black."""
+    sale = _drawing("SALE", ink)
+    assert_that(_verify(sale, _drawing("OPEN", ink)).unchanged).is_false()
+    assert_that(_verify(sale, _drawing("SALE", ink)).unchanged).is_true()
+
+
+def test_a_cutout_is_not_the_same_on_a_white_card() -> None:
+    """Transparent and white look alike on white paper only."""
+    cutout = _drawing("SALE", "black")
+    card = Image.new("RGBA", cutout.size, "white")
+    assert_that(
+        _verify(cutout, Image.alpha_composite(card, cutout)).unchanged
+    ).is_false()
+
+
+def test_a_changed_file_says_nothing_about_colours() -> None:
+    """Measurements of a file that changed do not stand."""
+    pair = _verify(_family_picture(1), _family_picture(1))
+    assert_that(pair.colours_changed).is_false()
+    void = pair.model_copy(
+        update={
+            "status": ComparisonStatus.INCONCLUSIVE,
+            "tier": None,
+            "reason": RelationReason.FILE_CHANGED,
+        }
+    )
+    assert_that(void.colours_changed).is_none()
+    assert_that(void.unchanged).is_false()
+
+
+def test_one_ground_is_enough_when_the_other_is_flat() -> None:
+    """A purely white drawing shows on black only."""
+    image = _drawing("SALE", "white")
+    white = Image.new("RGBA", image.size, "white")
+    white.putalpha(image.getchannel("A"))
+    assert_that(_verify(white, white.copy()).unchanged).is_true()
+
+
+def test_more_than_one_frame_is_not_judged_by_the_first(tmp_path: Path) -> None:
+    """Equal first frames say nothing about the rest."""
+    frames = [_family_picture(1), _family_picture(2), _family_picture(3)]
+    paths = []
+    for name, order in (("a.tif", (0, 1)), ("b.tif", (0, 2))):
+        first, rest = (frames[i] for i in order)
+        first.save(tmp_path / name, save_all=True, append_images=[rest])
+        paths.append(tmp_path / name)
+    with Image.open(paths[0]) as one, Image.open(paths[1]) as two:
+        pair = _verify(one, two)
+    assert_that(pair.status).is_equal_to(ComparisonStatus.INCONCLUSIVE)
+    assert_that(pair.reason).is_equal_to(RelationReason.UNSUPPORTED)
+    assert_that(pair.unchanged).is_false()
 
 
 @pytest.mark.parametrize("name", ["border-20px", "window-screenshot"])
@@ -301,6 +369,7 @@ def test_strictest_profile_from_generated_controls(
     assert_that((profile.hash_profile_id, profile.hash_profile_version)).is_equal_to(
         (HASH_PROFILE_ID, HASH_PROFILE_VERSION)
     )
+    assert_that(profile.tone_curve_points).is_equal_to(DEFAULT_TONE_CURVE_POINTS)
     trim, source, _ = cases.files("family-1/trim-control")
     size = _displayed(source).size
     coverage = trim.truth.coverage_source - coverage_tolerance(*size)

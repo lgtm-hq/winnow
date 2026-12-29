@@ -6,10 +6,8 @@ from typing import Final
 
 from PIL import Image
 
-from winnow.dedup.align import axis_scale_tolerance, coverage_tolerance
-from winnow.dedup.measure import DEFAULT_TONE_CURVE_POINTS, measure_picture_pair
+from winnow.dedup.measure import measure_picture_pair
 from winnow.dedup.tiers import TIER_RULE_ID, TIER_RULE_VERSION, judge_picture
-from winnow.hash.normalize import HASH_PROFILE_ID, HASH_PROFILE_VERSION
 from winnow.models.relations import (
     ComparisonMethod,
     ComparisonProfile,
@@ -17,23 +15,26 @@ from winnow.models.relations import (
     EndpointSnapshots,
     PairEvidence,
     PassOutcome,
+    PictureMeasurements,
     RelationReason,
+    RelationTier,
     completeness_of,
 )
 
-# Freeze the results from #406's default families. Never fit a profile at import
-# or scan time. The flat control has no edges (0); the least retained among the
-# re-encodes and resizes was family-1/upscaled-2x-stripped.
+# Plain numbers, so that no other change can move this profile without a new
+# version: a test recomputes each from #406's default families and fails first.
+# The flat control has no edges (0); the least retained among the re-encodes and
+# resizes was family-1/upscaled-2x-stripped.
 DEFAULT_COMPARISON_PROFILE: Final = ComparisonProfile(
     id="strictest",
     version=1,
-    hash_profile_id=HASH_PROFILE_ID,
-    hash_profile_version=HASH_PROFILE_VERSION,
-    min_coverage=464 / 480 - coverage_tolerance(640, 480),
+    hash_profile_id="orientation",
+    hash_profile_version=1,
+    min_coverage=0.9520833333333334,
     max_changed_area=0.0,
     min_structure=(0.0 + 0.9306819438934326) / 2,
-    max_axis_stretch=1.0 + axis_scale_tolerance(640, 480),
-    tone_curve_points=DEFAULT_TONE_CURVE_POINTS,
+    max_axis_stretch=1.0083333333333333,
+    tone_curve_points=17,
     control_rows=(
         "trim-control",
         "stretched-control",
@@ -50,6 +51,42 @@ DEFAULT_COMPARISON_PROFILE: Final = ComparisonProfile(
 )
 
 
+def _on_paper(image: Image.Image, paper: str) -> Image.Image:
+    """Lay a picture on a plain ground, which shows what its transparency hides."""
+    if not image.has_transparency_data:
+        return image
+    ground = Image.new("RGBA", image.size, paper)
+    return Image.alpha_composite(ground, image.convert("RGBA")).convert("RGB")
+
+
+def _judge(
+    first: Image.Image, second: Image.Image, profile: ComparisonProfile
+) -> tuple[PictureMeasurements, PassOutcome]:
+    """Measure and judge one pair, twice when a picture is transparent.
+
+    White marks vanish on white paper and black ones on black, so the pair has to
+    hold on both. A ground on which it is flat or unmeasurable says nothing.
+    """
+    transparent = first.has_transparency_data or second.has_transparency_data
+    papers = ("white", "black") if transparent else ("white",)
+    results = []
+    for paper in papers:
+        measured = measure_picture_pair(
+            _on_paper(first, paper),
+            _on_paper(second, paper),
+            tone_curve_points=profile.tone_curve_points,
+        )
+        results.append((measured, judge_picture(measured, bounds=profile)))
+    judged = [r for r in results if r[1].status != ComparisonStatus.INCONCLUSIVE]
+    return max(
+        judged or results,
+        key=lambda r: (
+            r[1].tier != RelationTier.SAME_PICTURE,
+            r[0].changed_area_unmapped or 0.0,
+        ),
+    )
+
+
 def verify_image_pair(
     first: Image.Image,
     second: Image.Image,
@@ -61,9 +98,13 @@ def verify_image_pair(
     """Measure and judge one pair without opening files or claiming an exact tier.
 
     Measurements follow the stored endpoint order (a < b), independent of call
-    order. The transform maps a to b and the boxes are in b. A global tone change
-    can pass as ``same_picture``, even when only one object changed colour. Check
-    ``PairEvidence.colours_changed`` before presenting a pair as unchanged.
+    order. The transform maps a to b and the boxes are in b.
+
+    ``same_picture`` is not "unchanged": a new tone, even of one object, and a thin
+    strip cut off or added pass. Ask ``PairEvidence.unchanged`` for that. It covers
+    what was given here, one frame in plain numbers. The caller has to compare the
+    other frames of an animation or a document, and to convert both pictures to one
+    colour space. A copy that was shrunk a lot cannot show a small edit any more.
 
     Args:
         first: Decoded picture in its displayed orientation.
@@ -73,13 +114,13 @@ def verify_image_pair(
         profile: Versioned bounds and tone curve size to use.
 
     Returns:
-        Evidence including the measurements and bounds. Flat pictures and
-        unchecked or changed files are inconclusive. A completed search with
-        no verified shared region is a non-match.
+        Evidence including the measurements and bounds. Flat pictures, unchecked
+        or changed files and images with more than one frame are inconclusive. A
+        completed search with no verified shared region is a non-match.
 
     Raises:
-        ValueError: If the snapshots name the same endpoint, a picture is
-            empty or the tone curve size is unsupported.
+        ValueError: If the snapshots name the same endpoint, or if a picture that
+            gets measured is empty or the tone curve size is unsupported.
     """
     a, b = snapshots_first.fingerprint, snapshots_second.fingerprint
     if a == b:
@@ -91,10 +132,14 @@ def verify_image_pair(
 
     measured = None
     if snapshots_first.unchanged() and snapshots_second.unchanged():
-        measured = measure_picture_pair(
-            first, second, tone_curve_points=profile.tone_curve_points
-        )
-        outcome = judge_picture(measured, bounds=profile)
+        if max(getattr(image, "n_frames", 1) for image in (first, second)) > 1:
+            outcome = PassOutcome(
+                status=ComparisonStatus.INCONCLUSIVE,
+                method=ComparisonMethod.ALIGNED_PICTURE,
+                reason=RelationReason.UNSUPPORTED,
+            )
+        else:
+            measured, outcome = _judge(first, second, profile)
     else:
         changed = any(
             side.after is not None and not side.unchanged()
