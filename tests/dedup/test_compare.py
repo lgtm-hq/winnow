@@ -363,3 +363,52 @@ def test_eviction_keeps_digests_and_measurements(tmp_path: Path) -> None:
     assert_that((read.call_count, hashed.call_count, check.call_count)).is_equal_to(
         (4, 3, 2)
     )
+
+
+def test_followed_link_uses_target_for_bytes_and_pixels(tmp_path: Path) -> None:
+    """The snapshot names the link but describes its target."""
+    source, link, export = [tmp_path / name for name in ("a.png", "b.png", "c.png")]
+    picture = Image.new("RGB", (32, 32), "blue")
+    picture.save(source)
+    link.symlink_to(source)
+    picture.save(export, compress_level=0)
+    assert_that(_scan([link, source])[0].tier).is_equal_to(RelationTier.IDENTICAL_BYTES)
+    assert_that(_scan([link, export])[0].tier).is_equal_to(
+        RelationTier.IDENTICAL_CONTENT
+    )
+
+
+def test_wrong_descriptor_even_if_link_is_restored(tmp_path: Path) -> None:
+    """Opening another same-size file must never yield a byte match."""
+    source, link, other = [tmp_path / name for name in ("a", "b", "c")]
+    source.write_bytes(b"first")
+    other.write_bytes(b"other")
+    link.symlink_to(source)
+    original = Path.open
+
+    def redirect(path: Path, *args: Any, **kwargs: Any) -> Any:
+        return original(other if path == link else path, *args, **kwargs)
+
+    with patch.object(Path, "open", redirect):
+        (pair,) = _scan([link, other])
+    assert_that(pair.reason).is_equal_to(RelationReason.FILE_CHANGED)
+    assert_that(pair.tier).is_none()
+
+
+def test_counted_overflow_does_not_create_evidence(tmp_path: Path) -> None:
+    """Count both ends while verifying, even in a batch without candidates."""
+    paths = [tmp_path / str(i) for i in range(3)]
+    for path in paths:
+        path.write_bytes(b"copy")
+    files = {p: FileSnapshot.from_stat(p, p.stat()) for p in paths}
+    counts: Counter[Path] = Counter()
+    batches = DuplicateFinder().iter_candidate_batches(
+        [HashedFile(p, "0" * 16, MediaType.IMAGE) for p in paths],
+        max_candidates_per_file=1,
+        batch_size=1,
+        include_untested=False,
+        untested_by_file=counts,
+    )
+    (pair,) = compare.compare_images(files, batches)
+    assert_that(pair.tier).is_equal_to(RelationTier.IDENTICAL_BYTES)
+    assert_that(counts).is_equal_to(dict(zip(paths, [1, 1, 2], strict=True)))

@@ -21,12 +21,12 @@ index (no global ``seen`` set), keeping equal-hash and near-hash buckets lazy.
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from itertools import combinations, product
 from pathlib import Path
-from typing import Final, Literal, NamedTuple, Self
+from typing import Final, Literal, NamedTuple, Self, TypeVar
 
 from winnow.dedup._band_index import candidate_pairs
 from winnow.dedup._orientation_candidates import (
@@ -43,7 +43,7 @@ from winnow.exceptions import DuplicateError, HashError
 from winnow.hash.batch import BatchHashResult
 from winnow.hash.content_region import SquareKey
 from winnow.hash.digest import DecodedDigest, decode_digest
-from winnow.hash.hashed_media import HashedMedia
+from winnow.hash.hashed_media import HashableMedia, HashedMedia
 from winnow.hash.image_hasher import PERCEPTUAL_ALGORITHMS
 from winnow.models.config import DEFAULT_HASH_DISTANCE_THRESHOLD, WinnowConfig
 from winnow.models.duplicates import DuplicateGroup, DuplicatePair
@@ -51,6 +51,10 @@ from winnow.models.enums import HashAlgorithm
 from winnow.models.evidence import FileSnapshot
 from winnow.models.media import MediaType
 from winnow.models.relations import PairEvidence
+
+_Media = TypeVar("_Media", bound=HashableMedia)
+_EXPLICIT_OVERFLOW_FILES: Final = 128
+"""At most 8,128 pairs can be named by default, even with a cap of one."""
 
 DEFAULT_CANDIDATE_BATCH_SIZE: Final[int] = 1024
 """Default maximum number of pairs emitted per candidate batch."""
@@ -90,7 +94,7 @@ class HashedFile:
     square: SquareKey | None = None
 
     @classmethod
-    def from_hashed_media(cls, item: HashedMedia) -> Self:
+    def from_hashed_media(cls, item: HashedMedia[HashableMedia]) -> Self:
         """Build a :class:`HashedFile` from one :class:`HashedMedia` result."""
         oris = tuple((o, h.serialize()) for o, h in item.orientation_hashes)
         content = (
@@ -139,10 +143,29 @@ class CandidatePair:
 
 @dataclass(frozen=True, slots=True)
 class CandidateBatch:
-    """One bounded batch of candidate and cap-overflow (untested) pairs."""
+    """A bounded batch of candidates with explicit or counted cap overflow.
+
+    Each untested pair contributes once to the total and once to each endpoint.
+    Compact counts arrive with the last batch of each partition, which can
+    contain no candidates. Consume the entire stream to collect them all.
+    """
 
     candidates: tuple[CandidatePair, ...]
     untested: tuple[CandidatePair, ...] = ()
+    overflow: tuple[tuple[Path, int], ...] = ()
+
+    @property
+    def untested_count(self) -> int:
+        """Number of untested pairs, including those named explicitly."""
+        return len(self.untested) + sum(n for _, n in self.overflow) // 2
+
+    @property
+    def untested_by_file(self) -> Counter[Path]:
+        """Number of untested neighbours for each affected file."""
+        counts = Counter(dict(self.overflow))
+        for pair in self.untested:
+            counts.update((pair.path_a, pair.path_b))
+        return counts
 
 
 PairVerifier = Callable[
@@ -226,6 +249,8 @@ class DuplicateFinder:
         assume_algorithm: HashAlgorithm | str | None = None,
         batch_size: int = DEFAULT_CANDIDATE_BATCH_SIZE,
         max_candidates_per_file: int | None = None,
+        include_untested: bool | None = None,
+        untested_by_file: Counter[Path] | None = None,
     ) -> Iterator[CandidateBatch]:
         """Stream equal-hash and near-hash file pairs in bounded batches.
 
@@ -233,8 +258,13 @@ class DuplicateFinder:
             files: Media files paired with their perceptual hashes.
             assume_algorithm: Algorithm declared for bare digests, if any.
             batch_size: Maximum total pairs per yielded batch.
-            max_candidates_per_file: Optional inclusive per-file candidate cap;
-                overflow pairs are emitted in ``batch.untested``.
+            max_candidates_per_file: Optional inclusive per-file candidate cap.
+            include_untested: Emit overflow pairs in ``batch.untested``. Defaults
+                to true for up to 128 inputs. Both modes give ``untested_count``
+                and ``untested_by_file`` without counting any pair twice.
+            untested_by_file: Accumulate skipped neighbours as batches are
+                consumed, even when streaming straight to a verifier. Half
+                the sum gives the number of skipped pairs.
 
         Yields:
             Bounded :class:`CandidateBatch` chunks.
@@ -264,6 +294,8 @@ class DuplicateFinder:
         squares = decode_squares(items, decoded)
         regions = RegionKeys(content_regions, tiles, squares)
         closest_first = max_candidates_per_file is not None
+        if include_untested is None:
+            include_untested = len(items) <= _EXPLICIT_OVERFLOW_FILES
         for key in sorted(partitions, key=_partition_sort_key):
             indices = partitions[key]
             has_extra = (orientations or content_regions or tiles or squares) and any(
@@ -287,13 +319,17 @@ class DuplicateFinder:
                     closest_first=closest_first,
                 )
             )
-            yield from self._stream_partition(
+            for batch in self._stream_partition(
                 items=items,
                 key=key,
                 edges=edges,
                 batch_size=batch_size,
                 cap=max_candidates_per_file,
-            )
+                include_untested=include_untested,
+            ):
+                if untested_by_file is not None:
+                    untested_by_file.update(batch.untested_by_file)
+                yield batch
 
     def find(
         self,
@@ -442,14 +478,21 @@ class DuplicateFinder:
         edges: Iterator[tuple[int, int, int, int]],
         batch_size: int,
         cap: int | None,
+        include_untested: bool,
     ) -> Iterator[CandidateBatch]:
         """Yield bounded batches for one partition while tracking per-file caps."""
-        counts = [0] * len(items) if cap is not None else None
+        counts = [0] * len(items) if cap is not None else []
+        overflow: dict[int, int] = defaultdict(int)
         kept: list[CandidatePair] = []
         untested: list[CandidatePair] = []
         media_type = key.media_type
         bit_length = key.bit_length
         for left, right, distance, code in edges:
+            capped = cap is not None and (counts[left] >= cap or counts[right] >= cap)
+            if capped and not include_untested:
+                overflow[left] += 1
+                overflow[right] += 1
+                continue
             orientation, key_name, key_side, key_tile = EDGE_INFO[code]
             square = (
                 items[left if key_side == "a" else right].square
@@ -468,14 +511,10 @@ class DuplicateFinder:
                 key_side=key_side,
                 key_tile=key_tile,
             )
-            if (
-                cap is not None
-                and counts is not None
-                and (counts[left] >= cap or counts[right] >= cap)
-            ):
+            if capped:
                 untested.append(pair)
             else:
-                if counts is not None:
+                if cap is not None:
                     counts[left] += 1
                     counts[right] += 1
                 kept.append(pair)
@@ -483,8 +522,12 @@ class DuplicateFinder:
                 yield CandidateBatch(candidates=tuple(kept), untested=tuple(untested))
                 kept.clear()
                 untested.clear()
-        if kept or untested:
-            yield CandidateBatch(candidates=tuple(kept), untested=tuple(untested))
+        if kept or untested or overflow:
+            yield CandidateBatch(
+                candidates=tuple(kept),
+                untested=tuple(untested),
+                overflow=tuple((items[i].path, n) for i, n in overflow.items()),
+            )
 
     def _group_partition(
         self,
@@ -582,7 +625,7 @@ class DuplicateFinder:
 
 
 def hashed_files_from_batch(
-    result: BatchHashResult | Iterable[HashedMedia],
+    result: BatchHashResult[_Media] | Iterable[HashedMedia[_Media]],
 ) -> list[HashedFile]:
     """Convert :func:`~winnow.hash.batch.hash_media_files` output to ``HashedFile``s."""
     items = result.hashed if isinstance(result, BatchHashResult) else result

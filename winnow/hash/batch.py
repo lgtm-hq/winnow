@@ -3,7 +3,7 @@
 :func:`hash_media_files` is the single building block shared by the ``scan``
 workflow, the Deduplication pipeline step, and the API: it resolves cache
 hits in one round-trip, hashes the misses concurrently, writes the new
-digests back in one transaction, and returns results in input order.
+digests back in bounded transactions, and returns results in input order.
 
 A hash describes the file as it was when it was read. Neither a fresh hash nor a
 cached one allows a file to be moved, replaced or deleted as a duplicate later on:
@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from string import hexdigits
-from typing import TYPE_CHECKING, Final, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Final, Generic, Protocol, TypeVar, runtime_checkable
 
 from loguru import logger
 
@@ -27,7 +27,7 @@ from winnow.hash.cache_key import CacheKey
 from winnow.hash.cache_policy import CachePolicy
 from winnow.hash.content_region import TILE_INDEX, CandidateHashes, SquareKey
 from winnow.hash.hash_failure import HashFailure
-from winnow.hash.hashed_media import HashedMedia
+from winnow.hash.hashed_media import HashableMedia, HashedMedia
 from winnow.hash.image_hasher import ImageHasher, PerceptualHash
 from winnow.hash.normalize import ORIENTATION_TRANSFORMS
 from winnow.models.evidence import FileSnapshot
@@ -37,19 +37,22 @@ if TYPE_CHECKING:
 
     from winnow.hash.cache import HashCache
     from winnow.hash.protocol import PerceptualHasher
-    from winnow.models.media import MediaFile, MediaType
+    from winnow.models.media import MediaType
+
+_Media = TypeVar("_Media", bound=HashableMedia)
 
 _NO_REGION = "none"
 """Cache value of a picture without a content region, so it is not decoded again."""
 
 _OPERATION = "hash_media_files"
 _BITS_PER_HEX_DIGIT: Final[int] = 4
+_HASH_CHUNK_SIZE: Final = 256
 _MAX_ATTEMPTS: Final[int] = 2
 """How often a file that changes while it is hashed is hashed before giving up."""
 
 
 @dataclass(frozen=True, slots=True)
-class BatchHashResult:
+class BatchHashResult(Generic[_Media]):
     """Outcome of one :func:`hash_media_files` call.
 
     Args:
@@ -59,7 +62,7 @@ class BatchHashResult:
             while they were hashed.
     """
 
-    hashed: list[HashedMedia]
+    hashed: list[HashedMedia[_Media]]
     skipped: list[Path]
     failures: list[HashFailure]
 
@@ -125,7 +128,7 @@ def _orientation_keys(
 
 
 @dataclass(frozen=True, slots=True)
-class _Job:
+class _Job(Generic[_Media]):
     """A file that has a hasher and a cache key, awaiting a digest.
 
     Args:
@@ -140,13 +143,13 @@ class _Job:
     """
 
     index: int
-    media: MediaFile
+    media: _Media
     hasher: PerceptualHasher
     key: CacheKey
     include_orientations: bool = False
     include_content_region: bool = False
     include_tiles: bool = False
-    previous: HashedMedia | None = None
+    previous: HashedMedia[_Media] | None = None
 
 
 def _tiles_in_order(
@@ -180,7 +183,7 @@ def _in_order(
     return tuple((o, hashes[o]) for o in ORIENTATION_TRANSFORMS)
 
 
-def _changes_since(job: _Job, key: CacheKey) -> tuple[str, ...]:
+def _changes_since(job: _Job[_Media], key: CacheKey) -> tuple[str, ...]:
     """Name what changed about a file since its key was built.
 
     The path is followed as the hasher follows it, so a symlink that now leads to
@@ -211,7 +214,7 @@ def _changes_since(job: _Job, key: CacheKey) -> tuple[str, ...]:
     return after.differences(key.snapshot) or ("birthtime_ns",)
 
 
-def _compute_digests(job: _Job, key_path: Path, display_path: Path) -> tuple[
+def _compute_digests(job: _Job[_Media], key_path: Path, display_path: Path) -> tuple[
     PerceptualHash,
     tuple[tuple[int, PerceptualHash], ...],
     PerceptualHash | None,
@@ -261,7 +264,7 @@ def _compute_digests(job: _Job, key_path: Path, display_path: Path) -> tuple[
     return upright, oris, content, tiles, square
 
 
-def _hash_job(job: _Job) -> tuple[CacheKey, HashedMedia | HashFailure]:
+def _hash_job(job: _Job[_Media]) -> tuple[CacheKey, HashedMedia[_Media] | HashFailure]:
     """Hash one cache miss, converting a per-file error into a failure.
 
     The file is inspected again after it was hashed. If it changed meanwhile, the
@@ -352,7 +355,7 @@ def _fits_hasher(perceptual_hash: PerceptualHash, hasher: PerceptualHasher) -> b
     )
 
 
-def _from_cache(job: _Job, digest: str) -> HashedMedia | None:
+def _from_cache(job: _Job[_Media], digest: str) -> HashedMedia[_Media] | None:
     """Rebuild a hashed result from a cached serialized digest.
 
     Args:
@@ -387,7 +390,7 @@ def _upright_row(perceptual_hash: PerceptualHash) -> str:
     return f"{digest}|{warning}" if warning else digest
 
 
-def _from_upright_row(job: _Job, raw: str) -> HashedMedia | None:
+def _from_upright_row(job: _Job[_Media], raw: str) -> HashedMedia[_Media] | None:
     """Read back what :func:`_upright_row` wrote, or miss on an unknown warning."""
     digest, separator, warning = raw.partition("|")
     if separator and warning != COLOUR_FALLBACK:
@@ -400,8 +403,8 @@ def _from_upright_row(job: _Job, raw: str) -> HashedMedia | None:
 
 
 def _attach_content(
-    job: _Job, hit: HashedMedia, cached: Mapping[CacheKey, str]
-) -> HashedMedia | None:
+    job: _Job[_Media], hit: HashedMedia[_Media], cached: Mapping[CacheKey, str]
+) -> HashedMedia[_Media] | None:
     """Attach a cached content-region hash, or return ``None`` on a miss."""
     if not isinstance(job.hasher, _ContentRegionHasher):
         return hit
@@ -414,7 +417,9 @@ def _attach_content(
     return replace(hit, content_region_hash=c_hit.perceptual_hash)
 
 
-def _unpack_tiles(job: _Job, raw: str) -> tuple[tuple[str, PerceptualHash], ...] | None:
+def _unpack_tiles(
+    job: _Job[_Media], raw: str
+) -> tuple[tuple[str, PerceptualHash], ...] | None:
     """Read a packed row, or return ``None`` when it is cut short or damaged."""
     count, _, packed = raw.partition(":")
     items = packed.split(",")
@@ -431,8 +436,8 @@ def _unpack_tiles(job: _Job, raw: str) -> tuple[tuple[str, PerceptualHash], ...]
 
 
 def _attach_tiles(
-    job: _Job, hit: HashedMedia, cached: Mapping[CacheKey, str]
-) -> HashedMedia | None:
+    job: _Job[_Media], hit: HashedMedia[_Media], cached: Mapping[CacheKey, str]
+) -> HashedMedia[_Media] | None:
     """Attach cached tile hashes from one packed row, or return ``None`` on a miss."""
     if not isinstance(job.hasher, _TileHasher):
         return hit
@@ -463,9 +468,9 @@ def _attach_tiles(
 
 
 def _from_cache_with_orientations(
-    job: _Job,
+    job: _Job[_Media],
     cached: Mapping[CacheKey, str],
-) -> HashedMedia | None:
+) -> HashedMedia[_Media] | None:
     """Rebuild a cached result including orientations, region and tiles if asked."""
     raw = cached.get(job.key)
     hit = _from_upright_row(job, raw) if raw is not None else None
@@ -491,7 +496,7 @@ def _from_cache_with_orientations(
 
 
 def _reuse_v1(
-    misses: list[_Job], cache: HashCache, cached: Mapping[CacheKey, str]
+    misses: list[_Job[_Media]], cache: HashCache, cached: Mapping[CacheKey, str]
 ) -> None:
     """Look up older tiles in one batch only for otherwise cached pictures."""
     wanted = {
@@ -517,7 +522,7 @@ def _reuse_v1(
 
 
 def _extra_entries(
-    job: _Job, key: CacheKey, out: HashedMedia
+    job: _Job[_Media], key: CacheKey, out: HashedMedia[_Media]
 ) -> tuple[CacheEntry, ...]:
     """Return optional content-region and packed-tile cache entries for ``job``."""
     entries: list[CacheEntry] = []
@@ -544,13 +549,13 @@ def _extra_entries(
 
 
 def _prepare_jobs(
-    files: Iterable[MediaFile],
+    files: Iterable[_Media],
     hashers: Mapping[MediaType, PerceptualHasher],
     *,
     include_orientations: bool = False,
     include_content_region: bool = False,
     include_tiles: bool = False,
-) -> tuple[list[_Job], list[Path], dict[int, HashFailure]]:
+) -> tuple[list[_Job[_Media]], list[Path], dict[int, HashFailure]]:
     """Pair each file with a hasher and cache key.
 
     Args:
@@ -565,7 +570,7 @@ def _prepare_jobs(
         The jobs to run, the skipped paths, and per-index failures for files
         whose cache key could not be built.
     """
-    jobs: list[_Job] = []
+    jobs: list[_Job[_Media]] = []
     skipped: list[Path] = []
     failures: dict[int, HashFailure] = {}
     # Collect them all first: a slow generator must not leave time for a file to
@@ -588,27 +593,58 @@ def _prepare_jobs(
 
 
 def _hash_misses(
-    misses: list[_Job],
-    *,
+    misses: list[_Job[_Media]],
+    outcomes: dict[int, HashedMedia[_Media] | HashFailure],
+    cache: HashCache | None,
     workers: int,
-) -> list[tuple[CacheKey, HashedMedia | HashFailure]]:
-    """Hash cache misses concurrently, preserving ``misses`` order.
+) -> None:
+    """Commit completed chunks and join only running jobs on interruption."""
+    pool = ThreadPoolExecutor(workers) if workers > 1 and misses else None
+    try:
+        for start in range(0, len(misses), _HASH_CHUNK_SIZE):
+            chunk = misses[start : start + _HASH_CHUNK_SIZE]
+            fresh = list(pool.map(_hash_job, chunk) if pool else map(_hash_job, chunk))
+            _store_chunk(chunk, fresh, outcomes, cache)
+    finally:
+        if pool:
+            pool.shutdown(cancel_futures=True)
 
-    Args:
-        misses: Jobs whose digest was not in the cache.
-        workers: Thread pool size.
 
-    Returns:
-        The key and outcome of each job, aligned with ``misses``.
-    """
-    if not misses:
-        return []
-    with ThreadPoolExecutor(max_workers=workers) as executor:
-        return list(executor.map(_hash_job, misses))
+def _store_chunk(
+    chunk: list[_Job[_Media]],
+    fresh: list[tuple[CacheKey, HashedMedia[_Media] | HashFailure]],
+    outcomes: dict[int, HashedMedia[_Media] | HashFailure],
+    cache: HashCache | None,
+) -> None:
+    """Record each job's result and write successful digests together."""
+    for job, (_, outcome) in zip(chunk, fresh, strict=True):
+        outcomes[job.index] = outcome
+    if cache is not None:
+        cache.set_many(
+            entry
+            for job, (key, outcome) in zip(chunk, fresh, strict=True)
+            if isinstance(outcome, HashedMedia)
+            for entry in (
+                CacheEntry(key=key, digest=_upright_row(outcome.perceptual_hash)),
+                *(
+                    CacheEntry(key=ori_key, digest=ori_hash.serialize())
+                    for (_, ori_key), (_, ori_hash) in zip(
+                        (
+                            _orientation_keys(key, job.hasher)
+                            if outcome.orientation_hashes
+                            else ()
+                        ),
+                        outcome.orientation_hashes,
+                        strict=True,
+                    )
+                ),
+                *_extra_entries(job, key, outcome),
+            )
+        )
 
 
 def hash_media_files(
-    files: Iterable[MediaFile],
+    files: Iterable[_Media],
     *,
     hashers: Mapping[MediaType, PerceptualHasher],
     cache: HashCache | None = None,
@@ -616,14 +652,14 @@ def hash_media_files(
     workers: int = 1,
     include_orientations: bool = False,
     include_content_region: bool = False,
-) -> BatchHashResult:
+) -> BatchHashResult[_Media]:
     """Hash media files cache-first, in parallel, preserving input order.
 
     Files whose ``media_type`` has no entry in ``hashers`` are reported as
     skipped. For the rest, cache keys are built from the file's metadata and
     the hasher's :attr:`~PerceptualHasher.cache_algorithm`; hits are resolved
     with one ``get_many`` call, misses are hashed in a thread pool, and the
-    new digests are persisted with one ``set_many`` call. A cached digest
+    new digests are persisted with one ``set_many`` call per chunk. A cached digest
     that is malformed, or that has another algorithm or width than the hasher
     makes, is treated as a miss so its row is rewritten. A file that changes
     while it is hashed is hashed once more; if it changes again it fails and
@@ -663,14 +699,14 @@ def hash_media_files(
 
 
 def hash_candidate_files(
-    files: Iterable[MediaFile],
+    files: Iterable[_Media],
     *,
     hashers: Mapping[MediaType, PerceptualHasher],
     keys: CandidateKeyOptions,
     cache: HashCache | None = None,
     cache_policy: CachePolicy = CachePolicy.USE,
     workers: int = 1,
-) -> BatchHashResult:
+) -> BatchHashResult[_Media]:
     """Hash media files cache-first with the selected candidate keys."""
     if workers < 1:
         raise HashError(
@@ -687,7 +723,7 @@ def hash_candidate_files(
         include_content_region=keys.content_region,
         include_tiles=keys.tiles,
     )
-    outcomes: dict[int, HashedMedia | HashFailure] = dict(failures)
+    outcomes: dict[int, HashedMedia[_Media] | HashFailure] = dict(failures)
 
     cached: dict[CacheKey, str] = {}
     if cache is not None and cache_policy is CachePolicy.USE:
@@ -710,7 +746,7 @@ def hash_candidate_files(
             if job.include_tiles and isinstance(job.hasher, _TileHasher)
         )
         cached = cache.get_many(cache_keys)
-    misses: list[_Job] = []
+    misses: list[_Job[_Media]] = []
     for job in jobs:
         hit = _from_cache_with_orientations(job, cached) if cached else None
         if hit is None:
@@ -720,32 +756,7 @@ def hash_candidate_files(
 
     if cached and cache is not None and misses:
         _reuse_v1(misses, cache, cached)
-    fresh = _hash_misses(misses, workers=workers)
-    for job, (_, outcome) in zip(misses, fresh, strict=True):
-        outcomes[job.index] = outcome
-    if cache is not None:
-        cache.set_many(
-            entry
-            for job, (key, outcome) in zip(misses, fresh, strict=True)
-            if isinstance(outcome, HashedMedia)
-            for entry in (
-                CacheEntry(key=key, digest=_upright_row(outcome.perceptual_hash)),
-                *(
-                    CacheEntry(key=ori_key, digest=ori_hash.serialize())
-                    for (_, ori_key), (_, ori_hash) in zip(
-                        (
-                            _orientation_keys(key, job.hasher)
-                            if outcome.orientation_hashes
-                            else ()
-                        ),
-                        outcome.orientation_hashes,
-                        strict=True,
-                    )
-                ),
-                *_extra_entries(job, key, outcome),
-            )
-        )
-
+    _hash_misses(misses, outcomes, cache, workers)
     ordered = [outcomes[index] for index in sorted(outcomes)]
     return BatchHashResult(
         hashed=[item for item in ordered if isinstance(item, HashedMedia)],

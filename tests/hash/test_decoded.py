@@ -521,3 +521,18 @@ def test_pairs(path: Path) -> None:
                 assert_that(fields["auxiliary"]).contains("urn:test:hdrgainmap")
                 assert_that(_digest(path)).is_equal_to(second)
             assert_that(second == first).described_as(label).is_equal_to(same)
+
+
+def test_followed_link_must_still_reach_open_picture(tmp_path: Path) -> None:
+    """Repointing a link after open invalidates even equal decoded pixels."""
+    a, b, link = [tmp_path / name for name in ("a.png", "b.png", "link")]
+    Image.new("RGB", (8, 8)).save(a)
+    b.write_bytes(a.read_bytes())
+    link.symlink_to(a)
+    assert_that(_digest(link)).is_equal_to(_digest(a))
+    before = link.stat()
+    with open_image_file(link) as image:
+        link.unlink()
+        link.symlink_to(b)
+        result = hash_open_image(image, before=before)
+    assert_that(result).is_equal_to(RelationReason.FILE_CHANGED)
