@@ -23,9 +23,13 @@ from winnow.fs import (
     FileSystemOperationError,
     FileSystemRecoveryError,
     _exclusive_rename,
+    _guard,
+    _move,
     atomic_move,
     transaction,
 )
+from winnow.fs._compare import LeaveOut
+from winnow.fs._verify_move import MoveCopy
 from winnow.pipeline.commands import MoveFile
 
 ORIGINAL = b"ONLY-ORIGINAL"
@@ -359,3 +363,143 @@ def test_source_volume_without_exclusive_rename(
     assert_that((target / "child" if folder else target).read_bytes()).is_equal_to(
         b"photo"
     )
+
+
+@pytest.mark.parametrize("cross_device", [False, True], ids=["same-disk", "exdev"])
+def test_interrupt_while_overwriting_never_swaps_the_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cross_device: bool
+) -> None:
+    """Ctrl-C can come while the replaced file is compared with its backup."""
+    source, target = tmp_path / "new", tmp_path / "old"
+    source.write_bytes(b"NEW")
+    target.write_bytes(b"OLD")
+    if cross_device:
+        split_devices(monkeypatch)
+
+    def interrupt(*_: object) -> bool:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(_guard, "_matches", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        atomic_move(source, target)
+    assert_that((source.read_bytes(), target.read_bytes())).is_equal_to(
+        (b"NEW", b"OLD")
+    )
+    assert_that(list(tmp_path.glob(".*.tmp"))).is_empty()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores folder permissions")
+def test_target_folder_that_cannot_be_listed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A drop box takes files, but cannot be opened to flush it."""
+    source, box = tmp_path / "a", tmp_path / "box"
+    source.write_bytes(ORIGINAL)
+    box.mkdir()
+    split_devices(monkeypatch)
+    box.chmod(0o300)
+    try:
+        atomic_move(source, box / "a")
+    finally:
+        box.chmod(0o700)
+    assert_that((box / "a").read_bytes()).is_equal_to(ORIGINAL)
+    assert_that(source.exists()).is_false()
+
+
+def test_what_an_earlier_step_set_aside_is_not_compared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pipe deleted in the same batch does not stop its folder from moving."""
+    folder, target = tmp_path / "folder", tmp_path / "disk" / "folder"
+    folder.mkdir()
+    target.parent.mkdir()
+    (folder / "keep").write_bytes(ORIGINAL)
+    os.mkfifo(folder / "pipe")
+    split_devices(monkeypatch)
+    with transaction.FileSystemTransaction(backup=False) as steps:
+        steps.delete(folder / "pipe")
+        steps.move(folder, target)
+    assert_that(describe_tree(target)).is_equal_to({"keep": ORIGINAL})
+    assert_that(folder.exists()).is_false()
+
+
+@pytest.mark.parametrize("kind", ["file", "folder", "link"])
+@pytest.mark.parametrize("corrupt", [False, True], ids=["good", "wrong-copy"])
+def test_platform_that_cannot_hold_files_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, corrupt: bool
+) -> None:
+    """Windows cannot rename an open file, so the copy is compared once."""
+    source, target = tmp_path / "a", tmp_path / "disk" / "b"
+    target.parent.mkdir()
+    if kind == "folder":
+        source.mkdir()
+        (source / "child").write_bytes(ORIGINAL)
+    elif kind == "link":
+        source.symlink_to("elsewhere")
+    else:
+        source.write_bytes(ORIGINAL)
+    before = describe_tree(source) if kind == "folder" else None
+    split_devices(monkeypatch)
+    monkeypatch.setattr(_move, "CAN_PIN", False)
+    copy = transaction.copy_path
+
+    def wrong(*, source: Path, destination: Path, leave_out: LeaveOut) -> None:
+        copy(source=source, destination=destination, leave_out=leave_out)
+        if kind == "link":
+            destination.unlink()
+            destination.symlink_to("other")
+        else:
+            (destination / "child" if kind == "folder" else destination).write_bytes(
+                EDIT
+            )
+
+    if corrupt:
+        monkeypatch.setattr(transaction, "copy_path", wrong)
+        with pytest.raises(FileSystemOperationError, match="differs") as caught:
+            atomic_move(source, target)
+        assert_that(os.path.lexists(source)).is_true()
+        assert_that(os.path.lexists(target)).is_false()
+        for path in target.parent.iterdir():
+            assert_that(str(caught.value)).contains(str(path))
+        return
+    atomic_move(source, target)
+    assert_that(os.path.lexists(source)).is_false()
+    if kind == "folder":
+        assert_that(describe_tree(target)).is_equal_to(before)
+    elif kind == "link":
+        assert_that(os.readlink(target)).is_equal_to("elsewhere")
+    else:
+        assert_that(target.read_bytes()).is_equal_to(ORIGINAL)
+
+
+def test_interrupted_step_keeps_earlier_steps_away_from_what_it_left(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The rollback must not move a late save that the interrupted step names."""
+    a, b, target = tmp_path / "a", tmp_path / "b", tmp_path / "disk" / "c"
+    a.write_bytes(ORIGINAL)
+    target.parent.mkdir()
+    verify = MoveCopy.verify
+
+    def interrupt(
+        self: MoveCopy, source: Path, target: Path, *, renamed: bool = False
+    ) -> None:
+        if renamed:
+            info = source.stat()
+            source.write_bytes(EDIT)
+            os.utime(source, ns=(info.st_atime_ns, info.st_mtime_ns))
+            raise KeyboardInterrupt
+        verify(self, source, target, renamed=renamed)
+
+    monkeypatch.setattr(MoveCopy, "verify", interrupt)
+    steps = transaction.FileSystemTransaction(backup=False)
+    with pytest.raises(KeyboardInterrupt) as caught, steps:
+        steps.move(a, b)
+        split_devices(monkeypatch)
+        steps.move(b, target)
+    assert_that(steps.rollback_errors).is_not_empty()
+    notes = " ".join(getattr(caught.value, "__notes__", ()))
+    kept = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+    assert_that(kept.values()).contains(ORIGINAL, EDIT)
+    for path in kept:
+        assert_that(notes).contains(str(path))

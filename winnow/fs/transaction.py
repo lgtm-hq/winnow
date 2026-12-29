@@ -358,10 +358,13 @@ class FileSystemTransaction:
         """
         try:
             applied = operation()
-        except FileSystemRecoveryError as error:
-            self._steps.append(error)
-            for path in error.retained_paths:
-                self._ledger.set_aside.follow(path)
+        except (FileSystemRecoveryError, KeyboardInterrupt) as error:
+            # An interrupted step names what it left behind in its cause.
+            left = error.__cause__ if isinstance(error, KeyboardInterrupt) else error
+            if isinstance(left, FileSystemRecoveryError):
+                self._steps.append(left)
+                for path in left.retained_paths:
+                    self._ledger.set_aside.follow(path)
             raise
         self._logs.append(applied.log)
         self._steps.append(applied)

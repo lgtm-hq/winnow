@@ -115,8 +115,13 @@ def replace_backed(
         or not _exclusive_rename.exchange(staged, path)
     ):
         return take_backed(path, backup=backup, undo=undo, ledger=ledger, staged=staged)
-    if _matches(staged, backup, undo, ledger):
-        return staged
+    interrupted = None
+    try:
+        if _matches(staged, backup, undo, ledger):
+            return staged
+    except KeyboardInterrupt as stop:
+        # The caller takes the private name for the new entry: swap back first.
+        interrupted = stop
 
     try:
         if (
@@ -136,6 +141,8 @@ def replace_backed(
             retained_paths=(path, staged, backup),
             details={"error": str(error)},
         ) from error
+    if interrupted is not None:
+        raise interrupted
     raise BackupConflict(path, path, backup)
 
 

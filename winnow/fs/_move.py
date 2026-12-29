@@ -62,7 +62,7 @@ from winnow.fs._recovery import (
     discard_duplicate,
     restore_entry,
 )
-from winnow.fs._verify_move import Entry, MoveCopy, flush_directory
+from winnow.fs._verify_move import CAN_PIN, Entry, MoveCopy, flush_directory
 from winnow.fs.backup import create_backup
 from winnow.fs.backup_options import BackupOptions
 from winnow.fs.errors import BackupRequiredError
@@ -222,7 +222,8 @@ def apply_move(
         )
         if isinstance(error, KeyboardInterrupt):
             error.add_note(str(failure))
-            raise
+            # The transaction reads from the cause what has to stay where it is.
+            raise error from failure
         raise failure from error
 
     staging.verified = None  # Release the tree snapshots before the next step.
@@ -383,6 +384,19 @@ def _return_renamed_source(
         Whether the original no longer occupies the destination.
     """
     if not staging.destination_replaced:
+        if (
+            staging.temp_path is not None
+            and staging.moved is not None
+            and entry_identity(staging.temp_path) != staging.moved.identity
+        ):
+            # An interrupted exchange left the prior destination there.
+            report.add(
+                f"cannot tell what {staging.temp_path} holds",
+                source,
+                destination,
+                staging.temp_path,
+            )
+            return True
         if staging.temp_path is not None and restore_entry(
             staging.temp_path,
             source,
@@ -653,6 +667,7 @@ def _execute_replace(
                 file_path=source,
                 details={"error": str(error)},
             ) from error
+    if not staging.source_moved_to_temp:
         held = temporary_path(source)
         rename_to_free(source, held)
         staging.source_tombstone = held
@@ -858,7 +873,8 @@ def _stage_source_into_temp(
         )
         if vacant:
             _exclusive_rename.check_exclusive_rename_support(destination.parent)
-        original = Entry.capture(source, stack)
+        omitted = ledger.set_aside.leave_out
+        original = Entry.capture(source, stack, omitted) if CAN_PIN else None
         temp_path = temp_path or temporary_path(destination)
         staging.temp_path = temp_path
         try:
@@ -871,9 +887,13 @@ def _stage_source_into_temp(
             staging.temp_path = None
             raise
         staging.source_copied = True
-        staging.verified = MoveCopy(
-            original, Entry.capture(temp_path, stack), ledger.set_aside.leave_out
-        )
+        if original is None:
+            # Windows cannot rename a file that is held open: compare it once.
+            sync_path(temp_path)
+            if not same_content(temp_path, source, omitted=omitted):
+                raise OSError(f"copy of {source} differs at {temp_path}") from None
+            return
+        staging.verified = MoveCopy(original, Entry.capture(temp_path, stack), omitted)
         staging.verified.verify(source, temp_path)
 
 

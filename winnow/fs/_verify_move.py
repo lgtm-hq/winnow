@@ -16,6 +16,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from io import FileIO
 from pathlib import Path, PurePath
+from typing import Final
 
 from winnow.fs._compare import (
     Content,
@@ -28,10 +29,21 @@ from winnow.fs._compare import (
     take_snapshot,
 )
 
+CAN_PIN: Final = all(
+    hasattr(os, flag) for flag in ("O_NOFOLLOW", "O_DIRECTORY", "O_NONBLOCK")
+)
+"""Whether files can stay open across the renames, which Windows does not allow."""
+
 
 def flush_directory(path: Path) -> None:
-    """Only an unsupported directory fsync is optional, never a writeback error."""
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    """Only an unsupported directory fsync is optional, never a writeback error.
+
+    A folder that may be written to but not listed cannot be opened for it either.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except PermissionError:
+        return
     try:
         try:
             os.fsync(fd)
@@ -47,11 +59,26 @@ def flush_directory(path: Path) -> None:
         os.close(fd)
 
 
-def _tree(path: Path) -> Snapshot:
-    """Keep strict evidence for children. The root has its own version."""
+def _tree(path: Path, omitted: LeaveOut | None) -> Snapshot:
+    """Keep strict evidence for children. The root has its own version.
+
+    What earlier steps set aside in the folder is not copied, so it does not count.
+    """
     tree = take_snapshot(path, strict=True)
     if tree is None:
         raise OSError(f"cannot inspect folder {path}")
+    if omitted is not None:
+        aside = {
+            child
+            for child in tree
+            if child.name and omitted(str((path / child).parent), [child.name])
+        }
+        if aside:
+            tree = {
+                child: detail
+                for child, detail in tree.items()
+                if child not in aside and aside.isdisjoint(child.parents)
+            }
     for child, detail in tree.items():
         if detail.split()[0] not in {
             str(stat.S_IFREG),
@@ -72,17 +99,20 @@ class Entry:
     version: Version
     stream: FileIO | None = None
     tree: Snapshot | None = None
+    omitted: LeaveOut | None = None
 
     @classmethod
-    def capture(cls, path: Path, stack: ExitStack) -> Entry:
+    def capture(
+        cls, path: Path, stack: ExitStack, omitted: LeaveOut | None = None
+    ) -> Entry:
         """Pin the source before copying and the staged file before flushing."""
         version = file_version(path.lstat())
         kind = version[0][2]
         if kind == stat.S_IFDIR:
-            return cls(version, tree=_tree(path))
+            return cls(version, tree=_tree(path, omitted), omitted=omitted)
         if kind == stat.S_IFLNK:
             return cls(version)
-        if kind != stat.S_IFREG or not hasattr(os, "O_NOFOLLOW"):
+        if kind != stat.S_IFREG:
             raise OSError(f"cannot verify unsupported entry {path}")
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         stack.callback(os.close, fd)
@@ -109,7 +139,7 @@ class Entry:
             version[:-1] != self.version[:-1]
             or (not renamed and version != self.version)
             or (self.stream and file_version(os.fstat(self.stream.fileno())) != version)
-            or (self.tree is not None and _tree(path) != self.tree)
+            or (self.tree is not None and _tree(path, self.omitted) != self.tree)
         ):
             raise OSError(f"entry changed during move at {path}")
         return version
