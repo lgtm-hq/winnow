@@ -66,12 +66,27 @@ class CandidateHashes:
     square: SquareKey | None = None
 
 
-def _shrink_gray(image: Image.Image) -> Image.Image:
+def _shrink_gray(
+    image: Image.Image, full_size: tuple[int, int] | None = None
+) -> Image.Image:
     """Convert to greyscale if needed and downscale once to at most 256 px."""
     g = image if image.mode == "L" else image.convert("L")
     w, h = g.size
     if max(w, h) <= 256:
         return g
+    if full_size is not None and g.size != full_size:
+        # Keep BOX boundaries on the original grid. Expand one grey axis at
+        # a time so there is never another full-size frame.
+        width, height = full_size
+        scale = 256 / max(full_size)
+        sw, sh = max(1, round(width * scale)), max(1, round(height * scale))
+        # A partial last block represents only the remaining source pixels.
+        factor = (width + w - 1) // w
+        nearest = Image.Resampling.NEAREST
+        rows = g.resize((width, h), nearest, box=(0, 0, width / factor, h))
+        small = rows.resize((sw, h), Image.Resampling.BOX)
+        columns = small.resize((sw, height), nearest, box=(0, 0, sw, height / factor))
+        return columns.resize((sw, sh), Image.Resampling.BOX)
     s = 256 / max(w, h)
     return g.resize((max(1, round(w * s)), max(1, round(h * s))), Image.Resampling.BOX)
 

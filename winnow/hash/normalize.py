@@ -2,7 +2,8 @@
 
 A camera often stores rotated pixels and an EXIF Orientation tag that says how to
 display them. Two copies of one picture only compare equal when both are brought
-to the displayed orientation first.
+to the displayed orientation first. Comparison needs full colour detail to locate
+edits, while hashing can reduce before conversion because it samples a small grid.
 
 The preprocessing is versioned: :data:`HASH_PROFILE_ID` and
 :data:`HASH_PROFILE_VERSION` are its one definition. Raise the version whenever
@@ -22,12 +23,16 @@ from typing import Final
 from loguru import logger
 from PIL import ExifTags, Image, TiffImagePlugin
 
-from winnow._image_open import EXIF_READ_ERRORS
+from winnow._image_open import EXIF_READ_ERRORS, png_cicp
+from winnow.hash._colour import to_srgb
 
 HASH_PROFILE_ID: Final[str] = "orientation"
 """Name of the preprocessing applied before a perceptual hash."""
 
-HASH_PROFILE_VERSION: Final[int] = 1
+ORIENTATION_VERSION: Final[int] = 1
+"""Sample movement only, also used in exact-content digests."""
+
+HASH_PROFILE_VERSION: Final[int] = 2
 """Version of what :data:`HASH_PROFILE_ID` does to pixels."""
 
 _ORIENTATION_TAG: Final[int] = ExifTags.Base.Orientation.value
@@ -79,19 +84,24 @@ class NormalizedImage:
     """An image in its displayed orientation, and how it got there.
 
     Args:
-        image: Independent copy holding the displayed pixels in the source's mode.
-            It stays usable after the source is closed. It carries no EXIF or XMP,
-            so no orientation is left to apply a second time.
+        image: Displayed pixels in sRGB where supported. The public normalizer
+            makes an independent copy without EXIF or XMP.
         orientation: Orientation found on the decoded source. A decoder that
             rotates while loading leaves nothing to apply: Pillow's TIFF reader
             then reports ``absent`` and pillow-heif ``applied:1``.
+        colour_warning: Why colour management fell back to the original samples.
+        full_size: Displayed dimensions before reduction for hashing.
     """
 
     image: Image.Image
     orientation: OrientationStatus
+    colour_warning: str | None = None
+    full_size: tuple[int, int] | None = None
 
 
-def normalize_orientation(image: Image.Image) -> NormalizedImage:
+def normalize_orientation(
+    image: Image.Image, *, convert_colour: bool = True
+) -> NormalizedImage:
     """Return a copy of ``image`` in the orientation a viewer displays.
 
     The tag is read after the pixels are loaded, because some decoders (TIFF, and
@@ -99,8 +109,7 @@ def normalize_orientation(image: Image.Image) -> NormalizedImage:
     applied exactly once for every format. Only EXIF counts here: an orientation
     that is present in XMP alone is ignored. (Pillow's own TIFF reader applies one
     while loading.) An Orientation outside 1 to 8, or EXIF that cannot be read, is
-    logged as a warning and the pixels are kept as stored. Samples are only moved,
-    never resampled or converted.
+    logged as a warning. Perceptual comparisons use sRGB.
 
     The EXIF used is the one the image was opened with (``image.info``). A change made
     to ``image.getexif()`` in memory is not seen until the image is saved and opened
@@ -108,23 +117,81 @@ def normalize_orientation(image: Image.Image) -> NormalizedImage:
 
     Args:
         image: Pillow image, with its file still open if it is not loaded yet. The
-            image and its file are left unchanged.
+            decoder can populate metadata such as PNG cICP. Source samples
+            and file contents stay unchanged.
+        convert_colour: Disable only for the exact-content digest.
 
     Returns:
         The displayed image and the orientation status.
     """
+    return _normalize(image, convert_colour=convert_colour, independent=True)
+
+
+def display_pixels(image: Image.Image, *, for_hash: bool = False) -> NormalizedImage:
+    """Borrow already upright sRGB pixels for a read-only comparison."""
+    return _normalize(image, convert_colour=True, independent=False, for_hash=for_hash)
+
+
+def comparable_pixels(
+    first: Image.Image, second: Image.Image
+) -> tuple[NormalizedImage, NormalizedImage]:
+    """Bring two pictures to one colour space, which they may share already.
+
+    With the same profile the stored numbers can be compared as they are. That is
+    faster, and a new brightness stays the simple change it was: after a conversion
+    each channel would depend on all three.
+    """
+    keys = ("icc_profile", "nclx_profile")
+    shared = (
+        first.mode == second.mode == "RGB"
+        and png_cicp(first) == png_cicp(second)
+        and first.info.get("icc_profile") is not None
+        and all(first.info.get(key) == second.info.get(key) for key in keys)
+    )
+    one, two = (
+        _normalize(image, convert_colour=not shared, independent=False)
+        for image in (first, second)
+    )
+    return one, two
+
+
+def _normalize(
+    image: Image.Image,
+    *,
+    convert_colour: bool,
+    independent: bool,
+    for_hash: bool = False,
+) -> NormalizedImage:
+    """Share one orientation and colour decision across all perceptual paths."""
+    cicp = png_cicp(image) if convert_colour else None
     image.load()
-    orientation = _read_orientation(image)
+    orientation, exif = _read_orientation(image)
     transpose = (
         None
         if isinstance(orientation, OrientationStatus)
         else _DISPLAY_TRANSPOSE.get(orientation)
     )
-    upright = image.copy() if transpose is None else image.transpose(transpose)
-    for key in (*_EXIF_INFO_KEYS, *_XMP_INFO_KEYS):
-        upright.info.pop(key, None)
+    # Turn first so partial reduction blocks always fall on the same edges.
+    source = image if transpose is None else image.transpose(transpose)
+    upright, warning = (
+        to_srgb(source, exif, cicp, for_hash=for_hash)
+        if convert_colour
+        else (source, None)
+    )
+    if warning:
+        logger.warning(
+            "Unsupported colour profile in {}, treating as sRGB",
+            getattr(image, "filename", "") or "in-memory image",
+        )
+    if independent and upright is image:
+        upright = image.copy()
+    if upright is not image:
+        for key in (*_EXIF_INFO_KEYS, *_XMP_INFO_KEYS):
+            upright.info.pop(key, None)
     return NormalizedImage(
         image=upright,
+        colour_warning=warning,
+        full_size=source.size,
         orientation=(
             orientation
             if isinstance(orientation, OrientationStatus)
@@ -133,31 +200,32 @@ def normalize_orientation(image: Image.Image) -> NormalizedImage:
     )
 
 
-def _read_orientation(image: Image.Image) -> int | OrientationStatus:
+def _read_orientation(image: Image.Image) -> tuple[int | OrientationStatus, Image.Exif]:
     """Read the Orientation still to be applied to a loaded image.
 
     Args:
         image: Loaded Pillow image.
 
     Returns:
-        The orientation, 1 to 8, or the status saying why there is none.
+        Orientation or absence status, and EXIF for colour declarations.
     """
     source = getattr(image, "filename", "") or "in-memory image"
     try:
-        value = _pending_exif(image).get(_ORIENTATION_TAG)
+        exif = _pending_exif(image)
+        value = exif.get(_ORIENTATION_TAG)
     except EXIF_READ_ERRORS as error:
         logger.warning("unreadable EXIF in {}, not rotating: {}", source, error)
-        return OrientationStatus.INVALID
+        return OrientationStatus.INVALID, Image.Exif()
     if value is None:
-        return OrientationStatus.ABSENT
+        return OrientationStatus.ABSENT, exif
     if isinstance(value, int) and value in _APPLIED:
-        return value
+        return value, exif
     logger.warning(
         "invalid EXIF Orientation {} in {}, not rotating",
         reprlib.repr(value),
         source,
     )
-    return OrientationStatus.INVALID
+    return OrientationStatus.INVALID, exif
 
 
 def _pending_exif(image: Image.Image) -> Image.Exif:

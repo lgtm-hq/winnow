@@ -705,7 +705,9 @@ def hash_candidate_files(
         cache.set_many(
             entry
             for job, (key, outcome) in zip(misses, fresh, strict=True)
+            # A digest-only hit would silently lose the fallback warning.
             if isinstance(outcome, HashedMedia)
+            and not outcome.perceptual_hash.colour_warning
             for entry in (
                 CacheEntry(key=key, digest=outcome.perceptual_hash.serialize()),
                 *(

@@ -275,11 +275,11 @@ def test_complete_old_tiles_once(
     calls: list[tuple[int, int]] = []
     original = ImageHasher._hash_gray
 
-    def counted(self: ImageHasher, image: Image.Image) -> Any:
+    def counted(self: ImageHasher, image: Image.Image, *rest: str | None) -> Any:
         if retry and not calls:
             newer.save(path)
         calls.append(image.size)
-        return original(self, image)
+        return original(self, image, *rest)
 
     monkeypatch.setattr(ImageHasher, "_hash_gray", counted)
     with HashCache(tmp_path / "cache.db") as cache:

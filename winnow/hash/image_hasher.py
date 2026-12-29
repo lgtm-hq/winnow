@@ -16,7 +16,7 @@ Images are hashed in their displayed orientation; see
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Self
@@ -40,7 +40,7 @@ from winnow.hash.normalize import (
     HASH_PROFILE_ID,
     HASH_PROFILE_VERSION,
     ORIENTATION_TRANSFORMS,
-    normalize_orientation,
+    display_pixels,
 )
 from winnow.models.enums import HashAlgorithm
 
@@ -156,11 +156,13 @@ class PerceptualHash:
         hash_size: Edge length used when hashing; the hash holds
             ``hash_size ** 2`` bits.
         digest: Hexadecimal string encoding the hash bits.
+        colour_warning: Colour fallback used for this read, outside the digest.
     """
 
     algorithm: HashAlgorithm
     hash_size: int
     digest: str
+    colour_warning: str | None = field(default=None, compare=False)
 
     def distance(self, other: PerceptualHash) -> int:
         """Return the Hamming distance to another compatible hash.
@@ -297,7 +299,7 @@ class ImageHasher:
         """Identity string for the hash cache.
 
         Combines the algorithm name, edge length and hash profile, for example
-        ``"phash:8:orientation-v1"``, so hashes of different sizes or made with
+        ``"phash:8:orientation-v2"``, so hashes of different sizes or made with
         different preprocessing never share a cache key. The string is opaque:
         compare it whole, never split it.
 
@@ -350,8 +352,8 @@ class ImageHasher:
             )
         hash_function = _HASH_FUNCTIONS[self.algorithm]
         try:
-            displayed = normalize_orientation(image).image
-            computed = hash_function(displayed, hash_size=self.hash_size)
+            displayed = display_pixels(image, for_hash=True)
+            computed = hash_function(displayed.image, hash_size=self.hash_size)
         except (ValueError, TypeError, OSError) as error:
             raise HashError(
                 "failed to compute perceptual hash",
@@ -365,6 +367,7 @@ class ImageHasher:
             algorithm=self.algorithm,
             hash_size=self.hash_size,
             digest=str(computed),
+            colour_warning=displayed.colour_warning,
         )
 
     def orientation_cache_algorithm(self, orientation: int) -> str:
@@ -392,23 +395,25 @@ class ImageHasher:
         """Only the 64-bit pHash profile has a measured square limit."""
         return self.algorithm == HashAlgorithm.PHASH and self.hash_size == 8
 
-    def _square_key(self, gray: Image.Image) -> SquareKey:
-        """Crop at full size and go straight to pHash's own sampling grid."""
-        square = SquareKey(gray.size)
-        if (box := square.box) is None:
+    def _square_key(self, gray: Image.Image, size: tuple[int, int] | None) -> SquareKey:
+        """Keep original coordinates even when sampling a reduced image."""
+        square = SquareKey(size or gray.size)
+        if square.box is None:
             return square
+        box = SquareKey(gray.size).box or (0, 0, *gray.size)
         # As in _turned, avoid ImageHash copying the full crop to convert to L.
         side = self.hash_size * _PHASH_FACTOR
         sample = gray.crop(box).resize((side, side), Image.Resampling.LANCZOS)
-        return SquareKey(gray.size, self._hash_gray(sample))
+        return SquareKey(square.size, self._hash_gray(sample))
 
     def hash_file_square(self, path: Path) -> SquareKey:
         """Complete a v1 cache hit with only the missing square information."""
         try:
             with open_image_file(path, load=True) as image:
-                displayed = normalize_orientation(image).image
-                gray = displayed if displayed.mode == "L" else displayed.convert("L")
-                return self._square_key(gray)
+                displayed = display_pixels(image, for_hash=True)
+                disp = displayed.image
+                gray = disp if disp.mode == "L" else disp.convert("L")
+                return self._square_key(gray, displayed.full_size)
         except (OSError, ValueError, ImageReadError) as err:
             raise HashError(
                 "read failed", operation="hash_keys", file_path=path
@@ -426,16 +431,25 @@ class ImageHasher:
         if not isinstance(image, Image.Image):
             raise HashError("image must be a PIL.Image.Image", operation="hash_keys")
         try:
-            disp = normalize_orientation(image).image
+            displayed = display_pixels(image, for_hash=True)
+            disp = displayed.image
             gray = disp if disp.mode == "L" else disp.convert("L")
             if include_orientations:
-                turned = {o: self._hash_gray(img) for o, img in self._turned(gray)}
+                turned = {
+                    o: self._hash_gray(img, displayed.colour_warning)
+                    for o, img in self._turned(gray)
+                }
                 upright = turned[1]
                 orientations = tuple((o, turned[o]) for o in ORIENTATION_TRANSFORMS)
             else:
-                upright, orientations = self._hash_gray(gray), ()
+                upright, orientations = (
+                    self._hash_gray(gray, displayed.colour_warning),
+                    (),
+                )
             small = (
-                _shrink_gray(gray) if include_content_region or include_tiles else gray
+                _shrink_gray(gray, displayed.full_size)
+                if include_content_region or include_tiles
+                else gray
             )
             region = (
                 extract_content_region_hash(small, self._hash_gray)
@@ -444,7 +458,7 @@ class ImageHasher:
             )
             tiles = extract_tile_hashes(small, self._hash_gray) if include_tiles else ()
             square = (
-                self._square_key(gray)
+                self._square_key(gray, displayed.full_size)
                 if include_tiles and self.includes_square
                 else None
             )
@@ -487,11 +501,12 @@ class ImageHasher:
                 operation="hash_orientations",
             )
         try:
-            displayed = normalize_orientation(image).image
+            displayed = display_pixels(image, for_hash=True)
             # Grayscale conversion is per-pixel and commutes with transpose.
-            gray = displayed if displayed.mode == "L" else displayed.convert("L")
+            disp = displayed.image
+            gray = disp if disp.mode == "L" else disp.convert("L")
             return {
-                orientation: self._hash_gray(turned)
+                orientation: self._hash_gray(turned, displayed.colour_warning)
                 for orientation, turned in self._turned(gray)
             }
         except (ValueError, TypeError, OSError) as error:
@@ -500,10 +515,12 @@ class ImageHasher:
                 operation="hash_orientations",
             ) from error
 
-    def _hash_gray(self, gray: Image.Image) -> PerceptualHash:
+    def _hash_gray(
+        self, gray: Image.Image, warning: str | None = None
+    ) -> PerceptualHash:
         """Hash a greyscale picture as it is, without looking at its orientation."""
         digest = _HASH_FUNCTIONS[self.algorithm](gray, hash_size=self.hash_size)
-        return PerceptualHash(self.algorithm, self.hash_size, str(digest))
+        return PerceptualHash(self.algorithm, self.hash_size, str(digest), warning)
 
     def _turned(self, gray: Image.Image) -> Iterator[tuple[int, Image.Image]]:
         """Give a greyscale image in each of the eight orientations.

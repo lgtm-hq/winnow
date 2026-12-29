@@ -9,6 +9,7 @@ from PIL import Image
 
 from winnow.dedup.measure import measure_picture_pair
 from winnow.dedup.tiers import TIER_RULE_ID, TIER_RULE_VERSION, judge_picture
+from winnow.hash.normalize import comparable_pixels
 from winnow.models.relations import (
     ComparisonMethod,
     ComparisonProfile,
@@ -28,9 +29,9 @@ from winnow.models.relations import (
 # resizes was family-1/upscaled-2x-stripped.
 DEFAULT_COMPARISON_PROFILE: Final = ComparisonProfile(
     id="strictest",
-    version=2,
+    version=3,
     hash_profile_id="orientation",
-    hash_profile_version=1,
+    hash_profile_version=2,
     min_coverage=0.9520833333333334,
     max_changed_area=0.0,
     min_structure=(0.0 + 0.9306819438934326) / 2,
@@ -126,7 +127,7 @@ def verify_image_pair(
     strip cut off or added pass. Ask ``PairEvidence.unchanged`` for that. It covers
     what was given here, one frame in plain numbers. The caller has to compare the
     other frames of an animation or a document (a normalized picture no longer says
-    that it has more), and to convert both pictures to one colour space.
+    that it has more), while this function handles orientation and colour.
 
     Args:
         first: Decoded picture in its displayed orientation.
@@ -152,6 +153,7 @@ def verify_image_pair(
         snapshots_first, snapshots_second = snapshots_second, snapshots_first
         first, second = second, first
 
+    warnings: tuple[str, ...] = ()
     measured = None
     if snapshots_first.unchanged() and snapshots_second.unchanged():
         if max(getattr(image, "n_frames", 1) for image in (first, second)) > 1:
@@ -161,7 +163,13 @@ def verify_image_pair(
                 reason=RelationReason.UNSUPPORTED,
             )
         else:
-            measured, outcome = _judge(first, second, profile)
+            left, right = comparable_pixels(first, second)
+            warnings = tuple(
+                f"{side}_{value.colour_warning}"
+                for side, value in (("a", left), ("b", right))
+                if value.colour_warning
+            )
+            measured, outcome = _judge(left.image, right.image, profile)
     else:
         changed = any(
             side.after is not None and not side.unchanged()
@@ -181,6 +189,7 @@ def verify_image_pair(
         snapshots_a=snapshots_first,
         snapshots_b=snapshots_second,
         measurements=measured,
+        warnings=warnings,
         bounds=profile.bounds(),
         profile_id=profile.id,
         profile_version=profile.version,
