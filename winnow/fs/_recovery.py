@@ -72,7 +72,6 @@ from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import BinaryIO
-from uuid import uuid4
 
 from winnow.fs._compare import (
     Folder,
@@ -86,7 +85,7 @@ from winnow.fs._compare import (
     take_snapshot,
 )
 from winnow.fs._ledger import RecoveryLedger
-from winnow.fs._path_ops import missing_directories, remove_path
+from winnow.fs._path_ops import missing_directories, private_name, remove_path
 from winnow.fs.errors import FileSystemRecoveryError
 
 EntryCheck = Callable[[Path], bool]
@@ -398,7 +397,7 @@ def _at_private_name(path: Path, make: Callable[[Path], object]) -> Path:
         Private path of the entry.
     """
     while True:
-        name = path.parent / f".{path.name}.{uuid4().hex}{_RECOVERY_SUFFIX}"
+        name = private_name(path, _RECOVERY_SUFFIX)
         try:
             make(name)
         except FileExistsError:

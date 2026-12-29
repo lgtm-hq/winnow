@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import errno
 import os
-import shutil
 import unicodedata
 from collections.abc import Callable
 from itertools import count
@@ -159,7 +158,6 @@ def before_mutation(
         (os, "link"),
         (_exclusive_rename, "rename_exclusive"),
         (_path_ops, "remove_tree"),
-        (_path_ops, "_copy_file_exclusive"),
-        (shutil, "copy2"),
+        (_path_ops, "_copy_file"),
     ):
         monkeypatch.setattr(owner, name, hook(getattr(owner, name)))

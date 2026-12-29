@@ -34,7 +34,7 @@ from winnow.fs._operation import (
     validate_source,
 )
 from winnow.fs._path_ops import (
-    TemporarySlot,
+    NameTakenError,
     path_exists,
     sync_directory,
     sync_path,
@@ -87,7 +87,6 @@ def apply_copy(
     given, destination = destination, locate_entry(destination)
     target_vacant = not path_exists(destination)
     temp_path = temporary_path(destination)
-    temp_slot = TemporarySlot(temp_path)
     destination_tombstone: Path | None = None
     destination_renamed = False
     stand_in: StandIn | None = None
@@ -97,8 +96,7 @@ def apply_copy(
     try:
         if target_vacant:
             _exclusive_rename.check_exclusive_rename_support(destination.parent)
-        with temp_slot.track():
-            _stage_source_copy(source=source, temp_path=temp_path, ledger=ledger)
+        _stage_source_copy(source=source, temp_path=temp_path, ledger=ledger)
         original = locate_entry(source)
         if not target_vacant and path_exists(destination):
             replaced = entry_identity(destination)
@@ -124,7 +122,7 @@ def apply_copy(
         failure = _copy_failure(
             source=source,
             destination=destination,
-            temp_path=temp_path if temp_slot.is_owned() else None,
+            temp_path=None if isinstance(error, NameTakenError) else temp_path,
             destination_tombstone=destination_tombstone,
             destination_renamed=destination_renamed,
             backups=backups,
@@ -317,16 +315,15 @@ def stage_destination_for_replace(destination: Path) -> tuple[Path, bool]:
     if destination.is_dir() and not destination.is_symlink():
         destination.replace(tombstone)
         return tombstone, True
-    slot = TemporarySlot(tombstone)
     try:
-        with slot.track():
-            _txn.copy_path(source=destination, destination=tombstone)
+        _txn.copy_path(source=destination, destination=tombstone)
+    except NameTakenError:
+        raise
     except (OSError, shutil.Error) as error:
-        if slot.is_owned():
-            try:
-                _txn._cleanup_path(tombstone)
-            except (OSError, shutil.Error) as cleanup_error:
-                error.add_note(f"cleanup failed: {cleanup_error}")
+        try:
+            _txn._cleanup_path(tombstone)
+        except (OSError, shutil.Error) as cleanup_error:
+            error.add_note(f"cleanup failed: {cleanup_error}")
         raise
     return tombstone, False
 

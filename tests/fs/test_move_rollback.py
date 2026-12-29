@@ -8,7 +8,6 @@ import shutil
 from collections.abc import Callable
 from itertools import count
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -492,8 +491,8 @@ def test_occupied_recovery_name_is_not_overwritten(
     names = iter(["taken", "free"])
     monkeypatch.setattr(
         recovery_module,
-        "uuid4",
-        lambda: SimpleNamespace(hex=next(names)),
+        "private_name",
+        lambda path, end: path.with_name(f".{path.name}.{next(names)}{end}"),
     )
 
     transaction, log = _roll_back_move(

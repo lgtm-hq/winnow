@@ -13,68 +13,35 @@ import os
 import shutil
 import stat
 from collections.abc import Iterator
-from contextvars import ContextVar
-from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
-from winnow.fs._compare import Identity, LeaveOut, entry_identity
+from winnow.fs._compare import LeaveOut
 from winnow.fs._tree_removal import remove_tree
 
-_ACTIVE_SLOT: ContextVar[TemporarySlot | None] = ContextVar(
-    "_ACTIVE_SLOT", default=None
-)
+_LONGEST_NAME = 255
 
 
-@dataclass(slots=True)
-class TemporarySlot:
-    """Tracks whether this step exclusively created a temporary path."""
-
-    path: Path
-    state: str = "uncreated"
-    identity: Identity | None = None
-
-    @contextlib.contextmanager
-    def track(self) -> Iterator[None]:
-        """Activate ownership tracking while copying into ``path``."""
-        self.state, token = "unknown", _ACTIVE_SLOT.set(self)
-        try:
-            yield
-        except FileExistsError:
-            self.state = "uncreated" if self.state == "unknown" else self.state
-            raise
-        finally:
-            _ACTIVE_SLOT.reset(token)
-
-    def is_owned(self) -> bool:
-        """Return whether ``path`` belongs to this step and may be removed."""
-        if self.state == "created":
-            return self.identity is None or entry_identity(self.path) == self.identity
-        return self.state == "unknown"
+class NameTakenError(FileExistsError):
+    """Raised when something that is not ours sits on the name for a new copy."""
 
 
-def _mark_created(path: Path, identity: Identity | None) -> None:
-    """Record exclusive creation on the active slot when ``path`` matches."""
-    if (slot := _ACTIVE_SLOT.get()) is not None and slot.path == path:
-        slot.state, slot.identity = "created", identity
-
-
-def _copy_file_exclusive(source: Path | str, destination: Path | str) -> None:
-    """Copy one regular file exclusively without following or overwriting."""
-    nf = getattr(os, "O_NOFOLLOW", 0)
-    src_fd = os.open(source, os.O_RDONLY | nf)
+@contextlib.contextmanager
+def _claim(path: Path) -> Iterator[None]:
+    """Tell a name that was taken apart from every later failure of the copy."""
     try:
-        dst_fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nf, 0o600)
-    except BaseException:
-        os.close(src_fd)
-        raise
-    with os.fdopen(src_fd, "rb") as sf, os.fdopen(dst_fd, "wb") as df:
-        st = os.fstat(dst_fd)
-        _mark_created(
-            Path(destination), (st.st_dev, st.st_ino, stat.S_IFMT(st.st_mode))
-        )
-        shutil.copyfileobj(sf, df)
-    shutil.copystat(source, destination, follow_symlinks=False)
+        yield
+    except FileExistsError as error:
+        raise NameTakenError(error.errno, error.strerror, os.fspath(path)) from error
+
+
+def _copy_file(source: Path, destination: Path) -> None:
+    """Copy one file to a new name with the system's fast copy."""
+    os.lstat(source)  # A source that is gone leaves no empty file behind.
+    with _claim(destination):
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        os.close(os.open(destination, flags, stat.S_IRUSR | stat.S_IWUSR))
+    shutil.copy2(source, destination, follow_symlinks=False)
 
 
 def copy_path(
@@ -83,33 +50,56 @@ def copy_path(
     destination: Path,
     leave_out: LeaveOut | None = None,
 ) -> None:
-    """Copy a file, directory, or symlink exclusively, preserving metadata."""
-    slot = _ACTIVE_SLOT.get()
-    if slot is not None and slot.path == destination and slot.state == "unknown":
-        slot.state = "uncreated"
+    """Copy a file, directory, or symlink to a new name, preserving metadata.
+
+    Mode and timestamps are preserved via ``copy2``/``copytree``; file
+    ownership is not.
+
+    Args:
+        source: Entry to copy.
+        destination: Path of the copy. It is created here and never replaced.
+        leave_out: Picks the entries beneath a directory that are not copied.
+
+    Raises:
+        NameTakenError: When ``destination`` exists. Whatever is there is not ours.
+            After any other error, what is left there is.
+    """
     if source.is_symlink():
-        os.symlink(os.readlink(source), destination)
-        _mark_created(destination, entry_identity(destination))
+        with _claim(destination):
+            os.symlink(os.readlink(source), destination)
         shutil.copystat(source, destination, follow_symlinks=False)
         return
     if source.is_dir():
-        os.mkdir(destination, 0o700)
-        _mark_created(destination, entry_identity(destination))
+        with _claim(destination):
+            os.mkdir(destination, stat.S_IRWXU)
+        # Not exclusive below: macOS may add "._" files of its own on exFAT.
         shutil.copytree(
-            source,
-            destination,
-            symlinks=True,
-            ignore=leave_out,
-            copy_function=_copy_file_exclusive,
-            dirs_exist_ok=True,
+            source, destination, symlinks=True, ignore=leave_out, dirs_exist_ok=True
         )
         return
-    _copy_file_exclusive(source, destination)
+    _copy_file(source, destination)
+
+
+def private_name(path: Path, suffix: str) -> Path:
+    """Return a unique hidden name of ours beside a path, cut to a legal length.
+
+    Args:
+        path: Path the name should sit beside and resemble.
+        suffix: Ending that tells what the name is for.
+
+    Returns:
+        Hidden sibling path.
+    """
+    ending = f".{uuid4().hex}{suffix}"
+    room = _LONGEST_NAME - 1 - len(ending)
+    start = os.fsencode(path.name)[:room].decode(errors="ignore")
+    return path.parent / f".{start}{ending}"
 
 
 def path_exists(path: Path) -> bool:
     """Return whether a path exists, including broken symlinks."""
-    return path.exists() or path.is_symlink()
+    # One look: a link that arrives between two would be missed by both.
+    return os.path.lexists(path)
 
 
 def missing_directories(path: Path) -> list[Path]:
@@ -179,7 +169,7 @@ def temporary_path(path: Path) -> Path:
         Hidden sibling path that does not already exist.
     """
     while True:
-        candidate = path.parent / f".{path.name}.{uuid4().hex}.tmp"
+        candidate = private_name(path, ".tmp")
         if not path_exists(candidate):
             return candidate
 

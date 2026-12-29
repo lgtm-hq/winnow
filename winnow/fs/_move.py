@@ -13,6 +13,7 @@ import contextlib
 import errno
 import os
 import shutil
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -45,7 +46,7 @@ from winnow.fs._operation import (
     validate_source,
 )
 from winnow.fs._path_ops import (
-    TemporarySlot,
+    NameTakenError,
     path_exists,
     sync_directory,
     sync_path,
@@ -92,7 +93,6 @@ class _MoveStaging:
     source_folder: Folder
     destination_folder: Folder
     temp_path: Path | None = None
-    temp_slot: TemporarySlot | None = None
     backups: list[Path] = field(default_factory=list)
     backup_directories: list[Path] = field(default_factory=list)
     destination_tombstone: Path | None = None
@@ -273,15 +273,10 @@ def _restore_prior_state(
         check: Whether to verify folders and set-aside entries before changing
             anything.
     """
-    owned_temp = (
-        staging.temp_path
-        if staging.temp_slot is None or staging.temp_slot.is_owned()
-        else None
-    )
     report.watch(
         source if staging.source_touched else None,
         destination,
-        owned_temp,
+        staging.temp_path,
         staging.source_tombstone,
         staging.destination_tombstone,
         *staging.backups,
@@ -512,9 +507,7 @@ def _discard_staged_copy(
         report: Report that receives any conflict.
     """
     copy = staging.temp_path
-    if copy is None or (staging.temp_slot and not staging.temp_slot.is_owned()):
-        return
-    if not entry_present(copy):
+    if copy is None or not entry_present(copy):
         return
     if staging.source_copied or not os.path.lexists(original):
         if discard_duplicate(copy, of=original, report=report):
@@ -685,6 +678,18 @@ def _stage_existing_destination(
     staging.stand_in = replaced, entry_identity(tombstone)
 
 
+def _is_other_spelling(source: Path, destination: Path) -> bool:
+    """Return whether both names are the only name of one entry.
+
+    Linux calls the target taken when only upper and lower case change, and macOS
+    when only the Unicode form does. Nothing else can be there then, so an
+    ordinary rename is safe, also where no exclusive one exists.
+    """
+    status = source.lstat()
+    only_name = stat.S_ISDIR(status.st_mode) or status.st_nlink < 2
+    return only_name and same_entry(source, destination)
+
+
 def _stage_source_into_temp(
     *,
     source: Path,
@@ -710,7 +715,12 @@ def _stage_source_into_temp(
     try:
         if vacant:
             staging.moved = record_entry(source, folder=staging.destination_folder)
-            _exclusive_rename.rename_exclusive(source, destination)
+            try:
+                _exclusive_rename.rename_exclusive(source, destination)
+            except (FileExistsError, _exclusive_rename.ExclusiveRenameUnsupportedError):
+                if not _is_other_spelling(source, destination):
+                    raise
+                source.replace(destination)
             staging.source_moved_to_temp = True
             staging.destination_replaced = True
             staging.moved = staging.moved.published_at(destination)
@@ -733,13 +743,15 @@ def _stage_source_into_temp(
             _exclusive_rename.check_exclusive_rename_support(destination.parent)
         temp_path = staging.temp_path or temporary_path(destination)
         staging.temp_path = temp_path
-        staging.temp_slot = TemporarySlot(temp_path)
-        with staging.temp_slot.track():
+        try:
             _txn.copy_path(
                 source=source,
                 destination=temp_path,
                 leave_out=ledger.set_aside.leave_out,
             )
+        except NameTakenError:
+            staging.temp_path = None
+            raise
         staging.source_copied = True
         sync_path(temp_path)
 

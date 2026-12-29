@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import os
+import shutil
 import stat
 import sys
 from pathlib import Path
@@ -258,3 +259,88 @@ def test_copy_keeps_mode_times_and_platform_metadata(
         assert_that(status.st_flags & stat.UF_HIDDEN).is_not_zero()
     elif sys.platform.startswith("linux"):
         assert_that(os.getxattr(copied, "user.note")).is_equal_to(b"kept")
+
+
+@pytest.mark.parametrize("inside_folder", [False, True])
+def test_copy_refuses_a_pipe_instead_of_waiting(
+    tmp_path: Path, inside_folder: bool
+) -> None:
+    """A named pipe has no end to read, so it is refused and nothing is left."""
+    folder = tmp_path / "album"
+    folder.mkdir()
+    os.mkfifo(folder / "pipe")
+    source = folder if inside_folder else folder / "pipe"
+    with pytest.raises(FileSystemOperationError, match="named pipe"):
+        atomic_copy(source, tmp_path / "copy", backup=False)
+    assert_that(os.listdir(tmp_path)).is_equal_to(["album"])
+
+
+def test_move_refuses_a_name_that_c_would_cut_short(tmp_path: Path) -> None:
+    """A zero byte in the target name never moves the file to the shorter name."""
+    source = tmp_path / "a.jpg"
+    source.write_bytes(b"A")
+    with pytest.raises(ValueError, match="null"):
+        rename_exclusive(source, tmp_path / "b\0.jpg")
+    assert_that(os.listdir(tmp_path)).is_equal_to(["a.jpg"])
+
+
+@pytest.mark.parametrize("op", ["copy", "exdev_move"])
+def test_failed_copy_is_removed_although_its_number_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, op: str
+) -> None:
+    """On exFAT a file gets another inode number once it holds data."""
+    src, dest = _pair(tmp_path)
+    src.write_bytes(b"INCOMING")
+    before = describe_tree(tmp_path)
+    if op == "exdev_move":
+        split_devices(monkeypatch)
+
+    def half_copy(source: Path, destination: Path, **_: object) -> None:
+        """Put another file in place of the empty one, then fail."""
+        twin = destination.with_suffix(".twin")
+        twin.write_bytes(b"INCO")
+        os.replace(twin, destination)
+        raise OSError(errno.EIO, "disk error")
+
+    monkeypatch.setattr(shutil, "copy2", half_copy)
+    with pytest.raises(FileSystemOperationError, match="disk error"):
+        (atomic_copy if op == "copy" else atomic_move)(src, dest, backup=False)
+    assert_that(describe_tree(tmp_path)).is_equal_to(before)
+
+
+@pytest.mark.parametrize("answer", [FileExistsError, ExclusiveRenameUnsupportedError])
+@pytest.mark.parametrize("kind", ["file", "dir"])
+def test_other_spelling_works_where_the_exclusive_rename_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, answer: type[OSError]
+) -> None:
+    """Linux calls "Alpha" taken by "alpha", and exFAT on macOS cannot tell."""
+    src, dest = tmp_path / "alpha", tmp_path / "Alpha"
+    _make(src, kind, b"CASE")
+    if not os.path.lexists(dest):
+        pytest.skip("this folder tells upper and lower case apart")
+
+    def refuse(source: Path, destination: Path) -> None:
+        """Answer as that system does."""
+        raise answer(errno.EEXIST, "refused", str(destination))
+
+    monkeypatch.setattr(_exclusive_rename, "rename_exclusive", refuse)
+    atomic_move(src, dest, backup=False)
+    assert_that(os.listdir(tmp_path)).is_equal_to(["Alpha"])
+
+
+@pytest.mark.parametrize("name", ["n" * 240 + ".jpg", "\u00e9" * 120 + ".jpg"])
+def test_a_very_long_name_can_be_moved_copied_and_put_back(
+    tmp_path: Path, name: str
+) -> None:
+    """Our private names are cut to a legal length."""
+    source = tmp_path / "a.jpg"
+    source.write_bytes(b"A")
+    before = describe_tree(tmp_path)
+    transaction = FileSystemTransaction(backup=False)
+    with pytest.raises(RuntimeError, match="abort"):
+        with transaction as txn:
+            txn.copy(source, tmp_path / f"c{name}")
+            txn.move(source, tmp_path / name)
+            raise RuntimeError("abort")
+    assert_that(transaction.rollback_errors).is_empty()
+    assert_that(describe_tree(tmp_path)).is_equal_to(before)

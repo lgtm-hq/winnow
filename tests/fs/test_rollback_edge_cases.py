@@ -7,7 +7,6 @@ import os
 import shutil
 from collections.abc import Callable
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, BinaryIO
 
 import pytest
@@ -452,8 +451,8 @@ def test_late_bytes_skip_a_private_name_in_use(
         _write_late(monkeypatch, lambda path: path == contested)
         monkeypatch.setattr(
             recovery_module,
-            "uuid4",
-            lambda: SimpleNamespace(hex=next(names)),
+            "private_name",
+            lambda path, end: path.with_name(f".{path.name}.{next(names)}{end}"),
         )
 
     transaction = abort_after(steps)
