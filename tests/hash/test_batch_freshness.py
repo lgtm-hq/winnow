@@ -451,3 +451,49 @@ def test_failed_refresh_keeps_the_stored_hash(gradient: MediaFile) -> None:
 
     assert_that(result.failures).is_length(1)
     assert_that(stored).is_equal_to(f"dhash:8:{_RISING}")
+
+
+@pytest.mark.parametrize("during", [False, True])
+def test_batch_refuses_pipe(
+    gradient: MediaFile, during: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pipe supplied directly or substituted after keying never reaches a reader."""
+
+    def substitute(keys: object = None) -> dict[CacheKey, str]:
+        gradient.path.unlink()
+        os.mkfifo(gradient.path)
+        return {}
+
+    def guard(self: ImageHasher, path: Path) -> PerceptualHash:
+        raise AssertionError("would block waiting for a writer")
+
+    monkeypatch.setattr(ImageHasher, "hash_file", guard)
+    with HashCache(db_path=":memory:") as cache:
+        if during:
+            monkeypatch.setattr(cache, "get_many", substitute)
+        else:
+            substitute()
+        result = hash_media_files(
+            [gradient], hashers={MediaType.IMAGE: _DHASH}, cache=cache
+        )
+    assert_that([f.path for f in result.failures]).is_equal_to([gradient.path])
+
+
+def test_batch_reports_an_error_of_the_system(
+    gradient: MediaFile, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One file that cannot be read does not stop the others."""
+    path = gradient.path.with_name("other.png")
+    path.write_bytes(gradient.path.read_bytes())
+    other = gradient.model_copy(update={"path": path})
+    original = ImageHasher.hash_file
+
+    def fail(self: ImageHasher, path: Path) -> PerceptualHash:
+        if path.name == gradient.path.name:
+            raise OSError("disk trouble")
+        return original(self, path)
+
+    monkeypatch.setattr(ImageHasher, "hash_file", fail)
+    result = hash_media_files([gradient, other], hashers={MediaType.IMAGE: _DHASH})
+    assert_that(str(result.failures[0].error)).contains("disk trouble")
+    assert_that([item.media.path for item in result.hashed]).is_equal_to([path])

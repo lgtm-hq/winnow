@@ -9,8 +9,8 @@ never changed.
 
 :func:`read_exif` reads the EXIF of an opened image and survives damage to it.
 
-This module imports nothing else from winnow but its exceptions, so any package
-can use it.
+This module imports nothing else from winnow but its exceptions and the plain file
+opener, so any package can use it.
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ from typing import Final
 from loguru import logger
 from PIL import Image, ImageFile, PngImagePlugin, TiffImagePlugin, TiffTags
 
+from winnow._regular_file import open_regular
 from winnow.exceptions import WinnowError
 
 
@@ -178,10 +179,15 @@ def open_image_file(
     register_heif_decoder()
     with ExitStack() as stack:
         try:
-            image = stack.enter_context(Image.open(path))
             if load:
+                # A pipe can replace a file even after the batch looked at it.
+                stream = stack.enter_context(open_regular(path))
+                image = stack.enter_context(Image.open(stream))
+                image.filename = str(path)
                 keep_metadata(image)
                 image.load()
+            else:
+                image = stack.enter_context(Image.open(path))
         except (OSError, ValueError, MemoryError):
             raise
         except Exception as error:

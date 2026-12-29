@@ -288,6 +288,11 @@ def _hash_job(job: _Job[_Media]) -> tuple[CacheKey, HashedMedia[_Media] | HashFa
             if attempt:
                 key = CacheKey.from_file(path, job.hasher.cache_algorithm)
                 job = replace(job, previous=None)
+            # A queued path may now name a pipe. Check again on each retry.
+            if not key.path.is_file():
+                raise HashError(
+                    "not a regular file", operation=_OPERATION, file_path=path
+                )
             perceptual_hash, orientation_hashes, content_hash, tile_hashes, square = (
                 _compute_digests(job, key.path, path)
             )
@@ -319,6 +324,9 @@ def _hash_job(job: _Job[_Media]) -> tuple[CacheKey, HashedMedia[_Media] | HashFa
                     square=square,
                 )
             logger.debug("{} changed while it was hashed: {}", path, changes)
+    except OSError as exc:
+        error = HashError(str(exc), operation=_OPERATION, file_path=path)
+        return key, HashFailure(path=path, error=error)
     except (HashError, CacheError) as exc:
         return key, HashFailure(path=path, error=exc)
     error = HashError(
