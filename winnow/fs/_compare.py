@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import hashlib
 import os
 import stat
 import struct
@@ -126,7 +127,52 @@ def entry_identity(path: Path) -> Identity | None:
         info = path.lstat()
     except OSError:
         return None
+    return _identity(info)
+
+
+def _identity(info: os.stat_result) -> Identity:
+    """Identify either a name or an open descriptor."""
     return info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode)
+
+
+Version = tuple[Identity, int, int, int]
+
+
+def file_version(info: os.stat_result) -> Version:
+    """Compare names and handles within one operation only."""
+    return _identity(info), info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@dataclass(frozen=True, slots=True)
+class FileEvidence:
+    """Regular file content. Symlinks instead record the raw link text."""
+
+    size: int
+    sha256: str
+
+
+Content = FileEvidence | str
+
+
+def file_evidence(path: Path) -> Content | None:
+    """Collect stable evidence. A failed read disables reversal, never execution."""
+    with contextlib.suppress(OSError):
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            return os.readlink(path)
+        if stat.S_ISREG(info.st_mode) and hasattr(os, "O_NOFOLLOW"):
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            with os.fdopen(os.open(path, flags), "rb") as stream:
+                version = file_version(info)
+                if file_version(os.fstat(stream.fileno())) != version:
+                    return None
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                if (
+                    file_version(os.fstat(stream.fileno())) == version
+                    and file_version(path.lstat()) == version
+                ):
+                    return FileEvidence(info.st_size, digest)
+    return None
 
 
 def entry_folder(path: Path) -> Folder:

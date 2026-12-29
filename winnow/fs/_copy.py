@@ -23,6 +23,7 @@ from winnow.fs._compare import (
     entry_identity,
     entry_lineage,
     entry_present,
+    file_evidence,
     locate_entry,
     record_entry,
 )
@@ -50,7 +51,7 @@ from winnow.fs._recovery import (
 )
 from winnow.fs.backup import create_backup
 from winnow.fs.backup_options import BackupOptions
-from winnow.fs.operation_log import OperationLog
+from winnow.fs.operation_log import OperationLog, UndoEvidence
 from winnow.fs.operations import FileOperation
 
 
@@ -60,6 +61,7 @@ def apply_copy(
     destination: Path,
     backup_options: BackupOptions,
     ledger: RecoveryLedger,
+    undo: UndoEvidence | None = None,
 ) -> AppliedOperation:
     """Atomically copy a path into place.
 
@@ -67,6 +69,7 @@ def apply_copy(
         source: Existing file, directory, or symlink to copy.
         destination: Destination path to create or replace.
         backup_options: Backup configuration for a replaced destination.
+        undo: Evidence to fill for later command reversal.
         ledger: Record shared by all steps, which receives the backup and what is
             set aside.
 
@@ -107,10 +110,14 @@ def apply_copy(
                 backups=backups,
                 backup_directories=backup_directories,
                 ledger=ledger,
+                undo=undo,
             )
             stand_in = replaced, entry_identity(destination_tombstone)
             if inside is not None:
                 original = destination_tombstone / inside
+        if undo is not None:
+            undo.overwritten = not target_vacant
+            undo.published = file_evidence(temp_path)
         copied = record_entry(temp_path)
         _execute_replace(
             temp_path=temp_path,
@@ -133,6 +140,7 @@ def apply_copy(
 
     ledger.set_aside.add(destination_tombstone)
     log = OperationLog(
+        undo=undo,
         operation=FileOperation.COPY,
         source=source,
         destination=given,
@@ -423,6 +431,7 @@ def _stage_existing_destination(
     backups: list[Path],
     backup_directories: list[Path],
     ledger: RecoveryLedger,
+    undo: UndoEvidence | None,
 ) -> tuple[Path, bool]:
     """Back up and stage an existing destination before replacing it.
 
@@ -431,6 +440,7 @@ def _stage_existing_destination(
         backup_options: Backup configuration for the replaced destination.
         backups: Backup accumulator the created backup is appended to.
         backup_directories: Accumulator for a backup directory that is new.
+        undo: Evidence for later command reversal.
         ledger: Record shared by all steps, which receives the backup.
 
     Returns:
@@ -440,6 +450,7 @@ def _stage_existing_destination(
     backup_path = create_backup(
         destination,
         options=backup_options,
+        undo=undo,
         created_directories=backup_directories,
         leave_out=ledger.set_aside.leave_out,
     )

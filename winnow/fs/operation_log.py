@@ -2,10 +2,36 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, field
+from functools import cache
 from pathlib import Path
+from typing import TYPE_CHECKING, Literal
 
+from winnow.fs._compare import Content
 from winnow.fs.operations import FileOperation, OperationStatus
+
+if TYPE_CHECKING:
+    from pydantic import TypeAdapter
+
+
+@cache
+def _log_adapter() -> TypeAdapter[OperationLog]:
+    """Build the schema once, only when reading history."""
+    from pydantic import TypeAdapter
+
+    return TypeAdapter(OperationLog)
+
+
+@dataclass(slots=True)
+class UndoEvidence:
+    """Content recorded while publishing files or links, independent of storage."""
+
+    version: Literal[1]
+    published: Content | None = None
+    backup: Content | None = None
+    overwritten: bool = False
+    copied: bool = False
 
 
 @dataclass(slots=True)
@@ -19,6 +45,7 @@ class OperationLog:
         backups: Persistent backup paths created for the operation.
         created_paths: Filesystem paths created or staged by the operation.
         status: Current lifecycle state of the operation.
+        undo: Versioned evidence for a reversible file command.
         retained_paths: Paths that still hold data because rolling the operation
             back could not finish. Empty unless a rollback was incomplete.
     """
@@ -30,6 +57,13 @@ class OperationLog:
     created_paths: tuple[Path, ...] = field(default_factory=tuple)
     status: OperationStatus = OperationStatus.APPLIED
     retained_paths: tuple[Path, ...] = field(default_factory=tuple)
+    undo: UndoEvidence | None = None
+
+    @staticmethod
+    def from_dict(data: Mapping[str, object]) -> OperationLog:
+        """Read history without granting undo authority to a legacy record."""
+        log: OperationLog = _log_adapter().validate_python(dict(data), extra="forbid")
+        return log
 
     def as_dict(self) -> dict[str, object]:
         """Return a JSON-friendly representation of the operation log.
@@ -51,4 +85,6 @@ class OperationLog:
             result["created_paths"] = [str(path) for path in self.created_paths]
         if self.retained_paths:
             result["retained_paths"] = [str(path) for path in self.retained_paths]
+        if self.undo is not None:
+            result["undo"] = asdict(self.undo)
         return result

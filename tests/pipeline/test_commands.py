@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from pathlib import Path
@@ -11,8 +12,9 @@ from typing import ClassVar
 import pytest
 from assertpy import assert_that
 
+from tests.fs.rollback_helpers import split_devices
 from winnow.exceptions import PipelineError
-from winnow.fs import BackupOptions, FileOperation, OperationLog
+from winnow.fs import BackupOptions, FileOperation, OperationLog, _exclusive_rename
 from winnow.pipeline import (
     Command,
     CopyFile,
@@ -670,3 +672,326 @@ def test_field_without_a_decoder_is_rejected(
         Command.from_dict({"command": "undeclared_field", "path": "a", **payload})
 
     assert_that(excinfo.value.message).contains("field 'size'", "no decoder")
+
+
+def _inventory(root: Path) -> dict[Path, bytes]:
+    """Include every regular file, even hidden staging and backup files."""
+    return {
+        path: path.read_bytes()
+        for path in root.rglob("*")
+        if not path.is_symlink() and path.is_file()
+    }
+
+
+@pytest.fixture(params=["move", "copy", "delete"])
+def transfer(
+    request: pytest.FixtureRequest, tmp_path: Path
+) -> tuple[Command, Path, Path]:
+    """Exercise all three commands on the same pair of names."""
+    a, b = tmp_path / "a", tmp_path / "b"
+    command = {"move": MoveFile(a, b), "copy": CopyFile(a, b), "delete": DeleteFile(a)}
+    return command[request.param], a, b
+
+
+@pytest.mark.parametrize(
+    "change", ["new", "edit", "missing", "link", "backup", "lost-backup"]
+)
+def test_undo_preserves_new_bytes(
+    transfer: tuple[Command, Path, Path], change: str
+) -> None:
+    """Inventory the whole tree, even after a same-size timestamp-preserving edit."""
+    command, a, b = transfer
+    a.write_bytes(b"original")
+    if change != "new":
+        b.write_bytes(b"previous")
+    log = command.execute()
+    path = (
+        log.backups[0]
+        if log.backups and (isinstance(command, DeleteFile) or "backup" in change)
+        else b
+    )
+    if change == "new":
+        (b if isinstance(command, CopyFile) else a).write_bytes(b"new version")
+    elif change == "link":
+        path.unlink()
+        path.symlink_to(a.parent / "missing")
+    elif change in ("missing", "lost-backup"):
+        path.unlink()
+    else:
+        info = path.stat()
+        path.write_bytes(b"rewrites")
+        os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+    before = _inventory(a.parent)
+    with pytest.raises(PipelineError, match="conflict") as caught:
+        command.undo()
+    assert_that(_inventory(a.parent)).is_equal_to(before)
+    assert_that(path.is_symlink()).is_equal_to(change == "link")
+    for item in (a, *log.created_paths, *log.backups):
+        assert_that(str(caught.value)).contains(str(item))
+
+
+def test_undo_from_json_record(transfer: tuple[Command, Path, Path]) -> None:
+    """Legacy rows remain readable. Only a matching complete record can undo."""
+    command, a, b = transfer
+    a.write_bytes(b"original")
+    b.write_bytes(b"prior")
+    log = command.execute()
+    record = json.loads(json.dumps(log.as_dict()))
+    assert_that(record).is_equal_to(log.as_dict())
+    new = Command.from_dict(json.loads(json.dumps(command.to_dict())))
+    evidence = record.pop("undo")
+    new._log = OperationLog.from_dict(record)
+    before = _inventory(a.parent)
+    with pytest.raises(PipelineError, match="no recorded identity"):
+        new.undo()
+    assert_that(_inventory(a.parent)).is_equal_to(before)
+    new._log = OperationLog.from_dict(
+        {**record, "undo": evidence, "source": "other\udcff"}
+    )
+    with pytest.raises(PipelineError, match="match command"):
+        new.undo()
+    new._log = OperationLog.from_dict({**record, "undo": evidence})
+    assert_that(new._log).is_equal_to(log)
+    new.undo()
+    assert_that(a.read_bytes()).is_equal_to(b"original")
+    assert_that(b.read_bytes()).is_equal_to(b"prior")
+    assert_that(log.backups[0].exists()).is_true()
+
+
+def test_undo_link(transfer: tuple[Command, Path, Path]) -> None:
+    """Compare the exact text of a broken symlink."""
+    command, a, b = transfer
+    a.symlink_to("missing/")
+    command.execute()
+    command.undo()
+    assert_that(os.readlink(a)).is_equal_to("missing/")
+    assert_that(b.is_symlink()).is_false()
+
+
+@pytest.mark.parametrize("op", ["move", "copy", "delete", "race", "cross", "stage"])
+def test_late_arrival(tmp_path: Path, op: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Preserve late arrivals and clean up only the verified restore stage."""
+    a, b = tmp_path / "a", tmp_path / "disk" / "b"
+    b.parent.mkdir()
+    if op == "cross":
+        split_devices(monkeypatch)
+    a.write_bytes(b"original")
+    transfer = op in ("copy", "move", "cross")
+    if transfer:
+        b.write_bytes(b"prior")
+    command: Command = (
+        CopyFile(a, b)
+        if op == "copy"
+        else MoveFile(a, b) if transfer else DeleteFile(a)
+    )
+    log = command.execute()
+    contested = b if op == "copy" else a
+    rename = _exclusive_rename.rename_exclusive
+
+    def arrive(staged: Path, destination: Path) -> None:
+        if destination == contested:
+            if op == "stage":
+                staged.write_bytes(b"foreign")
+            if op == "race":
+                monkeypatch.setattr(_exclusive_rename, "rename_exclusive", rename)
+                rival = DeleteFile(a)
+                rival._log = OperationLog.from_dict(log.as_dict())
+                rival.undo()
+            destination.write_bytes(b"arrival")
+        rename(staged, destination)
+
+    monkeypatch.setattr(_exclusive_rename, "rename_exclusive", arrive)
+    with pytest.raises(PipelineError, match="conflict") as caught:
+        command.undo()
+    assert_that(contested.read_bytes()).is_equal_to(b"arrival")
+    if op == "stage":
+        assert_that(_inventory(tmp_path).values()).contains(b"foreign")
+    elif op != "copy":
+        assert_that(list(tmp_path.rglob("*.tmp"))).is_empty()
+        assert_that(str(caught.value)).does_not_contain(".tmp")
+    assert_that(log.backups[0].read_bytes()).is_equal_to(
+        b"prior" if transfer else b"original"
+    )
+    assert_that(_inventory(tmp_path).values()).contains(b"original", b"arrival")
+    for path in _inventory(tmp_path):
+        assert_that(str(caught.value)).contains(str(path))
+
+
+@pytest.mark.parametrize("move", [False, True], ids=["copy", "cross-disk-move"])
+@pytest.mark.parametrize("change", ["source", "target", "free", "occupied"])
+def test_retire_copy(
+    tmp_path: Path, move: bool, change: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Retire only a verified duplicate after returning a move across disks."""
+    a, b = tmp_path / "a", tmp_path / "disk" / "b"
+    b.parent.mkdir()
+    if move:
+        split_devices(monkeypatch)
+    a.write_bytes(b"original")
+    if change == "occupied":
+        b.write_bytes(b"previous")
+    command = MoveFile(a, b) if move else CopyFile(a, b)
+    before = _inventory(tmp_path)
+    log = command.execute()
+    if change in ("free", "occupied"):
+        command.undo()
+        before.update(dict.fromkeys(log.backups, b"previous"))
+        assert_that(_inventory(tmp_path)).is_equal_to(before)
+        return
+    rename = _exclusive_rename.rename_exclusive
+
+    def edit(path: Path, held: Path) -> None:
+        if path == b:
+            (a if change == "source" else path).write_bytes(b"modified")
+        rename(path, held)
+
+    monkeypatch.setattr(_exclusive_rename, "rename_exclusive", edit)
+    with pytest.raises(PipelineError, match="conflict") as caught:
+        command.undo()
+    assert_that(_inventory(tmp_path).values()).contains(b"original", b"modified")
+    for path in _inventory(tmp_path):
+        assert_that(str(caught.value)).contains(str(path))
+
+
+def test_retire_copy_rereads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep an edit that a coarse clock hides from the times of the file."""
+    from winnow.fs._compare import file_version
+
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.write_bytes(b"original")
+    command = CopyFile(a, b)
+    command.execute()
+    rename = _exclusive_rename.rename_exclusive
+
+    def edit(path: Path, held: Path) -> None:
+        rename(path, held)
+        held.write_bytes(b"modified")
+
+    monkeypatch.setattr(_exclusive_rename, "rename_exclusive", edit)
+    monkeypatch.setattr(
+        "winnow.fs._undo.file_version", lambda info: (*file_version(info)[:2], 0, 0)
+    )
+    with pytest.raises(PipelineError, match="conflict") as caught:
+        command.undo()
+    assert_that(_inventory(tmp_path).values()).contains(b"original", b"modified")
+    for path in _inventory(tmp_path):
+        assert_that(str(caught.value)).contains(str(path))
+
+
+def test_undo_folder_became_link(tmp_path: Path) -> None:
+    """Refuse when both names now lead to one file and a backup is waiting."""
+    a, b = tmp_path / "one" / "a", tmp_path / "two" / "a"
+    for path in (a, b):
+        path.parent.mkdir()
+        path.write_bytes(path.parent.name.encode())
+    command = MoveFile(a, b)
+    command.execute()
+    a.parent.rmdir()
+    a.parent.symlink_to(b.parent)
+    before = _inventory(tmp_path)
+    with pytest.raises(PipelineError, match="occupied"):
+        command.undo()
+    assert_that(_inventory(tmp_path)).is_equal_to(before)
+
+
+@pytest.mark.parametrize("chain", ["md", "cd", "cs", "mm", "mc"])
+def test_undo_chain(tmp_path: Path, chain: str) -> None:
+    """Restoring identical bytes under a new inode permits earlier undo."""
+    a, b, c = tmp_path / "a", tmp_path / "b", tmp_path / "c"
+    a.write_bytes(b"a")
+    c.write_bytes(b"c")
+    first = MoveFile(a, b) if chain[0] == "m" else CopyFile(a, b)
+    steps = {
+        "m": MoveFile(c, b),
+        "c": CopyFile(c, b),
+        "s": DeleteFile(a),
+        "d": DeleteFile(b),
+    }
+    first.execute()
+    steps[chain[1]].execute()
+    steps[chain[1]].undo()
+    b.touch()
+    first.undo()
+    assert_that([a.read_bytes(), b.exists(), c.read_bytes()]).is_equal_to(
+        [b"a", False, b"c"]
+    )
+
+
+@pytest.mark.parametrize("name", ["a", "A", "é", "e\u0301"])
+def test_undo_spelling(tmp_path: Path, name: str) -> None:
+    """Accept self-moves and case or accent aliases where the volume has them."""
+    a = tmp_path / ("a" if name.isascii() else "é")
+    a.write_bytes(b"only")
+    command = MoveFile(a, tmp_path / name)
+    command.execute()
+    command.undo()
+    assert_that(a.read_bytes()).is_equal_to(b"only")
+
+
+@pytest.mark.parametrize("kind", ["alias", "occupied", "hardlink", "unreadable"])
+def test_entry_names(tmp_path: Path, kind: str) -> None:
+    """Separate hard links are distinct entries. A symlinked parent is not."""
+    from unittest.mock import patch
+
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.write_bytes(b"only")
+    if kind == "alias":
+        b.symlink_to(tmp_path)
+        b = b / "a"
+    command = CopyFile(a, b) if kind in ("alias", "hardlink") else MoveFile(a, b)
+    if kind == "unreadable":
+        with patch("hashlib.file_digest", side_effect=PermissionError):
+            command.execute()
+    else:
+        command.execute()
+    if kind == "hardlink":
+        b.unlink()
+        b.hardlink_to(a)
+        command.undo()
+        assert_that(_inventory(tmp_path)).is_equal_to({a: b"only"})
+        return
+    if kind == "occupied":
+        a.hardlink_to(b)
+    before = _inventory(tmp_path)
+    with pytest.raises(
+        PipelineError, match="evidence" if kind == "unreadable" else "conflict"
+    ):
+        command.undo()
+    assert_that(_inventory(tmp_path)).is_equal_to(before)
+    assert_that(b.read_bytes()).is_equal_to(b"only")
+
+
+@pytest.mark.parametrize("when", ["execute", "staged", "published"])
+def test_undo_changed_restore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    """Detect interference during copy, publication and restoration."""
+    from winnow.fs import _path_ops
+
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.write_bytes(b"a" * 1048576)
+    module, name = (
+        (_path_ops, "copy_path")
+        if when == "staged"
+        else (_exclusive_rename, "rename_exclusive")
+    )
+    original = getattr(module, name)
+
+    def edit(source: Path, destination: Path) -> None:
+        original(source=source, destination=destination)
+        info = destination.stat()
+        content = b"changed" if when == "published" else b"b" * info.st_size
+        destination.write_bytes(content)
+        os.utime(destination, ns=(info.st_atime_ns, info.st_mtime_ns))
+
+    monkeypatch.setattr(module, name, edit)
+    command = CopyFile(a, b) if when == "execute" else DeleteFile(a)
+    log = command.execute()
+    with pytest.raises(PipelineError, match="content changed"):
+        command.undo()
+    if when == "execute":
+        assert_that(b.read_bytes()).is_equal_to(b"b" * 1048576)
+    else:
+        assert_that(log.backups[0].read_bytes()).is_equal_to(b"a" * 1048576)
+        changed = b"changed" if when == "published" else b"b" * 1048576
+        assert_that(_inventory(tmp_path).values()).contains(changed)

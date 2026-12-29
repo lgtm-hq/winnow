@@ -27,7 +27,7 @@ from winnow.fs.errors import (
     FileSystemRecoveryError,
     FileSystemRollbackError,
 )
-from winnow.fs.operation_log import OperationLog
+from winnow.fs.operation_log import OperationLog, UndoEvidence
 from winnow.fs.operations import OperationStatus
 
 _LOGGER = logging.getLogger(__name__)
@@ -57,13 +57,16 @@ class FileSystemTransaction:
     Args:
         backup: Backup configuration for destructive operations. Passing ``False``
             disables user-visible backups while preserving rollback staging.
+        record_undo: Capture content evidence for later command reversal.
     """
 
     def __init__(
         self,
         *,
         backup: bool | BackupOptions = True,
+        record_undo: bool = False,
     ) -> None:
+        self._record_undo = record_undo
         self._backup_options = coerce_backup_options(backup)
         # A failed step that left data behind keeps its place as its error.
         self._steps: list[AppliedOperation | FileSystemRecoveryError] = []
@@ -157,6 +160,7 @@ class FileSystemTransaction:
                 source=Path(source),
                 destination=Path(destination),
                 backup_options=self._backup_options,
+                undo=UndoEvidence(1) if self._record_undo else None,
                 ledger=self._ledger,
             ),
         )
@@ -181,6 +185,7 @@ class FileSystemTransaction:
             lambda: _delete.apply_delete(
                 path=Path(path),
                 backup_options=self._backup_options,
+                undo=UndoEvidence(1) if self._record_undo else None,
                 ledger=self._ledger,
             ),
         )
@@ -241,6 +246,7 @@ class FileSystemTransaction:
                 source=Path(source),
                 destination=Path(destination),
                 backup_options=self._backup_options,
+                undo=UndoEvidence(1) if self._record_undo else None,
                 ledger=self._ledger,
             ),
         )

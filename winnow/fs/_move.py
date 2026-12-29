@@ -29,6 +29,7 @@ from winnow.fs._compare import (
     entry_folder,
     entry_identity,
     entry_present,
+    file_evidence,
     locate_entry,
     record_entry,
     same_content,
@@ -62,7 +63,7 @@ from winnow.fs._recovery import (
 )
 from winnow.fs.backup import create_backup
 from winnow.fs.backup_options import BackupOptions
-from winnow.fs.operation_log import OperationLog
+from winnow.fs.operation_log import OperationLog, UndoEvidence
 from winnow.fs.operations import FileOperation
 
 
@@ -111,6 +112,7 @@ def apply_move(
     destination: Path,
     backup_options: BackupOptions,
     ledger: RecoveryLedger,
+    undo: UndoEvidence | None = None,
 ) -> AppliedOperation:
     """Atomically move a path into place.
 
@@ -122,6 +124,7 @@ def apply_move(
         source: Existing file, directory, or symlink to move.
         destination: Destination path to create or replace.
         backup_options: Backup configuration for a replaced destination.
+        undo: Evidence to fill for later command reversal.
         ledger: Record shared by all steps, which receives the backup and what is
             set aside. A failed move that restored the destination from its staged
             copy notes there what the copy stands for.
@@ -145,6 +148,7 @@ def apply_move(
     if source == destination:
         return AppliedOperation(
             log=OperationLog(
+                undo=undo,
                 operation=FileOperation.MOVE,
                 source=given_source,
                 destination=given_destination,
@@ -165,7 +169,13 @@ def apply_move(
                 backup_options=backup_options,
                 staging=staging,
                 ledger=ledger,
+                undo=undo,
             )
+        if undo is not None:
+            undo.overwritten = not target_vacant
+            left, right = staging.source_folder[0][1], staging.destination_folder[0][1]
+            if target_vacant and left and right and left[0] == right[0]:
+                undo.published = file_evidence(source)
         _stage_source_into_temp(
             source=source,
             destination=destination,
@@ -173,6 +183,9 @@ def apply_move(
             ledger=ledger,
             vacant=target_vacant,
         )
+        if undo is not None and staging.temp_path is not None:
+            undo.copied = staging.source_copied
+            undo.published = file_evidence(staging.temp_path)
         _execute_replace(
             source=source,
             destination=destination,
@@ -192,6 +205,7 @@ def apply_move(
     ledger.set_aside.add(staging.destination_tombstone, staging.source_tombstone)
     ledger.set_aside.follow(destination)
     log = OperationLog(
+        undo=undo,
         operation=FileOperation.MOVE,
         source=given_source,
         destination=given_destination,
@@ -654,6 +668,7 @@ def _stage_existing_destination(
     backup_options: BackupOptions,
     staging: _MoveStaging,
     ledger: RecoveryLedger,
+    undo: UndoEvidence | None,
 ) -> None:
     """Back up and stage an existing destination before replacing it.
 
@@ -661,11 +676,13 @@ def _stage_existing_destination(
         destination: Existing destination path about to be replaced.
         backup_options: Backup configuration for the replaced destination.
         staging: Staging state to record the backup and tombstone in.
+        undo: Evidence for later command reversal.
         ledger: Record shared by all steps, which receives the backup.
     """
     destination_backup = create_backup(
         destination,
         options=backup_options,
+        undo=undo,
         created_directories=staging.backup_directories,
         leave_out=ledger.set_aside.leave_out,
     )

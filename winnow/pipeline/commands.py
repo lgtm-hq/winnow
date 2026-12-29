@@ -23,14 +23,13 @@ from typing import ClassVar
 from winnow.exceptions import PipelineError
 from winnow.fs import (
     BackupOptions,
+    FileOperation,
+    FileSystemTransaction,
     OperationLog,
-    atomic_copy,
-    atomic_delete,
     atomic_mkdir,
-    atomic_move,
-    restore_backup,
 )
-from winnow.fs.errors import FileSystemOperationError
+from winnow.fs._undo import undo_file
+from winnow.fs.errors import FileSystemOperationError, FileSystemRecoveryError
 from winnow.pipeline._command_fields import (
     Decoder,
     decode_backup,
@@ -43,6 +42,10 @@ from winnow.pipeline.saga_schema import READABLE_ARGS_SCHEMA_VERSIONS
 
 _FS_ERRORS = (FileSystemOperationError, OSError, shutil.Error)
 _ENVELOPE_KEYS = frozenset({"command", "schema"})
+
+
+class UndoConflictError(PipelineError):
+    """The operation could not be reversed safely. Inspect the recovery paths."""
 
 
 @dataclass(slots=True)
@@ -100,6 +103,10 @@ class Command(ABC):
     def undo(self) -> None:
         """Reverse a previously executed command.
 
+        Reversal needs recorded evidence and exclusive rename support.
+        A conflict names all potential recovery paths. Keep
+        them until the conflict is resolved. A failed undo may be partial.
+
         Raises:
             PipelineError: When the command has not run or cannot be reversed.
         """
@@ -110,6 +117,13 @@ class Command(ABC):
             )
         try:
             self._revert(self._log)
+        except FileSystemRecoveryError as error:
+            raise UndoConflictError(
+                error.message,
+                operation=f"pipeline.{self.command_name}.undo",
+                file_path=error.context.file_path,
+                details=error.context.details,
+            ) from error
         except _FS_ERRORS as error:
             raise _wrap_error(
                 error,
@@ -244,6 +258,8 @@ class _TransferCommand(Command):
 class MoveFile(_TransferCommand):
     """Move a file, directory, or symlink to a new location.
 
+    Undo supports regular files and symlinks. Folder undo is refused.
+
     Args:
         source: Existing path to move.
         destination: Destination path to create or replace.
@@ -254,29 +270,19 @@ class MoveFile(_TransferCommand):
 
     def _apply(self) -> OperationLog:
         """Move ``source`` onto ``destination``."""
-        return atomic_move(
-            source=self.source,
-            destination=self.destination,
-            backup=self.backup,
-        )
+        with FileSystemTransaction(backup=self.backup, record_undo=True) as transaction:
+            return transaction.move(self.source, self.destination)
 
     def _revert(self, log: OperationLog) -> None:
-        """Move ``destination`` back to ``source`` and restore any overwrite."""
-        atomic_move(
-            source=self.destination,
-            destination=self.source,
-            backup=False,
-        )
-        if log.backups:
-            restore_backup(
-                backup_path=log.backups[0],
-                destination=self.destination,
-            )
+        """Reverse only the recorded move."""
+        undo_file(log, FileOperation.MOVE, self.source, self.destination)
 
 
 @dataclass(slots=True)
 class CopyFile(_TransferCommand):
     """Copy a file, directory, or symlink to a new location.
+
+    Undo supports regular files and symlinks. Folder undo is refused.
 
     Args:
         source: Existing path to copy.
@@ -288,26 +294,19 @@ class CopyFile(_TransferCommand):
 
     def _apply(self) -> OperationLog:
         """Copy ``source`` onto ``destination``."""
-        return atomic_copy(
-            source=self.source,
-            destination=self.destination,
-            backup=self.backup,
-        )
+        with FileSystemTransaction(backup=self.backup, record_undo=True) as transaction:
+            return transaction.copy(self.source, self.destination)
 
     def _revert(self, log: OperationLog) -> None:
-        """Remove the copied destination and restore any overwritten content."""
-        if log.backups:
-            restore_backup(
-                backup_path=log.backups[0],
-                destination=self.destination,
-            )
-        else:
-            atomic_delete(self.destination, backup=False)
+        """Reverse only the recorded copy."""
+        undo_file(log, FileOperation.COPY, self.source, self.destination)
 
 
 @dataclass(slots=True)
 class DeleteFile(Command):
     """Delete a file, directory, or symlink, retaining a backup for undo.
+
+    Undo supports regular files and symlinks. Folder undo is refused.
 
     Args:
         path: Existing path to delete.
@@ -325,24 +324,12 @@ class DeleteFile(Command):
 
     def _apply(self) -> OperationLog:
         """Delete ``path`` after staging a backup."""
-        return atomic_delete(self.path, backup=self.backup)
+        with FileSystemTransaction(backup=self.backup, record_undo=True) as transaction:
+            return transaction.delete(self.path)
 
     def _revert(self, log: OperationLog) -> None:
-        """Restore the deleted path from its backup.
-
-        Raises:
-            PipelineError: When no backup was retained for the delete.
-        """
-        if not log.backups:
-            raise PipelineError(
-                "cannot undo delete without a retained backup",
-                operation=f"pipeline.{self.command_name}.undo",
-                file_path=self.path,
-            )
-        restore_backup(
-            backup_path=log.backups[0],
-            destination=self.path,
-        )
+        """Reverse only the recorded delete."""
+        undo_file(log, FileOperation.DELETE, self.path)
 
 
 @dataclass(slots=True)
@@ -455,4 +442,5 @@ __all__ = [
     "CreateDirectory",
     "DeleteFile",
     "MoveFile",
+    "UndoConflictError",
 ]
