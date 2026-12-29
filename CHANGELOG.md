@@ -21,6 +21,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+## [0.42.0] - 2026-12-29
+
+### Added
+
+- **dedup**: propose rotated and mirrored copies as candidates (#616) (3a1b2d5)
+
+### Fixed
+
+- **fs**: find files a link hides behind an exclude pattern (#618) (03f6a73)
+
 ## [0.41.0] - 2026-12-29
 
 ### Added
