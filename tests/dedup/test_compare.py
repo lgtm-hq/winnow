@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 from collections import Counter
+from collections.abc import Iterator
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -412,3 +414,30 @@ def test_counted_overflow_does_not_create_evidence(tmp_path: Path) -> None:
     (pair,) = compare.compare_images(files, batches)
     assert_that(pair.tier).is_equal_to(RelationTier.IDENTICAL_BYTES)
     assert_that(counts).is_equal_to(dict(zip(paths, [1, 1, 2], strict=True)))
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs named pipes")
+def test_pipe_in_place_of_a_picture_is_never_opened(tmp_path: Path) -> None:
+    """Opening it would wait for a writer that never comes."""
+    first, second, third = [tmp_path / f"{name}.png" for name in "abc"]
+    for number, path in enumerate((first, second, third)):
+        Image.new("RGB", (32 + number, 32), "blue").save(path)
+    files = {p: FileSnapshot.from_stat(p, p.stat()) for p in (first, second, third)}
+    pipes = []
+
+    def guarded(path: Path) -> Any:
+        if path.is_fifo():
+            pipes.append(path)
+            raise OSError
+        return open_image_file(path)
+
+    def batches() -> Iterator[CandidateBatch]:
+        yield CandidateBatch((CandidatePair(first, second, MediaType.IMAGE, 0, 64),))
+        first.unlink()
+        os.mkfifo(first)
+        yield CandidateBatch((CandidatePair(first, third, MediaType.IMAGE, 0, 64),))
+
+    with patch.object(compare, "open_image_file", guarded):
+        pairs = list(compare.compare_images(files, batches(), cache_bytes=0))
+    assert_that(pipes).is_empty()
+    assert_that(pairs[1].reason).is_equal_to(RelationReason.FILE_CHANGED)

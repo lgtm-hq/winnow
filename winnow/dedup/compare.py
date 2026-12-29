@@ -171,7 +171,12 @@ class _Pictures:
                 if key in self.items:
                     self.items.move_to_end(key)
                     return self.items[key]
-            loaded = _decode(file, self.known)
+            # Look before opening: a pipe put in its place would block for ever.
+            loaded = (
+                _decode(file, self.known)
+                if file.snapshots().unchanged()
+                else Reason.FILE_CHANGED
+            )
             if isinstance(loaded, Reason):
                 file.decode_failure = loaded
             else:
