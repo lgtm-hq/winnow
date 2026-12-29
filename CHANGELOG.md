@@ -21,6 +21,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+## [0.45.0] - 2026-12-29
+
+### Added
+
+- **dedup**: propose cropped copies using fixed parts of a picture (#630) (9719ee4)
+
+### Fixed
+
+- **pipeline**: refuse to delete or overwrite without a backup (#631) (6c1d87a)
+
 ## [0.44.1] - 2026-12-29
 
 ### Fixed
