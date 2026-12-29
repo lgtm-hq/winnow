@@ -21,6 +21,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+## [0.48.1] - 2026-12-29
+
+### Fixed
+
+- **pipeline**: leave the session log alone when opening it (#652) (cd12601)
+
 ## [0.48.0] - 2026-12-29
 
 ### Added
