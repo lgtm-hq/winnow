@@ -21,6 +21,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+## [0.54.0] - 2026-12-29
+
+### Added
+
+- scan a folder for image relationships (#684) (9b6c15f)
+
 ## [0.53.0] - 2026-12-29
 
 ### Added
