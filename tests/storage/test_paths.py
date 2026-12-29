@@ -19,7 +19,10 @@ def test_classifier_stats_each_parent_once(tmp_path: Path) -> None:
         locations = storage.unavailable_roots(paths=[a, a, b])
     expected = storage.UnavailableLocation(root=volume, row_count=3)
     assert_that(locations).is_equal_to([expected])
+    # Coverage looks up the source files of winnow while it measures.
+    source = str(Path(storage.__file__).parent)
     calls = [call.args[0] for call in lookup.call_args_list]
+    calls = [path for path in calls if not str(path).startswith(source)]
     assert_that(calls).is_equal_to([a, str(album), str(volume), str(tmp_path), b])
 
 
