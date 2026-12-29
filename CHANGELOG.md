@@ -21,6 +21,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+## [0.43.0] - 2026-12-29
+
+### Added
+
+- **dedup**: propose bordered copies and screenshots as candidates (#619) (7e6ed82)
+
 ## [0.42.0] - 2026-12-29
 
 ### Added
