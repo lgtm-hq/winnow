@@ -12,6 +12,7 @@ import pytest
 from assertpy import assert_that
 
 from winnow.fs.walk import (
+    DIRECTORY_CHANGED,
     SYMLINK_LOOP,
     WalkEvent,
     WalkEventKind,
@@ -773,3 +774,32 @@ def test_scope_resolves_names_below_a_windows_junction(
     assert_that(resolved).is_empty()
     scope.locate(name)
     assert_that(resolved).contains(name)
+
+
+@pytest.mark.parametrize("policy", list(SymlinkPolicy))
+def test_walk_files_reports_folder_above_root_moved_and_linked_back(
+    tmp_path: Path,
+    *,
+    policy: SymlinkPolicy,
+) -> None:
+    """Moving an ancestor above the root and linking it back is reported."""
+    parent = tmp_path / "parent"
+    root = parent / "library"
+    _touch(root / "a.txt")
+    _touch(root / "b.txt")
+    events: list[WalkEvent] = []
+    moved = False
+
+    for entry in walk_files(
+        root,
+        policy=WalkPolicy(symlink_policy=policy),
+        on_event=events.append,
+    ):
+        if entry.name == "a.txt" and not moved:
+            moved = True
+            parent.rename(tmp_path / "moved")
+            parent.symlink_to(tmp_path / "moved")
+
+    assert_that([(e.kind, e.path, e.message, e.is_issue) for e in events]).contains(
+        (WalkEventKind.UNREADABLE_DIRECTORY, root, DIRECTORY_CHANGED, True),
+    )

@@ -305,6 +305,20 @@ class WalkScope:
             return path
         return self._root.joinpath(*path.parts[len(self._given.parts) :])
 
+    def root_unchanged(self) -> bool:
+        """Report whether the root still resolves to where the scan began.
+
+        Returns:
+            ``True`` when unchanged or unreadable from the start.
+        """
+        if self._root_status is None:
+            return True
+        try:
+            same = _root_status(self._given) == self._root_status
+            return same and _resolve(self._given) == self._root
+        except OSError:
+            return False
+
     def _is_unlinked(self, path: Path) -> bool:
         """Report whether no symlink redirects a name, without resolving it.
 
@@ -610,6 +624,15 @@ class _Walker:
                     yield from self._descend(path, judged, depth=link.depth + 1)
             elif not link.again:
                 yield from self._pass_on(link.entry, judged)
+        if self._visited and not self._scope.root_unchanged():
+            self._on_event(
+                WalkEvent(
+                    kind=WalkEventKind.UNREADABLE_DIRECTORY,
+                    path=self._root,
+                    message=DIRECTORY_CHANGED,
+                    is_issue=True,
+                ),
+            )
 
     def _descend(
         self,
