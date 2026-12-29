@@ -264,11 +264,12 @@ class _PartitionScan:
         self, value: int, targets: list[int], dist: int, base: int
     ) -> Iterator[tuple[int, int, int, int]]:
         """Emit only the closest key, breaking tile ties by target, tile, then side."""
-        entries = self.t_buckets[value]
+        entries, upright = self.t_buckets[value], self.upright
         for packed in (entries,) if isinstance(entries, int) else entries:
             src, tid = divmod(packed, len(TILE_NAMES))
             for dst in targets:
-                if src == dst:
+                # Equal upright hashes pair at distance 0, which no tile can beat.
+                if upright[src] == upright[dst]:
                     continue
                 left, right = (src, dst) if src < dst else (dst, src)
                 code = base + 2 * tid + int(src > dst)
