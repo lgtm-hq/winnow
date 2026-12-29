@@ -19,13 +19,25 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+### Security
+
+## [0.51.1] - 2026-12-29
+
+### Changed
+
+- **hash**: give the wide-colour profile a fixed time (#667) (6aa2246)
+
+### Fixed
+
+- **config**: write JSON settings and refuse unsupported formats (#671) (a409619)
+- **config**: keep rejected settings from changing the active configuration (#666)
+  (80176da)
+- **cache**: preserve hashes for unavailable files during pruning (#664) (e08d91c)
 - A rejected setting can no longer change the active configuration. Settings models are
   now frozen and expose tuples for list fields. Python callers that assigned fields
   directly should use `winnow.config.with_changes(config, changes)` instead.
 - `cache prune` keeps entries under missing or inaccessible directories by default. Use
   `--include-unavailable` to remove them too. Only confirmed paths are pruned.
-
-### Security
 
 ## [0.51.0] - 2026-12-29
 
