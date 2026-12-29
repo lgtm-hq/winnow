@@ -15,7 +15,12 @@ Writers emit one of these two forms; every reader goes through
 
 from __future__ import annotations
 
-from winnow.hash.batch import BatchHashResult, hash_media_files
+from winnow.hash.batch import (
+    BatchHashResult,
+    CandidateKeyOptions,
+    hash_candidate_files,
+    hash_media_files,
+)
 from winnow.hash.cache import HashCache, open_hash_cache
 from winnow.hash.cache_entry import CacheEntry
 from winnow.hash.cache_key import CacheKey
@@ -30,6 +35,9 @@ from winnow.hash.content import (
 )
 from winnow.hash.content_region import (
     CONTENT_REGION_KEY_VERSION,
+    TILE_BOXES,
+    TILE_KEY_VERSION,
+    TILE_NAMES,
     CandidateHashes,
     has_sufficient_detail,
     trim_uniform_borders,
@@ -68,11 +76,15 @@ __all__ = [
     "INVERSE_ORIENTATION",
     "ORIENTATION_TRANSFORMS",
     "PERCEPTUAL_ALGORITHMS",
+    "TILE_BOXES",
+    "TILE_KEY_VERSION",
+    "TILE_NAMES",
     "CacheEntry",
     "CacheKey",
     "CachePolicy",
     "CacheStats",
     "CandidateHashes",
+    "CandidateKeyOptions",
     "DecodedDigest",
     "HashCache",
     "ImageHasher",
@@ -83,6 +95,7 @@ __all__ = [
     "decode_digest",
     "hamming_distance",
     "has_sufficient_detail",
+    "hash_candidate_files",
     "hash_image",
     "normalize_orientation",
     "open_hash_cache",

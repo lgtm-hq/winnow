@@ -28,8 +28,11 @@ from winnow._image_open import ImageReadError, open_image_file
 from winnow.exceptions import HashError
 from winnow.hash.content_region import (
     CONTENT_REGION_KEY_VERSION,
+    TILE_KEY_VERSION,
     CandidateHashes,
+    _shrink_gray,
     extract_content_region_hash,
+    extract_tile_hashes,
 )
 from winnow.hash.digest import hamming_distance
 from winnow.hash.normalize import (
@@ -378,10 +381,19 @@ class ImageHasher:
         """Return the versioned cache key identity for the content region."""
         return f"{self.cache_algorithm}:content-region-v{CONTENT_REGION_KEY_VERSION}"
 
+    def tile_cache_algorithm(self) -> str:
+        """Return the single versioned cache key identity for all tiles."""
+        return f"{self.cache_algorithm}:tiles-v{TILE_KEY_VERSION}"
+
     def hash_candidate_keys(
-        self, image: Image.Image, *, include_orientations: bool = False
+        self,
+        image: Image.Image,
+        *,
+        include_orientations: bool = False,
+        include_content_region: bool = True,
+        include_tiles: bool = False,
     ) -> CandidateHashes:
-        """Compute upright, optional orientations and content region from one image."""
+        """Compute upright, optional orientations, region and tiles from one image."""
         if not isinstance(image, Image.Image):
             raise HashError("image must be a PIL.Image.Image", operation="hash_keys")
         try:
@@ -393,23 +405,41 @@ class ImageHasher:
                 orientations = tuple((o, turned[o]) for o in ORIENTATION_TRANSFORMS)
             else:
                 upright, orientations = self._hash_gray(gray), ()
+            small = (
+                _shrink_gray(gray) if include_content_region or include_tiles else gray
+            )
+            region = (
+                extract_content_region_hash(small, self._hash_gray)
+                if include_content_region
+                else None
+            )
+            tiles = extract_tile_hashes(small, self._hash_gray) if include_tiles else ()
             return CandidateHashes(
                 upright=upright,
                 orientations=orientations,
-                content_region=extract_content_region_hash(gray, self._hash_gray),
+                content_region=region,
+                tiles=tiles,
             )
         except (ValueError, TypeError, OSError) as err:
             raise HashError("candidate hash failed", operation="hash_keys") from err
 
     def hash_file_candidate_keys(
-        self, path: str | PathLike[str], *, include_orientations: bool = False
+        self,
+        path: str | PathLike[str],
+        *,
+        include_orientations: bool = False,
+        include_content_region: bool = True,
+        include_tiles: bool = False,
     ) -> CandidateHashes:
-        """Open an image once and compute upright, optional orientations and region."""
+        """Open an image once and compute the requested candidate keys."""
         fp = Path(path)
         try:
             with open_image_file(fp, load=True) as image:
                 return self.hash_candidate_keys(
-                    image, include_orientations=include_orientations
+                    image,
+                    include_orientations=include_orientations,
+                    include_content_region=include_content_region,
+                    include_tiles=include_tiles,
                 )
         except (OSError, UnidentifiedImageError, ValueError, ImageReadError) as err:
             raise HashError("read failed", operation="hash_keys", file_path=fp) from err
