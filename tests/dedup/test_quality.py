@@ -283,12 +283,13 @@ def _tags(make: str, model: str) -> Image.Exif:
     return exif
 
 
-def _check(paths: list[Path], keep: bool, why: str) -> int:
+def _check(paths: list[Path], keep: bool, why: str, *, tie: bool = False) -> int:
     data = [collect_evidence(p, readers=[ExifReader()]) for p in paths]
     ids = [str(snapshot_fingerprint(e.snapshot)) for e in data]
     reads = [CopyEvidence(evidence=e, metadata_read=True) for e in data]
     d = suggest_best(ids, relations=_scan(paths), observations=reads)
-    assert_that(d.preferred_ids).is_equal_to((ids[0],) if keep else ())
+    expected = (ids[0],) if keep else ()
+    assert_that(d.preferred_ids).is_equal_to(tuple(sorted(ids)) if tie else expected)
     if keep:
         assert_that(d.rule_results[0].rule).is_equal_to("provenance")
     assert_that(" ".join(r.reason for r in d.rule_results).lower()).contains(why)
@@ -330,10 +331,47 @@ def test_export(tmp_path: Path, case: str) -> None:
         out, why = ImageOps.expand(out, (0, 24), case), "frame"
     fmt = "JPEG" if case == "heic" else "PNG"
     out.save(dst, fmt, exif=exif.tobytes() if exif else b"")
-    count = _check([src, dst], keep, why)
+    count = _check([src, dst], keep, why, tie=case == "alpha")
     if case == "gps":
         assert_that(count).is_equal_to(4)
     if case == "edit":
         third = tmp_path / "third.png"
         out.save(third)
         _check([src, dst, third], False, why)
+
+
+@pytest.mark.parametrize("tag", ["date", "identifier", "camera"])
+@pytest.mark.parametrize("scale", [1, 2])
+def test_added_tag(tmp_path: Path, tag: str, scale: int) -> None:
+    """Adding isolated metadata cannot make a same-size or enlarged copy win."""
+    src, dst = tmp_path / "source.jpg", tmp_path / "export.png"
+    upright_picture().save(src)
+    tags = _tags("Fable", "One")
+    if tag == "date":
+        del tags[0x010F], tags[0x0110]
+    elif tag == "identifier":
+        tags = Image.Exif()
+        tags[0x8769] = {0xA420: "a" * 32}
+    else:
+        del tags[0x8769]
+    with Image.open(src) as im:
+        im.resize((640 * scale, 480 * scale)).save(dst, exif=tags)
+    _check([src, dst], False, "more metadata")
+
+
+@pytest.mark.parametrize("case", ["icc", "alpha", "crop"])
+def test_stripped_export(tmp_path: Path, case: str) -> None:
+    """Neither an export descriptor nor a related crop blocks the camera source."""
+    src, dst = tmp_path / "camera.jpg", tmp_path / "copy.png"
+    profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+    upright_picture().save(src, exif=_tags("Fable", "One"), icc_profile=profile)
+    paths = [src, dst]
+    with Image.open(src) as im:
+        im.info.clear()
+        if case == "alpha":
+            im.putalpha(255)
+        im.save(dst)
+        if case == "crop":
+            paths.append(tmp_path / "crop.png")
+            im.crop((100, 50, 580, 420)).save(paths[-1])
+    _check(paths, True, "only similar" if case == "crop" else case)

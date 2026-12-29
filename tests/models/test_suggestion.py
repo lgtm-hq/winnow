@@ -50,17 +50,25 @@ def _read(
 @pytest.mark.parametrize(
     ("left", "right", "status", "reason"),
     [
-        (_IDS, [], "unique", "metadata"),
+        (_IDS, [], "incomparable", "more metadata"),
         ([_CAMERA], [_MAKE], "incomparable", "conflict"),
         ([dto(_DATE + ".000")], [dto(_DATE)], "tie", "generations"),
         ([dto("2021-01-02T00:00:00")], [dto("2021-01-02")], "tie", "generations"),
         ([_CAMERA], [dto(_DATE)], "incomparable", "different"),
         ([dto(_DATE)], [dto("2022")], "incomparable", "conflict"),
-        ([dto(_DATE + ".123", 60)], [dto(_DATE)], "incomparable", "conflict"),
+        ([dto(_DATE + ".123", 60)], [dto(_DATE)], "incomparable", "more metadata"),
         ([_CAMERA], [device(" fABLe Optics ", "Make")], "tie", "generations"),
-        ([_CAMERA], [_EDIT], "unique", "software"),
+        ([_CAMERA], [_EDIT], "incomparable", "software"),
         ([_CAMERA, _CAMERA], [_CAMERA], "tie", "generations"),
         ([], [], "tie", "generations"),
+        ([dto(_DATE, 60)], [dto(_DATE)], "incomparable", "offset"),
+        ([dto(_DATE + ".123")], [dto(_DATE)], "incomparable", "subseconds"),
+        ([dto(_DATE, 60)], [dto(_DATE, 0)], "incomparable", "conflict"),
+        ([dto(_DATE + ".1")], [dto(_DATE + ".2")], "incomparable", "conflict"),
+        ([_CAMERA, _MAKE, dto(_DATE)], [], "incomparable", "conflict"),
+        ([_CAMERA, dto(_DATE)], [_CAMERA], "incomparable", "more metadata"),
+        ([_CAMERA, dto(_DATE)], [dto(_DATE)], "incomparable", "more metadata"),
+        ([_CAMERA, dto(_DATE)], [], "unique", "camera"),
     ],
 )
 def test_metadata(
@@ -79,11 +87,13 @@ def test_metadata(
 
 def test_read_guards() -> None:
     """Failed reads and foreign observations cannot establish a preference."""
-    rich, plain = _read(FIRST, _CAMERA), _read(SECOND)
+    rich, plain = _read(FIRST, _CAMERA, dto(_DATE)), _read(SECOND)
     issue = m.ReadIssue(reader="exif", status="failed", message="failed")
     bad = plain.evidence.model_copy(update={"issues": (issue,)})
     foreign = rich.evidence.model_copy(update={"snapshot": SECOND.before})
-    for reads in [[rich], [rich, CopyEvidence(evidence=bad, metadata_read=True)]]:
+    unread = CopyEvidence(evidence=plain.evidence)
+    failed = CopyEvidence(evidence=bad, metadata_read=True)
+    for reads in [[rich], [rich, unread], [rich, failed]]:
         d = _exact(observations=reads)
         assert_that(d.status).is_equal_to("insufficient_evidence")
     reads = [rich, CopyEvidence(evidence=foreign, metadata_read=True)]
@@ -106,8 +116,13 @@ def test_bit_depth() -> None:
     d = suggest_best(
         [A, B], relations=[pair], observations=[_read(FIRST), _read(SECOND)]
     )
-    assert_that(d.preferred_ids).is_empty()
+    assert_that(d.status).is_equal_to("tie")
     assert_that(d.rule_results[0].reason).contains("bit depth")
+    miss = evidence(None, **digests)
+    d = suggest_best([A, B], relations=[miss], observations=[])
+    assert_that(d.status).is_equal_to("insufficient_evidence")
+    for row in d.rule_results:
+        assert_that(row.reason).does_not_contain("bit depth")
 
 
 @pytest.mark.parametrize(
@@ -116,17 +131,21 @@ def test_bit_depth() -> None:
         ("a", 1, [], 10, (A,)),
         ("aa", 1, [], 10, (A,)),
         ("b", 1, [], 10, (B,)),
-        ("a", 1, [_CAMERA], 10, (A,)),
+        ("a", 1, [_CAMERA], 10, ()),
         ("a", 2, [], 10, ()),
         ("b", 1, [_CAMERA], 10, ()),
         ("ab", 1, [], 10, ()),
-        ("colour", 1, [_CAMERA], 10, ()),
-        ("", 1.00004, [_CAMERA], 10, (A,)),
+        ("colour", 1, [_CAMERA, dto(_DATE)], 10, ()),
+        ("a", 1.00004, [], 10, (A,)),
         ("", 2, [_CAMERA], 10, ()),
         ("", 1, [_CAMERA], 8, ()),
         ("", 1, [], 10.004, (A, B)),
-        ("", 1, [], 10.02, (A,)),
+        ("", 1, [], 10.02, ()),
+        ("a", 1, [], 10.02, ()),
+        ("", 1, [_CAMERA, dto(_DATE)], 10.02, ()),
+        ("b", 1, [_CAMERA, dto(_DATE)], 10, ()),
         ("", 2, [], 10, ()),
+        ("b", 0.5, [], 10, ()),
     ],
 )
 def test_limits(
@@ -148,6 +167,17 @@ def test_limits(
         assert_that(d.preferred_ids).is_equal_to(() if changed else best)
 
 
+@pytest.mark.parametrize("field", ["frame_match", "corner_error_px"])
+def test_missing_frame(field: str) -> None:
+    """Coverage alone cannot establish the full frame."""
+    frame = _aligned().model_copy(update={field: None})
+    pair = evidence(Tier.SAME_PICTURE, measurements=frame)
+    reads = [_read(FIRST, _CAMERA, dto(_DATE)), _read(SECOND)]
+    d = suggest_best([A, B], relations=[pair], observations=reads)
+    assert_that(d.preferred_ids).is_empty()
+    assert_that(d.rule_results[0].reason).contains("Frame")
+
+
 def test_references() -> None:
     """Reject foreign references and impossible status combinations."""
     d = _exact(observations=[_read(FIRST), _read(SECOND)]).model_dump()
@@ -155,6 +185,10 @@ def test_references() -> None:
     check = m.BestCopyDecision.model_validate
     with pytest.raises(ValueError):
         check(d | dict(status="incomparable"))
+    for excluded in [A, other]:
+        excluded_row = dict(rule="comparison", reason="test", set_aside_id=excluded)
+        with pytest.raises(ValueError):
+            check(d | dict(rule_results=[excluded_row]))
     for pair, winner, ids in [
         ((A, other), None, [A, B]),
         ((A, B), other, [A, B, other]),
@@ -184,6 +218,16 @@ def test_screen_capture(source: m.SourceKind) -> None:
         [A, B], relations=[pair], observations=[_read(FIRST), reads[1]]
     )
     assert_that(missing.preferred_ids).is_empty()
+    wrong = pair.model_copy(update={"observation_ids": ("foreign",)})
+    for unsafe in [wrong, evidence(Tier.SAME_PICTURE, measurements=_aligned())]:
+        d = suggest_best([A, B], relations=[unsafe], observations=reads)
+        assert_that(d.preferred_ids).is_empty()
+        assert_that(d.rule_results[0].reason).contains("uncertain")
+    assert_that(_exact(observations=reads).preferred_ids).is_equal_to((B,))
+    tie = _exact(observations=[reads[0], _read(SECOND)])
+    assert_that(tie.status).is_equal_to("tie")
+    partial = _exact(observations=[reads[0], _read(SECOND, _CAMERA)])
+    assert_that(partial.status).is_equal_to("tie")
 
 
 @pytest.mark.parametrize("name", ["aaa", "zzz"])
@@ -214,7 +258,75 @@ def test_direct_pairs(name: str) -> None:
     ]:
         d = suggest_best(ids, relations=group, observations=reads)
         assert_that(d.status).is_equal_to(status)
+        assert_that(d.rule_results[0].preferred_id).is_none()
         reverse = suggest_best(
             ids[::-1], relations=group[::-1], observations=reads[::-1]
         )
         assert_that(d).is_equal_to(reverse)
+
+
+@pytest.mark.parametrize(
+    "gap", ["similar", "no_match", "untested", "inconclusive", "missing"]
+)
+def test_family(gap: str) -> None:
+    """Set aside only members with finished weak comparisons and no better match."""
+    files = sorted(
+        [FIRST, SECOND, snapshots("c"), snapshots("d")], key=lambda f: f.fingerprint
+    )
+    ids = [f.fingerprint for f in files]
+
+    def ends(i: int, j: int) -> dict[str, object]:
+        return dict(a=ids[i], b=ids[j], snapshots_a=files[i], snapshots_b=files[j])
+
+    left = evidence(Tier.IDENTICAL_BYTES, **ends(0, 1))
+    right = evidence(Tier.IDENTICAL_BYTES, **ends(2, 3))
+    pairs = [left]
+    weak = gap in ("similar", "no_match")
+    if weak:
+        pairs.append(evidence(Tier.SIMILAR if gap == "similar" else None, **ends(1, 2)))
+    elif gap != "missing":
+        why = "incomplete" if gap == "inconclusive" else "candidate_cap"
+        pairs.append(
+            evidence(
+                None,
+                status=gap,
+                reason=why,
+                completeness="partial",
+                measurements=None,
+                **ends(1, 2),
+            )
+        )
+    d = suggest_best(ids[:3], relations=pairs, observations=[])
+    assert_that(d.candidate_ids).is_equal_to(tuple(ids[:3]))
+    assert_that(d.preferred_ids).is_equal_to(tuple(ids[:2]) if weak else ())
+    if weak:
+        reasons = [r for r in d.rule_results if r.set_aside_id == ids[2]]
+        assert_that(reasons).is_length(1)
+    d = suggest_best(ids, relations=[*pairs, right], observations=[])
+    assert_that(d.status).is_equal_to("insufficient_evidence")
+    assert_that(d.rule_results[0].reason.lower()).contains(gap.replace("_", " "))
+    assert_that(d.rule_results[-1].reason).contains("Direct evidence")
+
+
+def test_open_reason() -> None:
+    """An actual blocker comes before a win or a generic summary."""
+    files = sorted([FIRST, SECOND, snapshots("c")], key=lambda f: f.fingerprint)
+    ids = [f.fingerprint for f in files]
+    reads = [
+        _read(files[0], _CAMERA, dto(_DATE)),
+        _read(files[1]),
+        _read(files[2], _CAMERA),
+    ]
+    pairs = [
+        evidence(
+            Tier.IDENTICAL_CONTENT,
+            a=ids[0],
+            b=ids[i],
+            snapshots_a=files[0],
+            snapshots_b=files[i],
+        )
+        for i in [1, 2]
+    ]
+    d = suggest_best(ids, relations=pairs, observations=reads)
+    assert_that(d.preferred_ids).is_empty()
+    assert_that(d.rule_results[0].reason).contains("more metadata")

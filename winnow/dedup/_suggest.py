@@ -5,13 +5,14 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from graphlib import CycleError, TopologicalSorter
-from typing import Literal, NamedTuple, get_args
+from typing import Literal, NamedTuple
 
 from winnow.dedup.align import ALIGNMENT_TOLERANCE_PX
 from winnow.models import evidence as ev
 from winnow.models import relations as rel
 from winnow.models.evidence import Claim, Observation, ParseStatus, SourceKind
-from winnow.models.relations import PairEvidence, RelationReason, RelationTier
+from winnow.models.relations import ComparisonStatus, PairEvidence, RelationReason
+from winnow.models.relations import RelationTier as Tier
 from winnow.models.suggestion import BestCopyDecision, CopyEvidence, Rule, RuleResult
 from winnow.models.suggestion import SuggestionStatus as Status
 
@@ -56,17 +57,20 @@ class _Facts:
             if isinstance(value, ev.TimeValue):
                 self.read &= (value.fraction_digits or 0) <= 6
                 partial = value.precision in (ev.Precision.YEAR, ev.Precision.MONTH)
-                text = (
-                    value.render()
-                    if partial
-                    else f"{value.wall}/{value.offset_minutes}"
-                )
+                wall = value.wall.replace(microsecond=0)
+                text = value.render() if partial else str(wall)
+                if value.offset_minutes is not None:
+                    self.add(o.claim, key + " offset", str(value.offset_minutes))
+                if value.wall.microsecond:
+                    self.add(o.claim, key + " subseconds", str(value.wall.microsecond))
             else:
                 text = value.strip()
             if o.claim == Claim.DEVICE:
                 key, text = key.removeprefix("camera"), text.casefold()
-            old = self.values.setdefault((o.claim, key), text)
-            self.conflict |= not text or old != text
+            self.add(o.claim, key, text)
+
+    def add(self, claim: Claim, key: str, text: str) -> None:
+        self.conflict |= not text or self.values.setdefault((claim, key), text) != text
 
 
 class _Result(NamedTuple):
@@ -86,118 +90,104 @@ _SCALE_LIMIT = 1 + ALIGNMENT_TOLERANCE_PX / 640
 _DURATION_TOLERANCE = 0.01  # Container clocks can round to centiseconds.
 _EXTRA = {f"{side}_{rel.OTHER_PICTURES_WARNING}": side for side in "ab"}
 _TIE, _TRADE = Status.TIE, Status.INCOMPARABLE
+_UNSAFE = _Result("content", "Colours or other pictures could not be compared.")
+_SMALL = _Result("content", "Further pictures in smaller copy.", status=_TRADE)
 _SCALED = _Result("content", "Native resolution is unknown after resizing.")
 _BYTES = _Result("comparison", "Identical bytes.", status=_TIE)
 _EQUAL = _Result("encoding", "No evidence of fewer lossy generations.", status=_TIE)
 _UNKNOWN = _Result("metadata", "Metadata was not read completely.")
 _CONFLICT = _Result("metadata", "Metadata values conflict.", status=_TRADE)
 _BOTH = _Result("metadata", "Each keeps different metadata.", status=_TRADE)
+_SIMILAR = _Result("comparison", "Only similar. The full frame was not verified.")
+_MISS = _Result("comparison", "No match.")
+_UNMATCHED = {
+    ComparisonStatus.NO_MATCH: _MISS,
+    ComparisonStatus.INCONCLUSIVE: _Result("comparison", "Comparison inconclusive."),
+    ComparisonStatus.UNTESTED: _Result("comparison", "Untested pair."),
+}
+_MISSING = _Result("comparison", "Missing direct comparison.")
+_NEED_TWO = RuleResult(rule="comparison", reason="Need two comparable files.")
+_INCOMPLETE = RuleResult(rule="comparison", reason="Direct evidence is incomplete.")
 
 
 def _preference(p: PairEvidence, a: _Facts, b: _Facts) -> _Result:
-    if not p.tier:
-        return _Result("comparison", f"No verified match ({p.status}).")
     if not a.read or not b.read:
         return _UNKNOWN
-    x, y = p.a, p.b
-    if len(b.values) > len(a.values):
-        a, b, x, y = b, a, y, x
     if a.conflict or b.conflict:
         return _CONFLICT
+    if a.duration and b.duration and abs(a.duration - b.duration) > _DURATION_TOLERANCE:
+        return _Result("content", "Duration differs.", status=_TRADE)
+    x = p.a
+    if len(b.values) > len(a.values):
+        a, b, x = b, a, p.b
     if a.values != b.values and not b.values.items() <= a.values.items():
         conflict = any(a.values.get(k, v) != v for k, v in b.values.items())
         return _CONFLICT if conflict else _BOTH
-    return _choose(p, a, b, x, y)
-
-
-def _choose(p: PairEvidence, a: _Facts, b: _Facts, x: str, y: str) -> _Result:
-    more = len(a.values) > len(b.values)
     acquired = a.acquisition == _CAPTURE and not b.acquisition
     capped = p.reason == RelationReason.SCREEN_CAPTURE
-    m = p.measurements
-    if capped or bool(a.screens) != bool(b.screens):
+    marked = bool(a.screens) != bool(b.screens)
+    if capped or (marked and p.tier != Tier.IDENTICAL_CONTENT):
         valid = capped and acquired and b.screens and not a.screens
         if not valid or not b.screens.issuperset(p.observation_ids):
             return _Result("provenance", "Screen capture source is uncertain.")
+    return _content(p, a, b, x, acquired)
+
+
+def _content(p: PairEvidence, a: _Facts, b: _Facts, x: str, acquired: bool) -> _Result:
+    m = p.measurements
     holder = _EXTRA.get(p.warnings[0]) if p.warnings else None
     if p.warnings and (not holder or len(set(p.warnings)) != 1):
-        return _Result("content", "Colours or other pictures could not be compared.")
+        return _UNSAFE
     if m and not (
-        m.frame_match
-        and m.corner_error_px is not None
-        and m.covered_without_changes
-        and (p.tier == RelationTier.SAME_PICTURE or capped)
+        m.frame_match and m.corner_error_px is not None and m.covered_without_changes
     ):
-        note = " One file keeps more metadata." if more else ""
-        return _Result("content", "Frame or colours differ." + note, status=_TRADE)
-    winner = x if more else None
-    if holder:
-        extra = p.a if holder == "a" else p.b
-        if more and extra != x:
-            return _Result("content", "More tags but fewer pictures.", status=_TRADE)
-        winner = extra
-    if a.duration and b.duration and abs(a.duration - b.duration) > _DURATION_TOLERANCE:
-        longer = x if a.duration > b.duration else y
-        if p.tier == RelationTier.IDENTICAL_CONTENT or (winner and winner != longer):
-            return _Result("content", "Duration conflicts.", status=_TRADE)
-        winner = longer
-    return _content(p, more, acquired, winner)
+        return _Result("content", "Frame or colours differ.", status=_TRADE)
+    extra = (p.a if holder == "a" else p.b) if holder else None
+    if p.tier == Tier.IDENTICAL_CONTENT and (a.screens or b.screens) and not acquired:
+        return _EQUAL
+    if acquired and (not extra or extra == x):
+        return _Result("provenance", "Keeps camera and capture time.", x)
+    return _extent(p, a, b, x, extra)
 
 
-def _content(
-    p: PairEvidence, more: bool, acquired: bool, winner: str | None
+def _extent(
+    p: PairEvidence, a: _Facts, b: _Facts, x: str, extra: str | None
 ) -> _Result:
-    if acquired:
-        return _Result("provenance", "Keeps camera and capture time.", winner)
     t = p.measurements.transform if p.measurements else None
-    smaller_a = t and max(t.scale_x, t.scale_y) > _SCALE_LIMIT
-    smaller_b = t and min(t.scale_x, t.scale_y) < 1 / _SCALE_LIMIT
-    if winner:
-        why = "Further pictures" if p.warnings else "Longer duration"
-        if more:
-            why = "More metadata"
-        smaller = smaller_a if winner == p.a else smaller_b
+    small_a = t and max(t.scale_x, t.scale_y) > _SCALE_LIMIT
+    small_b = t and min(t.scale_x, t.scale_y) < 1 / _SCALE_LIMIT
+    if len(a.values) != len(b.values):
+        tags = ", ".join(sorted(k for _, k in a.values.keys() - b.values.keys()))
+        why = f"One file keeps more metadata ({tags})."
+        smaller = small_a if x == p.a else small_b
         if smaller:
-            return _Result("content", why + " in the smaller copy.", status=_TRADE)
-        return _Result("metadata" if more else "content", why + ".", winner)
-    return _SCALED if smaller_a or smaller_b else _EQUAL
+            why += " It is the smaller copy."
+        if extra:
+            why += " Further pictures also differ."
+        return _Result("metadata", why, status=_TRADE)
+    if extra:
+        smaller = small_a if extra == p.a else small_b
+        return _SMALL if smaller else _Result("content", "Further pictures.", extra)
+    return _SCALED if small_a or small_b else _EQUAL
 
 
 def _compare(p: PairEvidence, a: _Facts, b: _Facts) -> _Result:
+    if p.tier is Tier.IDENTICAL_BYTES:
+        return _BYTES
+    if not p.tier:
+        return _UNMATCHED[p.status]
+    if p.tier is Tier.SIMILAR and p.reason != RelationReason.SCREEN_CAPTURE:
+        return _SIMILAR
     result = _preference(p, a, b)
-    if p.decoded_a and p.decoded_b and p.tier != RelationTier.IDENTICAL_CONTENT:
+    note = " Software differs." if a.software != b.software else ""
+    if p.decoded_a and p.decoded_b and p.tier != Tier.IDENTICAL_CONTENT:
         left, right = a.content(p.decoded_a), b.content(p.decoded_b)
         if left != right:
-            keys = sorted(k for k in left.keys() & right.keys() if left[k] != right[k])
-            if keys:
-                note = ", ".join(_FIELDS[k] for k in keys)
-                why = f"{result.reason} Different {note}."
-                result = _Result("content", why, status=_TRADE)
-    if a.software != b.software:
-        return result._replace(reason=result.reason + " Software differs.")
-    return result
-
-
-def _status(
-    losses: dict[str, dict[str, _Result]],
-    ties: dict[str, set[str]],
-    problems: dict[_Result, tuple[str, str]],
-) -> tuple[Status, tuple[str, ...], str]:
-    top = tuple(k for k in losses if not losses[k])
-    try:
-        TopologicalSorter(losses).prepare()
-    except CycleError:
-        return Status.INCOMPARABLE, (), "Preferences form a cycle."
-    if len(losses) < 2:
-        return Status.INSUFFICIENT_EVIDENCE, (), "Need two files to compare."
-    leaders = set(top)
-    if any(ties[k] != leaders - {k} for k in top) or any(
-        not leaders <= wins.keys() for wins in losses.values() if wins
-    ):
-        if any(r.status == Status.INCOMPARABLE for r in problems):
-            return Status.INCOMPARABLE, (), ""
-        return Status.INSUFFICIENT_EVIDENCE, (), "Direct evidence is incomplete."
-    return (Status.UNIQUE if len(top) == 1 else Status.TIE), top, ""
+            shared = left.keys() & right.keys()
+            fields = [_FIELDS[k] for k in sorted(shared) if left[k] != right[k]]
+            if fields:
+                note += f" Different {', '.join(fields)}."
+    return result._replace(reason=result.reason + note) if note else result
 
 
 def _inspect(
@@ -226,6 +216,47 @@ def _inspect(
     return facts
 
 
+_Graph = dict[str, dict[str, _Result]]
+
+
+def _priority(r: _Result) -> tuple[int, bool, bool, str]:
+    rank = (_TRADE, Status.INSUFFICIENT_EVIDENCE, _TIE).index(r.status)
+    return rank, r.rule == "comparison", r == _MISSING, r.reason
+
+
+def _decide(
+    edges: _Graph, losses: dict[str, set[str]], rows: list[RuleResult]
+) -> tuple[Status, tuple[str, ...]]:
+    """Every leader must tie all other leaders and directly beat everyone else."""
+    if len(losses) < 2:
+        return Status.INSUFFICIENT_EVIDENCE, ()
+    try:
+        TopologicalSorter(losses).prepare()
+    except CycleError:
+        rows.append(RuleResult(rule="comparison", reason="Preferences form a cycle."))
+        return _TRADE, ()
+    top = tuple(k for k in losses if not losses[k])
+    examples: dict[_Result, tuple[str, str]] = {}
+    for a in top:
+        links = edges[a]
+        for b, r in links.items():
+            if b not in losses or r.winner or (b < a and not losses[b]):
+                continue
+            if r.status == _TIE and losses[b]:
+                r = _Result("comparison", "A leader ties a losing copy.")
+            pair = (a, b) if a < b else (b, a)
+            if r not in examples or pair < examples[r]:
+                examples[r] = pair
+        if _MISSING not in examples and (missing := losses.keys() - links.keys() - {a}):
+            b = min(missing)
+            examples[_MISSING] = (a, b) if a < b else (b, a)
+    order = sorted(examples, key=_priority)
+    rows.extend(r.explain(examples[r]) for r in order)
+    if order and order[0].status != _TIE:
+        return order[0].status, ()
+    return (Status.UNIQUE if len(top) == 1 else _TIE), top
+
+
 def suggest_best(
     candidates: Iterable[str],
     *,
@@ -233,41 +264,40 @@ def suggest_best(
     observations: Iterable[CopyEvidence],
     policy: Literal[1] = 1,
 ) -> BestCopyDecision:
-    """Require direct ties among leaders and direct wins over all other members."""
+    """Compare directly connected copies, setting aside merely similar members."""
     ids = tuple(sorted(candidates))
-    facts = _inspect(ids, observations)
-    for missing in set(ids) - facts.keys():
-        facts[missing] = _Facts()
-    losses: dict[str, dict[str, _Result]] = {k: {} for k in ids}
-    ties: dict[str, set[str]] = {k: set() for k in ids}
-    seen: dict[str, set[str]] = {k: set() for k in ids}
-    examples: dict[_Result, tuple[str, str]] = {}
+    facts = {k: _Facts() for k in ids} | _inspect(ids, observations)
+    edges: _Graph = {k: {} for k in ids}
+    losses: dict[str, set[str]] = {k: set() for k in ids}
+    strong: set[str] = set()
+    weak: set[str] = set()
     for pair in relations:
         a, b = pair.a, pair.b
-        if a not in seen or b not in seen or b in seen[a]:
+        if a not in edges or b not in edges or b in edges[a]:
             raise ValueError("duplicate or foreign comparison")
-        seen[a].add(b)
-        exact = pair.tier is RelationTier.IDENTICAL_BYTES
-        r = _BYTES if exact else _compare(pair, facts[a], facts[b])
+        r = _compare(pair, facts[a], facts[b])
+        if pair.tier or r is _MISS:
+            members = weak if r is _SIMILAR or r is _MISS else strong
+            members.update((a, b))
+        edges[a][b] = edges[b][a] = r
         if r.winner:
-            losses[b if r.winner == a else a][r.winner] = r
-        else:
-            if r.status == Status.TIE:
-                ties[a].add(b)
-                ties[b].add(a)
-            if r not in examples or (a, b) < examples[r]:
-                examples[r] = a, b
-    status, top, reason = _status(losses, ties, examples)
-    # Keep one direct witness per loss and per distinct blocker or tie.
-    rows = [r.explain(edge) for r, edge in examples.items()]
+            losses[b if r.winner == a else a].add(r.winner)
+    aside = sorted(weak - strong)
+    for k in aside:
+        del losses[k]
+    rows: list[RuleResult] = []
+    status, top = _decide(edges, losses, rows)
     for loser, wins in losses.items():
         if wins:
             winner = top[0] if top else min(wins)
-            rows.append(wins[winner].explain((min(winner, loser), max(winner, loser))))
-    if reason:
-        rows.append(RuleResult(rule="comparison", reason=reason))
-    order = get_args(Rule).index
-    rows.sort(key=lambda r: (r.preferred_id not in top, order(r.rule), r.pair or ()))
+            edge = min(winner, loser), max(winner, loser)
+            rows.append(edges[loser][winner].explain(edge))
+    for k in aside:
+        weak_pair = _SIMILAR if _SIMILAR in edges[k].values() else _MISS
+        why = weak_pair.reason + " Excluded from the choice."
+        rows.append(RuleResult(rule="comparison", reason=why, set_aside_id=k))
+    if status == Status.INSUFFICIENT_EVIDENCE:
+        rows.append(_NEED_TWO if len(losses) < 2 else _INCOMPLETE)
     refs = {i for f in facts.values() for i in f.ids | f.screens}
     return BestCopyDecision(
         policy_version=policy,
