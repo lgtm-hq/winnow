@@ -211,19 +211,43 @@ def _derive(
     return pair
 
 
+def _unfinished(pair: PairEvidence) -> bool:
+    return pair.reason is RelationReason.INCOMPLETE and pair.measurements is None
+
+
+def _confirmed(
+    measured: PairEvidence,
+    again: PairEvidence | None,
+    groups: tuple[_Group, _Group],
+    good: Mapping[str, ScanFile],
+) -> bool:
+    """Tell whether other files of both groups did not finish either."""
+    if again is None or not _unfinished(again):
+        return False
+    for group in groups:
+        ids = _ids(group)
+        (used,) = {measured.a, measured.b}.intersection(ids)
+        other = {again.a, again.b}.intersection(ids)
+        spare = any(i in good for i in ids if i != used)
+        if len(other) != 1 or (spare and used in other):
+            return False
+    return True
+
+
 def between(
     measured: PairEvidence,
     first: _Group,
     second: _Group,
     good: Mapping[str, ScanFile],
     *,
-    settled: bool = False,
+    again: PairEvidence | None = None,
 ) -> CopyPairs[PairEvidence | Remeasure]:
     """Expand a compare_images result. A singleton is given by its snapshot ID.
 
     A comparison that did not finish can be the fault of one file on the disk, so
-    it says nothing about the copies. Compare another member first, and set
-    ``settled`` when that did not finish either.
+    it says nothing about the copies. Compare once more with another member of
+    each group that has one. When that finishes, expand it instead. When it does
+    not, pass it as ``again``, and the result counts for all.
 
     Raises:
         ValueError: If the pair does not join the two groups, or its result says
@@ -237,12 +261,9 @@ def between(
         or set(_ids(first)).intersection(_ids(second))
     ):
         raise ValueError("measurement must join two disjoint groups")
-    unfinished = (
-        measured.reason is RelationReason.INCOMPLETE
-        and measured.measurements is None
-        and not settled
-    )
-    if unfinished or measured.reason in (
+    if (
+        _unfinished(measured) and not _confirmed(measured, again, (first, second), good)
+    ) or measured.reason in (
         RelationReason.FILE_CHANGED,
         RelationReason.CANDIDATE_CAP,
     ):

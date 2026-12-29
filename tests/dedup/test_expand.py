@@ -12,7 +12,7 @@ from PIL import Image
 from scripts.relationship_cases import _family_picture, _p3
 from tests.hash.test_colour import _export
 from tests.models.test_evidence import _observation
-from tests.relation_support import CONTENT
+from tests.relation_support import CONTENT, FIRST, SECOND, evidence, measured
 from winnow.dedup.compare import compare_images
 from winnow.dedup.expand import Remeasure, between, within
 from winnow.dedup.finder import CandidateBatch, CandidatePair
@@ -21,12 +21,13 @@ from winnow.media.readers import ExifReader
 from winnow.models import evidence as ev
 from winnow.models.media import MediaType
 from winnow.models.relations import (
+    ComparisonMethod,
     MetadataDifference,
     PairEvidence,
     RelationReason,
     RelationTier,
 )
-from winnow.models.scan import FileInspection
+from winnow.models.scan import FileInspection, ScanFile
 from winnow.pipeline.scan import find_exact, scan_inventory
 
 
@@ -115,27 +116,29 @@ def test_every_representative(tmp_path: Path, case: str) -> None:
             files, [CandidateBatch((hint,))], screen_captures=markers
         )
         expected[pair.a, pair.b] = pair
-    for measured in expected.values():
+    for result in expected.values():
+        (again,) = [
+            p for p in expected.values() if not {p.a, p.b} & {result.a, result.b}
+        ]
         for one, two in ((x, y), (y, x)):
-            pairs = between(measured, one, two, good, settled=True)
+            pairs = between(result, one, two, good, again=again)
             assert_that(len(pairs)).is_equal_to(4)
             assert_that({(p.a, p.b) for p in pairs}).is_equal_to(set(expected))
             assert_that(list(pairs)).is_equal_to(list(pairs))
             for p in pairs:
-                turned = (p.a in x.member_ids) != (measured.a in x.member_ids)
+                turned = (p.a in x.member_ids) != (result.a in x.member_ids)
                 if case == "edit" and turned:
                     assert_that(p).is_equal_to(Remeasure(p.a, p.b))
                 else:
                     assert_that(p).is_equal_to(expected[p.a, p.b])
-        single = measured.a if measured.a in y.member_ids else measured.b
-        singles = list(between(measured, x, single, good, settled=True))
+        single = result.a if result.a in y.member_ids else result.b
+        (lone,) = [p for p in expected.values() if single in (p.a, p.b) and p != result]
+        singles = list(between(result, x, single, good, again=lone))
         assert_that(singles).is_equal_to([p for p in pairs if single in (p.a, p.b)])
-        remaining = {i: f for i, f in good.items() if i != measured.a}
-        assert_that(len(between(measured, x, y, remaining, settled=True))).is_equal_to(
-            2
-        )
-        for p in between(measured, x, y, remaining, settled=True):
-            assert_that((p.a, p.b)).does_not_contain(measured.a)
+        remaining = {i: f for i, f in good.items() if i != result.a}
+        assert_that(len(between(result, x, y, remaining, again=again))).is_equal_to(2)
+        for p in between(result, x, y, remaining, again=again):
+            assert_that((p.a, p.b)).does_not_contain(result.a)
 
 
 def test_inside(tmp_path: Path) -> None:
@@ -211,7 +214,72 @@ def test_unfit_results_and_files(tmp_path: Path) -> None:
         unfit = pair.model_copy(update=update)
         with pytest.raises(ValueError, match="no reusable"):
             between(unfit, pair.a, side, good)
-    assert_that(len(between(unfit, pair.a, side, good, settled=True))).is_equal_to(3)
+    rest = [i for i in side.member_ids if i != pair.b]
+    second = unfit.model_copy(update={"b": rest[0]})
+    finished = second.model_copy(update={"reason": None})
+    foreign = unfit.model_copy(update={"a": rest[0], "b": rest[1]})
+    for again in (None, unfit, finished, foreign):
+        with pytest.raises(ValueError, match="no reusable"):
+            between(unfit, pair.a, side, good, again=again)
+    assert_that(between(unfit, pair.a, side, good, again=second)).is_length(3)
+    # A group without another good file cannot be asked again with one.
+    alone = {i: f for i, f in good.items() if i not in rest}
+    assert_that(between(unfit, pair.a, side, alone, again=unfit)).is_length(1)
+    flat = unfit.model_copy(update={"measurements": measured()})
+    assert_that(between(flat, pair.a, side, good)).is_length(3)
+
+
+def test_files_and_groups_must_fit(tmp_path: Path) -> None:
+    """Files of other bytes, old inspections and mixed groups are refused."""
+    entries = []
+    for name in "abcd":
+        path = tmp_path / name
+        path.write_bytes(b"same" if name in "ab" else b"else")
+        entries.append((ev.FileSnapshot.from_stat(path, path.stat()), MediaType.IMAGE))
+    inventory = find_exact(scan_inventory(tmp_path, entries))
+    good = {row.id or "": row for row in inventory.files}
+    x, y = inventory.exact_clusters
+    a, b = x.member_ids
+    mixed = x.model_copy(update={"member_ids": (a, y.member_ids[0])})
+    with pytest.raises(ValueError, match="does not belong"):
+        within(mixed, good)
+    other = good[b].snapshot
+    facts = ev.EvidenceSet(snapshot=other, observations=(), issues=())
+    old = good[a].model_copy(update={"evidence_json": facts.model_dump_json()})
+    with pytest.raises(ValueError, match="stale"):
+        within(x, good | {a: old})
+    (pair,) = within(x, good)
+    joined = pair.model_copy(update={"b": y.member_ids[0]})
+    with pytest.raises(ValueError, match="different bytes"):
+        between(joined, x, y, good)
+    with pytest.raises(ValueError, match="disjoint"):
+        between(pair, x, x, good)
+
+
+def test_an_exact_answer_is_not_judged_by_its_picture() -> None:
+    """Only the pass that decided can be judged again."""
+    visual = evidence(RelationTier.SAME_PICTURE, measurements=measured())
+    exact = visual.model_copy(
+        update={
+            "method": ComparisonMethod.DECODED_CONTENT,
+            "tier": RelationTier.IDENTICAL_CONTENT,
+        }
+    )
+    good = {
+        s.fingerprint: ScanFile(
+            id=s.fingerprint,
+            path=Path(s.before.path.name),
+            snapshot=s.before,
+            media_type=MediaType.IMAGE,
+            size=s.before.size,
+        )
+        for s in (FIRST, SECOND)
+    }
+    (derived,) = between(exact, exact.a, exact.b, good)
+    assert_that(derived).is_instance_of(PairEvidence)
+    assert_that(getattr(derived, "tier", None)).is_equal_to(
+        RelationTier.IDENTICAL_CONTENT
+    )
 
 
 def test_only_stored_metadata_can_differ(tmp_path: Path) -> None:
@@ -230,13 +298,25 @@ def test_only_stored_metadata_can_differ(tmp_path: Path) -> None:
     inventory = find_exact(scan_inventory(tmp_path, entries))
     for row in inventory.files:
         facts = collect_evidence(tmp_path / row.path, readers=[ExifReader()])
-        facts = facts.model_copy(update={"snapshot": row.snapshot})
+        marks = tuple(
+            _observation(claim=claim, source=source, raw=row.path.name, locator="name")
+            for claim, source in (
+                (ev.Claim.CAPTURE_TIME, ev.SourceKind.FILENAME),
+                (ev.Claim.SCREEN_CAPTURE, ev.SourceKind.EXIF),
+            )
+        )
+        facts = facts.model_copy(
+            update={
+                "snapshot": row.snapshot,
+                "observations": facts.observations + marks,
+            }
+        )
         result = FileInspection(evidence=facts, capture=None, metadata_read=True)
         good[row.id or ""] = row.inspected(result)
     (cluster,) = inventory.exact_clusters
     (pair,) = within(cluster, good)
     assert_that(pair.metadata_differences).is_empty()
-    (measured,) = [
+    (compared,) = [
         p
         for p in compare_images(
             {tmp_path / f.path: f.snapshot for f in inventory.files if f.snapshot},
@@ -244,7 +324,7 @@ def test_only_stored_metadata_can_differ(tmp_path: Path) -> None:
         )
     ]
     last = inventory.files[-1].id or ""
-    for derived in between(measured, cluster, last, good):
+    for derived in between(compared, cluster, last, good):
         if not isinstance(derived, PairEvidence):
             raise AssertionError(derived)
         names = [d.name for d in derived.metadata_differences]
