@@ -21,6 +21,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+## [0.48.0] - 2026-12-29
+
+### Added
+
+- **hash**: prove that two photos have exactly the same content (#646) (2979e00)
+
+### Fixed
+
+- **fs**: stop clean when it cannot confirm its folder (#649) (3cfbf15)
+
 ## [0.47.1] - 2026-12-29
 
 ### Fixed
