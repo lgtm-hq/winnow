@@ -24,7 +24,7 @@ from loguru import logger
 from PIL import ExifTags, Image, TiffImagePlugin
 
 from winnow._image_open import EXIF_READ_ERRORS, png_cicp
-from winnow.hash._colour import to_srgb
+from winnow.hash._colour import UNKNOWN_COLOURS, names_other_colours, to_srgb
 
 HASH_PROFILE_ID: Final[str] = "orientation"
 """Name of the preprocessing applied before a perceptual hash."""
@@ -180,7 +180,7 @@ def _normalize(
         if convert_colour
         else (source, None)
     )
-    if warning:
+    if warning and (independent or for_hash):  # A comparison returns it instead.
         logger.warning(
             "Unsupported colour profile in {}, treating as sRGB",
             getattr(image, "filename", "") or "in-memory image",
@@ -190,6 +190,8 @@ def _normalize(
     if upright is not image:
         for key in (*_EXIF_INFO_KEYS, *_XMP_INFO_KEYS):
             upright.info.pop(key, None)
+        if not convert_colour and names_other_colours(exif):
+            upright.info[UNKNOWN_COLOURS] = True
     return NormalizedImage(
         image=upright,
         colour_warning=warning,

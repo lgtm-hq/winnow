@@ -6,6 +6,7 @@ from io import BytesIO
 from itertools import combinations
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -16,7 +17,7 @@ from scripts.relationship_cases import _family_picture, _levels
 from tests.relation_support import FIRST, SECOND, A, B, snapshots
 from tests.relationship_support import GeneratedCases
 from winnow import dedup
-from winnow.dedup import verify
+from winnow.dedup import align_picture_pair, measure, verify
 from winnow.dedup.align import (
     axis_scale_tolerance,
     coverage_tolerance,
@@ -521,4 +522,44 @@ def test_missing_text_in_a_plain_margin() -> None:
     pair = _verify(sheet, sheet.crop((0, 13, 1280, 960)))
     assert_that(pair.tier).is_equal_to(RelationTier.SAME_PICTURE)
     assert_that(pair.measurements).has_covered_without_changes(True)
+    assert_that(pair.unchanged).is_false()
+
+
+def test_full_frame_never_realigns() -> None:
+    """A second shift on either grid could hide the missing strip again."""
+    a = _family_picture(1)
+    b = a.copy()
+    ImageDraw.Draw(b).rectangle((95, 95, 150, 150), "black")
+    fit = align_picture_pair(a, a)
+    with (
+        patch.object(measure, "_changed_regions", return_value=(0, [])),
+        patch.object(measure, "_refine_target", side_effect=AssertionError),
+        patch.object(measure, "_local_shift", side_effect=AssertionError),
+        patch.object(measure, "_strokes", wraps=measure._strokes) as strokes,
+    ):
+        measure._measure_ordered(a, b, fit, points=17, swapped=False, full=True)
+    assert_that(strokes.called).is_true()
+
+
+def test_full_frame_must_be_clean_before_mapping() -> None:
+    """A passing tier alone cannot rescue a frame on either grid."""
+    a = _family_picture(1)
+    clean = measure_picture_pair(a, a).model_copy(update={"frame_match": None})
+    marked = clean.model_copy(update={"changed_area_unmapped": 0.1})
+    for steps in ([marked], [clean, marked]):
+        with patch.object(measure, "_measure_ordered", side_effect=steps):
+            result = measure_picture_pair(a, a, bounds=dedup.DEFAULT_COMPARISON_PROFILE)
+        assert_that(result.frame_match).is_none()
+
+
+def test_black_paper_can_lose_the_frame() -> None:
+    """Equal areas and verdicts must keep the less certain frame."""
+    page = _drawing("SALE", "white")
+    white = measure_picture_pair(_family_picture(1), _family_picture(1))
+    black = white.model_copy(update={"frame_match": None})
+    with patch.object(verify, "measure_picture_pair", side_effect=[white, black]):
+        pair = dedup.verify_image_pair(
+            page, page, snapshots_first=FIRST, snapshots_second=SECOND
+        )
+    assert_that(pair.tier).is_equal_to(RelationTier.SAME_PICTURE)
     assert_that(pair.unchanged).is_false()
