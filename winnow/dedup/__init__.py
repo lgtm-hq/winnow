@@ -1,9 +1,4 @@
-"""Duplicate detection and quality-comparison domain.
-
-Exposes the perceptual-hash duplicate finder (:class:`DuplicateFinder`) and the
-quality comparator (:class:`QualityComparator`) used to group similar media files
-and select the best copy to keep.
-"""
+"""Duplicate detection and advisory preservation suggestions."""
 
 from __future__ import annotations
 
@@ -24,6 +19,7 @@ from winnow.dedup.quality import (
     QualityWeights,
     RankedMedia,
     SharpnessProvider,
+    suggest_best,
 )
 from winnow.dedup.sharpness import laplacian_sharpness
 from winnow.dedup.verify import DEFAULT_COMPARISON_PROFILE, verify_image_pair
@@ -46,5 +42,6 @@ __all__ = [
     "hashed_files_from_batch",
     "laplacian_sharpness",
     "measure_picture_pair",
+    "suggest_best",
     "verify_image_pair",
 ]

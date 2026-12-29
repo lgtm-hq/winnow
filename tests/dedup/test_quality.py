@@ -7,13 +7,23 @@ from pathlib import Path
 
 import pytest
 from assertpy import assert_that
+from PIL import Image, ImageCms, ImageOps
 
+from tests.dedup.test_compare import _scan
+from tests.hash.orientation_support import upright_picture
+from tests.media.readers.test_exif import _rational
+from winnow._image_open import register_heif_decoder
+from winnow.dedup import suggest_best
 from winnow.dedup.quality import (
     QualityComparator,
     QualityWeights,
 )
 from winnow.exceptions import DuplicateError
+from winnow.media.evidence import collect_evidence
+from winnow.media.readers import ExifReader
+from winnow.models import CopyEvidence
 from winnow.models.duplicates import DuplicateGroup
+from winnow.models.evidence import snapshot_fingerprint
 from winnow.models.media import MediaFile, MediaMetadata, MediaType
 
 _CREATED = datetime(2021, 6, 1, 12, 0, 0)
@@ -244,3 +254,124 @@ def test_invalid_weights_are_rejected(
     """Weight validation happens on construction of ``QualityWeights``."""
     with pytest.raises(DuplicateError, match=match):
         QualityWeights(**kwargs)
+
+
+@pytest.mark.parametrize("case", "upscale message noisy lossless".split())
+def test_upscaled_stripped_copy_never_beats_original(tmp_path: Path, case: str) -> None:
+    """The camera and date survive on the source despite larger or sharper copies."""
+    src, dst = tmp_path / "source.jpg", tmp_path / "export"
+    upright_picture().save(src, quality=85, exif=_tags("Canon", "EOS"))
+    with Image.open(src) as im:
+        im.info.clear()
+        if case == "lossless":
+            im.save(dst, "PNG")
+        elif case == "message":
+            im.resize((320, 240)).save(dst, "JPEG", quality=50)
+        else:
+            large = im.resize((1280, 960), Image.Resampling.BICUBIC)
+            if case == "noisy":
+                for x in range(0, 1280, 8):
+                    large.putpixel((x, x % 960), (0, 0, 0))
+            large.save(dst, "JPEG", quality=98)
+    assert_that(_check([src, dst], True, "camera")).is_equal_to(3)
+
+
+def _tags(make: str, model: str) -> Image.Exif:
+    exif = Image.Exif()
+    exif[0x010F], exif[0x0110] = make, model
+    exif[0x8769] = {0x9003: "2019:07:04 10:10:10"}
+    return exif
+
+
+def _check(paths: list[Path], keep: bool, why: str, *, tie: bool = False) -> int:
+    data = [collect_evidence(p, readers=[ExifReader()]) for p in paths]
+    ids = [str(snapshot_fingerprint(e.snapshot)) for e in data]
+    reads = [CopyEvidence(evidence=e, metadata_read=True) for e in data]
+    d = suggest_best(ids, relations=_scan(paths), observations=reads)
+    expected = (ids[0],) if keep else ()
+    assert_that(d.preferred_ids).is_equal_to(tuple(sorted(ids)) if tie else expected)
+    if keep:
+        assert_that(d.rule_results[0].rule).is_equal_to("provenance")
+    assert_that(" ".join(r.reason for r in d.rule_results).lower()).contains(why)
+    return len(d.observation_ids)
+
+
+@pytest.mark.parametrize(
+    "case", "edit software date heic gps alpha half-alpha profile black white".split()
+)
+def test_export(tmp_path: Path, case: str) -> None:
+    """An editor can add data to a derivative without making it preferable."""
+    register_heif_decoder()
+    src, dst = tmp_path / "source", tmp_path / "export"
+    exif = _tags("Fable", "One")
+    if case == "gps":
+        clock = tuple(_rational(i, 1) for i in [8, 10, 10])
+        exif[0x8825] = {29: "2019:07:04", 7: clock}
+    tags = b"" if case == "date" else exif.tobytes()
+    upright_picture().save(src, "HEIF" if case == "heic" else "JPEG", exif=tags)
+    with Image.open(src) as im:
+        out = im.copy() if case in ("alpha", "gps", "heic") else im.resize((320, 240))
+    out.info.clear()
+    keep = case in ("heic", "gps", "software")
+    if keep:
+        exif = Image.Exif()
+    why = "camera"
+    if case == "date":
+        del exif[0x010F], exif[0x0110]
+        why = "smaller"
+    elif case in ("edit", "software"):
+        exif[0x0131], why = "Editor", "software"
+    elif "alpha" in case:
+        out.putalpha(255)
+        why = "alpha"
+    elif case == "profile":
+        profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB"))
+        out.info["icc_profile"], why = profile.tobytes(), "icc"
+    elif case in ("black", "white"):
+        out, why = ImageOps.expand(out, (0, 24), case), "only similar"
+    fmt = "JPEG" if case == "heic" else "PNG"
+    out.save(dst, fmt, exif=exif.tobytes() if exif else b"")
+    count = _check([src, dst], keep, why, tie=case == "alpha")
+    if case == "gps":
+        assert_that(count).is_equal_to(4)
+    if case == "edit":
+        third = tmp_path / "third.png"
+        out.save(third)
+        _check([src, dst, third], False, why)
+
+
+@pytest.mark.parametrize("tag", ["date", "identifier", "camera"])
+@pytest.mark.parametrize("scale", [1, 2])
+def test_added_tag(tmp_path: Path, tag: str, scale: int) -> None:
+    """Adding isolated metadata cannot make a same-size or enlarged copy win."""
+    src, dst = tmp_path / "source.jpg", tmp_path / "export.png"
+    upright_picture().save(src)
+    tags = _tags("Fable", "One")
+    if tag == "date":
+        del tags[0x010F], tags[0x0110]
+    elif tag == "identifier":
+        tags = Image.Exif()
+        tags[0x8769] = {0xA420: "a" * 32}
+    else:
+        del tags[0x8769]
+    with Image.open(src) as im:
+        im.resize((640 * scale, 480 * scale)).save(dst, exif=tags)
+    _check([src, dst], False, "more metadata")
+
+
+@pytest.mark.parametrize("case", ["icc", "alpha", "crop"])
+def test_stripped_export(tmp_path: Path, case: str) -> None:
+    """An export descriptor does not block the camera source, a crop does."""
+    src, dst = tmp_path / "camera.jpg", tmp_path / "copy.png"
+    profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+    upright_picture().save(src, exif=_tags("Fable", "One"), icc_profile=profile)
+    paths = [src, dst]
+    with Image.open(src) as im:
+        im.info.clear()
+        if case == "alpha":
+            im.putalpha(255)
+        im.save(dst)
+        if case == "crop":
+            paths.append(tmp_path / "crop.png")
+            im.crop((100, 50, 580, 420)).save(paths[-1])
+    _check(paths, case != "crop", "only similar" if case == "crop" else case)

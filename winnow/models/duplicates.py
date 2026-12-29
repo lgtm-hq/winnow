@@ -18,7 +18,7 @@ from winnow.models.media import MediaType
 
 
 class QualityScore(BaseModel):
-    """Quality ranking attributes for a media file."""
+    """Deprecated. Historical score only. Use BestCopyDecision."""
 
     model_config = ConfigDict(validate_assignment=True)
 

@@ -767,6 +767,7 @@ class PairEvidence(PassOutcome):
         calibration_version: The measurement those bounds came from, if any.
         tool_versions: Extractors and decoders used, with their versions.
         metadata_differences: Metadata in which the files differ.
+        observation_ids: Observations behind a screen-capture cap, when supplied.
         warnings: Stable warning codes.
     """
 
@@ -793,6 +794,7 @@ class PairEvidence(PassOutcome):
     calibration_version: Text | None = None
     tool_versions: tuple[NamedValue, ...] = ()
     metadata_differences: tuple[MetadataDifference, ...] = ()
+    observation_ids: tuple[Text, ...] = ()
     warnings: tuple[Text, ...] = ()
 
     @property

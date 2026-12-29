@@ -50,17 +50,20 @@ from winnow.models.relations import (
     PairEvidence,
     RelationTier,
 )
+from winnow.models.suggestion import BestCopyDecision, CopyEvidence
 
 __all__ = [
     "EVIDENCE_SCHEMA_VERSION",
     "MEDIA_METADATA_SCHEMA_VERSION",
     "RELATION_SCHEMA_VERSION",
     "AudioFlag",
+    "BestCopyDecision",
     "CacheSettings",
     "Certainty",
     "Claim",
     "ComparisonProfile",
     "ComparisonStatus",
+    "CopyEvidence",
     "Decision",
     "DuplicateGroup",
     "DuplicatePair",
