@@ -52,7 +52,7 @@ def _f16(n: str, up: int, oris: dict[int, int], cr: int | None = None) -> Hashed
     return HashedFile(Path(n), f"phash:4:{up:04x}", MediaType.IMAGE, None, None, t, c)
 
 
-def _exhaustive(files: list[HashedFile], thr: int) -> dict[Any, Any]:
+def _exhaustive(files: list[HashedFile], threshold: int) -> dict[Any, Any]:
     """Compute exact winning ``(dist, ori, key, key_side)`` for close pairs."""
     xs = sorted(files, key=lambda x: x.path)
     up = [decode_digest(x.perceptual_hash).value for x in xs]
@@ -75,7 +75,7 @@ def _exhaustive(files: list[HashedFile], thr: int) -> dict[Any, Any]:
             if v1 is not None and v2 is not None:
                 cs.append(((v1 ^ v2).bit_count(), code, sd, "content_region", nm))
         d, code, _, key, side = min(cs, key=lambda x: x[:3])
-        if d <= thr:
+        if d <= threshold:
             out[(xs[a].path, xs[b].path)] = (d, code if code < 16 else 1, key, side)
     return out
 
