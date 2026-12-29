@@ -21,6 +21,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+## [0.49.1] - 2026-12-29
+
+### Fixed
+
+- **media**: read video details through the bounded runner (#656) (7851ec3)
+
 ## [0.49.0] - 2026-12-29
 
 ### Added
