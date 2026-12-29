@@ -11,8 +11,8 @@ from __future__ import annotations
 
 import contextlib
 import errno
-import platform
 import os
+import platform
 import shutil
 import stat
 from dataclasses import dataclass, field
