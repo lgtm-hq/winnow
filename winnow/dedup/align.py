@@ -65,8 +65,8 @@ def invert_transform(tr: PictureTransform, sa: _Size, sb: _Size) -> PictureTrans
     )
 
 
-def _canonical_swap(first: Image.Image, second: Image.Image) -> bool:
-    """Order smaller/less-clipped picture first deterministically."""
+def _canonical_swap(first: Image.Image, second: Image.Image) -> bool | None:
+    """Order smaller/less-clipped picture first. None means equal pixels."""
     ka = (first.width * first.height, first.width, first.height)
     kb = (second.width * second.height, second.width, second.height)
     if ka != kb:
@@ -86,7 +86,8 @@ def _canonical_swap(first: Image.Image, second: Image.Image) -> bool:
         return sa > sb
     fa = first if first.mode == "RGB" else first.convert("RGB")
     fb = second if second.mode == "RGB" else second.convert("RGB")
-    return digest(np.asarray(fa)) > digest(np.asarray(fb))
+    da, db = digest(np.asarray(fa)), digest(np.asarray(fb))
+    return None if da == db else da > db
 
 
 def _align_ordered(first: Image.Image, second: Image.Image) -> AlignmentResult:

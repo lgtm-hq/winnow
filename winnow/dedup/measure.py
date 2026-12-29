@@ -582,7 +582,7 @@ def _measure_ordered(
     al: _al.AlignmentResult,
     *,
     points: int,
-    swapped: bool,
+    swapped: bool | None,
     full: bool = False,
 ) -> PictureMeasurements:
     """Measure an already-ordered pair, mirroring when ``swapped``."""
@@ -637,8 +637,10 @@ def _measure_ordered(
         scale = (grid[0] * grid[1]) / (sz[0] * sz[1])
         content = (y1 - y0) * (x1 - x0) * scale
         area, unmapped_area = min(1.0, count / content), min(1.0, unmapped / content)
+    # Inverting twice loses low bits of the original fitted transform.
+    inverse = _al.invert_transform(tr, a_img.size, b_img.size)
     if swapped:
-        tr_o = _al.invert_transform(tr, a_img.size, b_img.size)
+        tr_o = inverse
         ca, cb = al.coverage_b, al.coverage_a
         tm_o = tm.model_copy(update={"source": "b" if from_a else "a"})
         boxes = _map_boxes(raw, grid, box_a, a_img.size, tr.orientation)
@@ -652,6 +654,9 @@ def _measure_ordered(
         complete=True,
         shared_region=True,
         transform=tr_o,
+        reverse_transform=(
+            "equal_pixels" if swapped is None else tr if swapped else inverse
+        ),
         coverage_a=ca,
         coverage_b=cb,
         tone_map=tm_o,
