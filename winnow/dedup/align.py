@@ -14,6 +14,7 @@ from winnow.hash.normalize import INVERSE_ORIENTATION, ORIENTATION_TRANSFORMS
 from winnow.models.relations import PictureTransform
 
 ALIGNMENT_TOLERANCE_PX: Final[float] = 2.0
+"""Exactness in pixels at the working size of 640; larger pictures scale it up."""
 _WORK_SIDE: Final = 640
 _MIN_OVERLAP_PX: Final = 16
 _MAX_ELONGATION: Final = 16
