@@ -7,7 +7,6 @@ import os
 import shutil
 from collections.abc import Callable
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, BinaryIO
 
 import pytest
@@ -22,7 +21,12 @@ from tests.fs.rollback_helpers import (
     refuse_hard_links,
     split_devices,
 )
-from winnow.fs import FileSystemOperationError, FileSystemTransaction, OperationStatus
+from winnow.fs import (
+    FileSystemOperationError,
+    FileSystemTransaction,
+    OperationStatus,
+    _exclusive_rename,
+)
 from winnow.fs import _recovery as recovery_module
 
 A = b"VERSION-A"
@@ -447,8 +451,8 @@ def test_late_bytes_skip_a_private_name_in_use(
         _write_late(monkeypatch, lambda path: path == contested)
         monkeypatch.setattr(
             recovery_module,
-            "uuid4",
-            lambda: SimpleNamespace(hex=next(names)),
+            "private_name",
+            lambda path, end: path.with_name(f".{path.name}.{next(names)}{end}"),
         )
 
     transaction = abort_after(steps)
@@ -505,6 +509,7 @@ def test_empty_files_that_get_a_new_number_on_a_rename_are_undone(
     if cross_device:
         split_devices(monkeypatch)
     working_replace = Path.replace
+    working_exclusive = _exclusive_rename.rename_exclusive
     keep_numbers: list[BinaryIO] = []
 
     def renumber(self: Path, target: str | Path) -> Path:
@@ -515,6 +520,14 @@ def test_empty_files_that_get_a_new_number_on_a_rename_are_undone(
             keep_numbers.append(moved.open("rb"))
             _replace_by_twin(moved, b"")
         return moved
+
+    def renumber_exclusive(source: Path, destination: Path) -> None:
+        """Exclusively rename, and give an empty file a new inode number."""
+        working_exclusive(source, destination)
+        if not (destination.is_symlink() or destination.is_dir()):
+            if not destination.stat().st_size:
+                keep_numbers.append(destination.open("rb"))
+                _replace_by_twin(destination, b"")
 
     def steps(txn: FileSystemTransaction) -> None:
         """Copy, move and delete empty files, also inside a copied folder."""
@@ -527,6 +540,7 @@ def test_empty_files_that_get_a_new_number_on_a_rename_are_undone(
 
     refuse_hard_links(monkeypatch)
     monkeypatch.setattr(Path, "replace", renumber)
+    monkeypatch.setattr(_exclusive_rename, "rename_exclusive", renumber_exclusive)
     transaction = abort_after(steps, backup=backup)
     for handle in keep_numbers:
         handle.close()

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import errno
 import os
-import shutil
 import unicodedata
 from collections.abc import Callable
 from itertools import count
@@ -12,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from winnow.fs import FileSystemTransaction, _compare, _path_ops
+from winnow.fs import FileSystemTransaction, _compare, _exclusive_rename, _path_ops
 
 
 def abort_after(
@@ -57,6 +56,7 @@ def set_aside_files(root: Path) -> list[Path]:
 def split_devices(monkeypatch: pytest.MonkeyPatch) -> None:
     """Make every rename or hard link between two directories raise EXDEV."""
     original_replace = Path.replace
+    original_exclusive = _exclusive_rename.rename_exclusive
     original_link = os.link
 
     def replace(self: Path, target: str | Path) -> Path:
@@ -64,6 +64,12 @@ def split_devices(monkeypatch: pytest.MonkeyPatch) -> None:
         if self.parent != Path(target).parent:
             raise OSError(errno.EXDEV, "cross-device link")
         return original_replace(self, target)
+
+    def exclusive_rename(source: Path, destination: Path) -> None:
+        """Exclusively rename only within one directory."""
+        if source.parent != destination.parent:
+            raise OSError(errno.EXDEV, "cross-device link")
+        original_exclusive(source, destination)
 
     def link(
         src: str | Path,
@@ -77,6 +83,7 @@ def split_devices(monkeypatch: pytest.MonkeyPatch) -> None:
         original_link(src, dst, follow_symlinks=follow_symlinks)
 
     monkeypatch.setattr(Path, "replace", replace)
+    monkeypatch.setattr(_exclusive_rename, "rename_exclusive", exclusive_rename)
     monkeypatch.setattr(os, "link", link)
 
 
@@ -149,7 +156,8 @@ def before_mutation(
         (Path, "unlink"),
         (Path, "mkdir"),
         (os, "link"),
+        (_exclusive_rename, "rename_exclusive"),
         (_path_ops, "remove_tree"),
-        (shutil, "copy2"),
+        (_path_ops, "_copy_file"),
     ):
         monkeypatch.setattr(owner, name, hook(getattr(owner, name)))

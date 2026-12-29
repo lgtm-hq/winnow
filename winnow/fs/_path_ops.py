@@ -12,11 +12,71 @@ import contextlib
 import os
 import shutil
 import stat
+import sys
+import unicodedata
+from collections.abc import Iterator
 from pathlib import Path
 from uuid import uuid4
 
 from winnow.fs._compare import LeaveOut
 from winnow.fs._tree_removal import remove_tree
+
+_LONGEST_NAME = 255
+
+
+class NameTakenError(FileExistsError):
+    """Raised when something that is not ours sits on the name for a new copy."""
+
+
+@contextlib.contextmanager
+def _claim(path: Path) -> Iterator[None]:
+    """Tell a name that was taken apart from every later failure of the copy."""
+    try:
+        yield
+    except FileExistsError as error:
+        raise NameTakenError(error.errno, error.strerror, os.fspath(path)) from error
+
+
+def _copy_file(source: Path, destination: Path) -> None:
+    """Copy one file to a new name with the system's fast copy."""
+    os.lstat(source)  # A source that is gone leaves no empty file behind.
+    with _claim(destination):
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        os.close(os.open(destination, flags, stat.S_IRUSR | stat.S_IWUSR))
+    shutil.copy2(source, destination, follow_symlinks=False)
+
+
+def _is_system_companion(path: str) -> bool:
+    """Return whether macOS made this "._" file for the file copied before it.
+
+    It does so on disks without extended attributes, such as exFAT. Its stored name
+    is then exactly the one asked for. Another spelling belongs to another file.
+    """
+    if sys.platform != "darwin" or not os.path.basename(path).startswith("._"):
+        return False
+    import fcntl  # Windows has no such module.
+
+    try:
+        opened = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        is_file = stat.S_ISREG(os.fstat(opened).st_mode)
+        stored = fcntl.fcntl(opened, fcntl.F_GETPATH, bytes(1024)).rstrip(b"\0")
+    finally:
+        os.close(opened)
+    names = (os.path.basename(os.fsdecode(stored)), os.path.basename(path))
+    return is_file and len({unicodedata.normalize("NFD", n) for n in names}) == 1
+
+
+def _copy_nested_file(source: str, destination: str) -> None:
+    """Copy a file inside a folder that is ours, never over another file of it."""
+    try:
+        _copy_file(Path(source), Path(destination))
+    except NameTakenError:
+        if not _is_system_companion(destination):
+            raise
+        shutil.copy2(source, destination, follow_symlinks=False)
 
 
 def copy_path(
@@ -25,25 +85,60 @@ def copy_path(
     destination: Path,
     leave_out: LeaveOut | None = None,
 ) -> None:
-    """Copy a file, directory, or symlink preserving metadata.
+    """Copy a file, directory, or symlink to a new name, preserving metadata.
 
     Mode and timestamps are preserved via ``copy2``/``copytree``; file
     ownership is not.
 
     Args:
         source: Entry to copy.
-        destination: Path of the copy.
+        destination: Path of the copy. It is created here and never replaced.
         leave_out: Picks the entries beneath a directory that are not copied.
+
+    Raises:
+        NameTakenError: When ``destination`` exists. Whatever is there is not ours.
+            After any other error, what is left there is.
     """
-    if source.is_dir() and not source.is_symlink():
-        shutil.copytree(source, destination, symlinks=True, ignore=leave_out)
+    if source.is_symlink():
+        with _claim(destination):
+            os.symlink(os.readlink(source), destination)
+        shutil.copystat(source, destination, follow_symlinks=False)
         return
-    shutil.copy2(source, destination, follow_symlinks=False)
+    if source.is_dir():
+        # Only the top folder raises this itself. copytree collects what goes wrong
+        # below it, such as two names that differ only in case, as shutil.Error.
+        with _claim(destination):
+            shutil.copytree(
+                source,
+                destination,
+                symlinks=True,
+                ignore=leave_out,
+                copy_function=_copy_nested_file,
+            )
+        return
+    _copy_file(source, destination)
+
+
+def private_name(path: Path, suffix: str) -> Path:
+    """Return a unique hidden name of ours beside a path, cut to a legal length.
+
+    Args:
+        path: Path the name should sit beside and resemble.
+        suffix: Ending that tells what the name is for.
+
+    Returns:
+        Hidden sibling path.
+    """
+    ending = f".{uuid4().hex}{suffix}"
+    room = _LONGEST_NAME - 1 - len(ending)
+    start = os.fsencode(path.name)[:room].decode(errors="ignore")
+    return path.parent / f".{start}{ending}"
 
 
 def path_exists(path: Path) -> bool:
     """Return whether a path exists, including broken symlinks."""
-    return path.exists() or path.is_symlink()
+    # One look: a link that arrives between two would be missed by both.
+    return os.path.lexists(path)
 
 
 def missing_directories(path: Path) -> list[Path]:
@@ -113,7 +208,7 @@ def temporary_path(path: Path) -> Path:
         Hidden sibling path that does not already exist.
     """
     while True:
-        candidate = path.parent / f".{path.name}.{uuid4().hex}.tmp"
+        candidate = private_name(path, ".tmp")
         if not path_exists(candidate):
             return candidate
 

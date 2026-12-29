@@ -7,7 +7,6 @@ import os
 import shutil
 from collections.abc import Callable
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from assertpy import assert_that
@@ -663,8 +662,8 @@ def test_recovery_name_already_taken_is_not_replaced(
     (pair / ".b.taken.rec").write_bytes(C)
     monkeypatch.setattr(
         recovery_module,
-        "uuid4",
-        lambda: SimpleNamespace(hex=next(names)),
+        "private_name",
+        lambda path, end: path.with_name(f".{path.name}.{next(names)}{end}"),
     )
 
     transaction = abort_after(lambda txn: _apply(txn, "copy", pair))
