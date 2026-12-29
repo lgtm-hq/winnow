@@ -10,13 +10,17 @@ commands.
 
 from __future__ import annotations
 
+import shutil
 import sqlite3
+import stat
+import tempfile
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from winnow.config.defaults import user_data_dir
 from winnow.exceptions import SagaError, StorageError
+from winnow.pipeline.saga_rows import SELECT_COMMANDS, SELECT_SESSIONS
 from winnow.pipeline.saga_schema import MIGRATIONS, SCHEMA_STATEMENTS, SCHEMA_VERSION
 from winnow.storage import apply_schema
 
@@ -39,14 +43,25 @@ class SagaStore:
     Args:
         path: Database file, ``":memory:"``, or ``None`` for
             ``user_data_dir() / "sessions.db"`` (parents created on demand).
+        readonly: Inspect an existing file without writing or migrating.
 
     Raises:
         SagaError: If the database cannot be opened or its schema provisioned.
     """
 
-    def __init__(self, path: Path | str | None = None) -> None:
-        self.path: Path | str = _resolve_path(path)
-        self._connection: sqlite3.Connection | None = _open(self.path)
+    def __init__(
+        self, path: Path | str | None = None, *, readonly: bool = False
+    ) -> None:
+        self.path: Path | str
+        self._connection: sqlite3.Connection | None
+        if readonly:
+            self.path = (
+                Path(path) if path is not None else user_data_dir() / DATABASE_NAME
+            )
+            self._connection = _open_readonly(self.path)
+            return
+        self.path = _resolve_path(path)
+        self._connection = _open(self.path)
         try:
             self._initialize_schema()
         except Exception:
@@ -153,6 +168,88 @@ class SagaStore:
                 file_path=None if self.path == MEMORY_PATH else self.path,
                 details=error.context.details,
             ) from error
+
+
+def _refusal(path: Path, reason: str, **details: object) -> SagaError:
+    """Describe a read-only open failure without requiring message parsing."""
+    return SagaError(
+        f"{reason} saga transaction log",
+        operation="saga_log.open_readonly",
+        file_path=path,
+        details={"reason": reason, **details},
+    )
+
+
+def _stamp(path: Path) -> tuple[int, ...] | None:
+    """Detect replacement, checkpoint, truncation or append during a snapshot."""
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise _refusal(path, "non-regular")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _snapshot(path: Path, connection: sqlite3.Connection) -> None:
+    """Copy the log as SQLite would find it, without touching its folder.
+
+    Even a read-only connection can create side files beside a log in WAL mode.
+    A private copy of the file and its WAL lets SQLite itself decide which rows
+    are committed. The main file is read through SQLite, because closing it
+    directly would release the locks of a writer in this process. The copy is
+    discarded when a writer changed a file meanwhile.
+    """
+    source = path.resolve(strict=True)
+    files = [Path(f"{source}{suffix}") for suffix in ("", "-wal", "-journal")]
+    before = [*map(_stamp, files)]
+    if before[2] is not None:
+        raise _refusal(path, "pending rollback journal for")
+    with tempfile.TemporaryDirectory(prefix="winnow-log-") as folder:
+        copy = Path(folder) / DATABASE_NAME
+        # Never query a live database through immutable, only copy its pages.
+        uri = f"{source.as_uri()}?mode=ro&immutable=1"
+        with closing(sqlite3.connect(uri, uri=True)) as raw:
+            copy.write_bytes(raw.serialize())
+        if before[1] is not None:
+            shutil.copyfile(files[1], f"{copy}-wal")
+        if before != [*map(_stamp, files)]:
+            raise _refusal(path, "changing")
+        with closing(sqlite3.connect(copy)) as private:
+            private.backup(connection)
+
+
+def _open_readonly(path: Path) -> sqlite3.Connection:
+    """Validate the snapshot against the history queries without migrating it."""
+    connection = sqlite3.connect(MEMORY_PATH, isolation_level=None)
+    connection.row_factory = sqlite3.Row
+    try:
+        connection.execute("PRAGMA trusted_schema=OFF")
+        _snapshot(path, connection)
+        connection.execute("PRAGMA query_only=ON")
+        connection.execute("PRAGMA temp_store=MEMORY")
+        version = connection.execute(
+            "SELECT MAX(version) FROM schema_version"
+        ).fetchone()[0]
+        if version is None:
+            version = 0
+        if not isinstance(version, int):
+            raise _refusal(path, "foreign")
+        if version != SCHEMA_VERSION:
+            reason = "older" if version < SCHEMA_VERSION else "newer"
+            raise _refusal(path, reason, found=version, expected=SCHEMA_VERSION)
+        connection.execute(f"{SELECT_SESSIONS} LIMIT 0")
+        connection.execute(f"{SELECT_COMMANDS} LIMIT 0")
+    except BaseException as error:
+        connection.close()
+        if isinstance(error, FileNotFoundError):
+            raise _refusal(path, "missing") from error
+        if isinstance(error, OSError):
+            raise _refusal(path, "unreadable") from error
+        if isinstance(error, (sqlite3.Error, ValueError)):
+            raise _refusal(path, "foreign") from error
+        raise
+    return connection
 
 
 def _resolve_path(path: Path | str | None) -> Path | str:
