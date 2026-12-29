@@ -180,7 +180,7 @@ def _normalize(
         if convert_colour
         else (source, None)
     )
-    if warning:
+    if warning and (independent or for_hash):  # A comparison returns it instead.
         logger.warning(
             "Unsupported colour profile in {}, treating as sRGB",
             getattr(image, "filename", "") or "in-memory image",

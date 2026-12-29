@@ -824,9 +824,10 @@ class PairEvidence(PassOutcome):
         unchanged. So is what the measurement cannot see: a change of brightness of
         about 3 percent, another range of 16-bit greyscale, an edge shift measured
         at most 0.6 pixels at the smaller scale, or an edit lost on resizing.
-        Even a larger shift can pass if the full-frame comparison misses the
-        lost strip and the displacement of the remaining detail. See the limits
-        of :func:`winnow.dedup.measure.measure_picture_pair`.
+        At full size the check caught clear marks in a lost strip, but missed
+        pale text (60 levels out of 255 from its background) in up to 8 rows.
+        It missed clear marks at half size in 41 of 360 trials (up to 8 rows)
+        and at quarter size in 88 of 360 trials (up to 12 rows).
 
         Returns:
             True for an exact tier, or for ``same_picture`` with both pictures

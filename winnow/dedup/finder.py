@@ -22,7 +22,7 @@ index (no global ``seen`` set), keeping equal-hash and near-hash buckets lazy.
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from itertools import combinations, product
 from pathlib import Path
@@ -48,7 +48,9 @@ from winnow.hash.image_hasher import PERCEPTUAL_ALGORITHMS
 from winnow.models.config import DEFAULT_HASH_DISTANCE_THRESHOLD, WinnowConfig
 from winnow.models.duplicates import DuplicateGroup, DuplicatePair
 from winnow.models.enums import HashAlgorithm
+from winnow.models.evidence import FileSnapshot
 from winnow.models.media import MediaType
+from winnow.models.relations import PairEvidence
 
 DEFAULT_CANDIDATE_BATCH_SIZE: Final[int] = 1024
 """Default maximum number of pairs emitted per candidate batch."""
@@ -141,6 +143,12 @@ class CandidateBatch:
 
     candidates: tuple[CandidatePair, ...]
     untested: tuple[CandidatePair, ...] = ()
+
+
+PairVerifier = Callable[
+    [Mapping[Path, FileSnapshot], Iterable[CandidateBatch]], Iterator[PairEvidence]
+]
+"""Scan adapter with the media profile and worker count already bound."""
 
 
 class _PartitionKey(NamedTuple):
@@ -780,6 +788,7 @@ __all__ = [
     "CandidatePair",
     "DuplicateFinder",
     "HashedFile",
+    "PairVerifier",
     "find_duplicates",
     "hashed_files_from_batch",
 ]
