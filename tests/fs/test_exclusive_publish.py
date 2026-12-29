@@ -19,6 +19,7 @@ from winnow.fs import (
     _copy,
     _exclusive_rename,
     _move,
+    _path_ops,
     atomic_copy,
     atomic_move,
 )
@@ -349,6 +350,22 @@ def test_a_very_long_name_can_be_moved_copied_and_put_back(
             raise RuntimeError("abort")
     assert_that(transaction.rollback_errors).is_empty()
     assert_that(describe_tree(tmp_path)).is_equal_to(before)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="only macOS makes companions")
+def test_a_companion_of_the_system_is_told_from_another_spelling(
+    tmp_path: Path,
+) -> None:
+    """Only a file stored under exactly the name asked for may be replaced."""
+    (tmp_path / "._Photo").write_bytes(b"TAGS")
+    (tmp_path / "Photo").write_bytes(b"PHOTO")
+    (tmp_path / "._link").symlink_to("._Photo")
+    companions = [
+        name
+        for name in ("._Photo", "._photo", "Photo", "._link", "._none")
+        if _path_ops._is_system_companion(str(tmp_path / name))
+    ]
+    assert_that(companions).is_equal_to(["._Photo"])
 
 
 @pytest.mark.parametrize("nested", ["x.jpg", "x/photo.jpg"])

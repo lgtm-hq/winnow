@@ -9,9 +9,12 @@ for private helpers.
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import os
 import shutil
 import stat
+import sys
+import unicodedata
 from collections.abc import Iterator
 from pathlib import Path
 from uuid import uuid4
@@ -44,15 +47,35 @@ def _copy_file(source: Path, destination: Path) -> None:
     shutil.copy2(source, destination, follow_symlinks=False)
 
 
-def _copy_nested_file(source: str, destination: str) -> None:
-    """Copy a file inside a folder that is ours, never over another file of it.
+def _is_system_companion(path: str) -> bool:
+    """Return whether macOS made this "._" file for the file copied before it.
 
-    macOS makes "._" companions by itself on exFAT and FAT32, so those may exist.
+    It does so on disks without extended attributes, such as exFAT. Its stored name
+    is then exactly the one asked for. Another spelling belongs to another file.
     """
-    if os.path.basename(source).startswith("._"):
-        shutil.copy2(source, destination, follow_symlinks=False)
-    else:
+    if sys.platform != "darwin" or not os.path.basename(path).startswith("._"):
+        return False
+    try:
+        opened = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        is_file = stat.S_ISREG(os.fstat(opened).st_mode)
+        stored = fcntl.fcntl(opened, fcntl.F_GETPATH, bytes(1024)).rstrip(b"\0")
+    finally:
+        os.close(opened)
+    names = (os.path.basename(os.fsdecode(stored)), os.path.basename(path))
+    return is_file and len({unicodedata.normalize("NFD", n) for n in names}) == 1
+
+
+def _copy_nested_file(source: str, destination: str) -> None:
+    """Copy a file inside a folder that is ours, never over another file of it."""
+    try:
         _copy_file(Path(source), Path(destination))
+    except NameTakenError:
+        if not _is_system_companion(destination):
+            raise
+        shutil.copy2(source, destination, follow_symlinks=False)
 
 
 def copy_path(
