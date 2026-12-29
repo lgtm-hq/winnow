@@ -21,6 +21,8 @@ class HashedMedia:
             with. Hashes are only comparable when id and version both match;
             ``None`` for both means a hash made without a declared profile.
         hash_profile_version: Version of that preprocessing.
+        orientation_hashes: Optional ``(orientation, hash)`` pairs for EXIF
+            orientations ``2..8``, computed under the same hash profile.
     """
 
     media: MediaFile
@@ -28,3 +30,4 @@ class HashedMedia:
     from_cache: bool
     hash_profile_id: str | None = None
     hash_profile_version: int | None = None
+    orientation_hashes: tuple[tuple[int, PerceptualHash], ...] = ()

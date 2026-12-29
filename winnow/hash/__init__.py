@@ -46,6 +46,8 @@ from winnow.hash.image_hasher import (
 from winnow.hash.normalize import (
     HASH_PROFILE_ID,
     HASH_PROFILE_VERSION,
+    INVERSE_ORIENTATION,
+    ORIENTATION_TRANSFORMS,
     NormalizedImage,
     OrientationStatus,
     normalize_orientation,
@@ -56,6 +58,8 @@ __all__ = [
     "DEFAULT_HASH_SIZE",
     "HASH_PROFILE_ID",
     "HASH_PROFILE_VERSION",
+    "INVERSE_ORIENTATION",
+    "ORIENTATION_TRANSFORMS",
     "PERCEPTUAL_ALGORITHMS",
     "CacheEntry",
     "CacheKey",

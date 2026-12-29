@@ -15,7 +15,7 @@ Images are hashed in their displayed orientation; see
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -30,6 +30,7 @@ from winnow.hash.digest import hamming_distance
 from winnow.hash.normalize import (
     HASH_PROFILE_ID,
     HASH_PROFILE_VERSION,
+    ORIENTATION_TRANSFORMS,
     normalize_orientation,
 )
 from winnow.models.enums import HashAlgorithm
@@ -49,6 +50,23 @@ PERCEPTUAL_ALGORITHMS: frozenset[HashAlgorithm] = frozenset(
     },
 )
 """Subset of :class:`HashAlgorithm` values supported by perceptual hashing."""
+
+_PHASH_FACTOR = 4
+"""How much larger than the hash the picture is that ``imagehash.phash`` works on."""
+
+_UPRIGHT = (
+    (1, None),
+    (2, Image.Transpose.FLIP_LEFT_RIGHT),
+    (3, Image.Transpose.ROTATE_180),
+    (4, Image.Transpose.FLIP_TOP_BOTTOM),
+)
+_ON_SIDE = (
+    (5, None),
+    (6, Image.Transpose.FLIP_LEFT_RIGHT),
+    (7, Image.Transpose.ROTATE_180),
+    (8, Image.Transpose.FLIP_TOP_BOTTOM),
+)
+"""EXIF orientations as mirrorings of the picture and of the transposed picture."""
 
 _SERIALIZED_FIELD_COUNT = 3
 _HASH_FUNCTIONS: Mapping[
@@ -336,6 +354,90 @@ class ImageHasher:
             hash_size=self.hash_size,
             digest=str(computed),
         )
+
+    def orientation_cache_algorithm(self, orientation: int) -> str:
+        """Return the cache key identity for EXIF orientation ``1..8``."""
+        if orientation == 1:
+            return self.cache_algorithm
+        if orientation in ORIENTATION_TRANSFORMS:
+            return f"{self.cache_algorithm}:orient-{orientation}"
+        raise HashError(
+            "orientation must be between 1 and 8",
+            operation="orientation_cache_algorithm",
+        )
+
+    def hash_orientations(self, image: Image.Image) -> dict[int, PerceptualHash]:
+        """Compute perceptual hashes for orientations ``1..8`` from one image."""
+        if not isinstance(image, Image.Image):
+            raise HashError(
+                "image must be a PIL.Image.Image instance",
+                operation="hash_orientations",
+            )
+        hash_fn = _HASH_FUNCTIONS[self.algorithm]
+        try:
+            displayed = normalize_orientation(image).image
+            # Grayscale conversion is per-pixel and commutes with transpose.
+            gray = displayed if displayed.mode == "L" else displayed.convert("L")
+            return {
+                orientation: PerceptualHash(
+                    self.algorithm,
+                    self.hash_size,
+                    str(
+                        hash_fn(
+                            turned,
+                            hash_size=self.hash_size,
+                        ),
+                    ),
+                )
+                for orientation, turned in self._turned(gray)
+            }
+        except (ValueError, TypeError, OSError) as error:
+            raise HashError(
+                "failed to compute oriented perceptual hashes",
+                operation="hash_orientations",
+            ) from error
+
+    def _turned(self, gray: Image.Image) -> Iterator[tuple[int, Image.Image]]:
+        """Give a greyscale image in each of the eight orientations.
+
+        Shrinking is most of the work. Pillow's filter treats left and right, and top
+        and bottom, alike, so a mirrored picture is shrunk once and then mirrored. It
+        shrinks one axis after the other and rounds in between, so a picture turned on
+        its side needs its own. The tests compare each result with a turned picture.
+
+        Args:
+            gray: The displayed picture.
+
+        Yields:
+            Each orientation with the picture, for pHash already in its small size.
+        """
+        if self.algorithm is not HashAlgorithm.PHASH:
+            yield 1, gray
+            for orientation, transform in ORIENTATION_TRANSFORMS.items():
+                yield orientation, gray.transpose(transform)
+            return
+        size = (self.hash_size * _PHASH_FACTOR,) * 2
+        on_side = gray.transpose(Image.Transpose.TRANSPOSE)
+        for picture, orientations in ((gray, _UPRIGHT), (on_side, _ON_SIDE)):
+            small = picture.resize(size, Image.Resampling.LANCZOS)
+            for orientation, mirror in orientations:
+                yield orientation, small if mirror is None else small.transpose(mirror)
+
+    def hash_file_orientations(
+        self,
+        path: str | PathLike[str],
+    ) -> dict[int, PerceptualHash]:
+        """Open an image once and hash all eight orientations."""
+        file_path = Path(path)
+        try:
+            with open_image_file(file_path, load=True) as image:
+                return self.hash_orientations(image)
+        except (OSError, UnidentifiedImageError, ValueError, ImageReadError) as error:
+            raise HashError(
+                "failed to read image file for oriented hashing",
+                operation="hash_file_orientations",
+                file_path=file_path,
+            ) from error
 
     def hash_file(self, path: str | PathLike[str]) -> PerceptualHash:
         """Open an image file and compute its perceptual hash.

@@ -154,4 +154,120 @@ def candidate_pairs(
         prior.append(band)
 
 
-__all__ = ["candidate_pairs"]
+class BandIndex:
+    """Exact Hamming-ball index over distinct equal-width digests."""
+
+    __slots__ = (
+        "_bands",
+        "_flips",
+        "_tables",
+        "_value_set",
+        "_values",
+        "bit_length",
+        "threshold",
+    )
+
+    def __init__(
+        self, *, values: Sequence[int], bit_length: int, threshold: int
+    ) -> None:
+        self.bit_length = bit_length
+        self.threshold = threshold
+        unique = tuple(sorted(set(values)))
+        self._values = unique
+        self._value_set: frozenset[int] = (
+            frozenset(unique) if unique and threshold == 0 else frozenset()
+        )
+        if not unique or threshold <= 0 or threshold >= bit_length:
+            self._bands: tuple[_BandSpec, ...] = ()
+            self._flips: tuple[tuple[int, ...], ...] = ()
+            self._tables: tuple[dict[int, list[int]], ...] = ()
+            return
+        self._bands = _plan_bands(
+            bit_length=bit_length, threshold=threshold, item_count=len(unique)
+        )
+        self._flips = tuple((0, *_flip_masks(b.width, b.radius)) for b in self._bands)
+        tables: list[dict[int, list[int]]] = []
+        for band in self._bands:
+            buckets: dict[int, list[int]] = defaultdict(list)
+            for value in unique:
+                buckets[(value >> band.start) & band.mask].append(value)
+            tables.append(dict(buckets))
+        self._tables = tuple(tables)
+
+    def __len__(self) -> int:
+        """Return the number of distinct indexed digests."""
+        return len(self._values)
+
+    def query(self, value: int) -> tuple[int, ...]:
+        """Return every indexed value within ``threshold`` bits of ``value``."""
+        threshold = self.threshold
+        if not self._values or threshold < 0:
+            return ()
+        if threshold == 0:
+            return (value,) if value in self._value_set else ()
+        if threshold >= self.bit_length:
+            return self._values
+        found: set[int] = set()
+        found_add = found.add
+        for band, flips, buckets in zip(
+            self._bands, self._flips, self._tables, strict=True
+        ):
+            sub, buckets_get = (value >> band.start) & band.mask, buckets.get
+            for flip in flips:
+                bucket = buckets_get(sub ^ flip)
+                if bucket is not None:
+                    for candidate in bucket:
+                        if (candidate ^ value).bit_count() <= threshold:
+                            found_add(candidate)
+        return tuple(sorted(found)) if len(found) > 1 else tuple(found)
+
+    def _join_band(
+        self,
+        band: _BandSpec,
+        flips: tuple[int, ...],
+        u_buckets: dict[int, list[int]],
+        queries: Sequence[int],
+        prior: Sequence[_BandSpec],
+    ) -> Iterator[tuple[int, int]]:
+        """Yield within-threshold ``(query, indexed)`` pairs for one band."""
+        q_buckets: dict[int, list[int]] = defaultdict(list)
+        for query in queries:
+            q_buckets[(query >> band.start) & band.mask].append(query)
+        q_get, threshold = q_buckets.get, self.threshold
+        for sub, u_members in u_buckets.items():
+            for flip in flips:
+                q_members = q_get(sub ^ flip)
+                if q_members is None:
+                    continue
+                for indexed in u_members:
+                    for query in q_members:
+                        diff = indexed ^ query
+                        if diff.bit_count() <= threshold and (
+                            not prior or not _matched_prior_band(diff, prior)
+                        ):
+                            yield (query, indexed)
+
+    def query_many(self, queries: Sequence[int]) -> Iterator[tuple[int, int]]:
+        """Yield every ``(query, indexed)`` pair within ``threshold``, once each."""
+        threshold = self.threshold
+        if not self._values or not queries or threshold < 0:
+            return
+        unique_queries = tuple(sorted(set(queries)))
+        if (
+            threshold == 0
+            or threshold >= self.bit_length
+            or len(unique_queries) < len(self._values)
+        ):
+            for query in unique_queries:
+                for indexed in self.query(query):
+                    yield (query, indexed)
+            return
+        prior: list[_BandSpec] = []
+        for band, flips, u_buckets in zip(
+            self._bands, self._flips, self._tables, strict=True
+        ):
+            yield from self._join_band(band, flips, u_buckets, unique_queries, prior)
+            prior.append(band)
+
+
+__all__ = ["BandIndex", "candidate_pairs"]
