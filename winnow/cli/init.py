@@ -8,6 +8,7 @@ import click
 
 from winnow.cli.standards import config_path_option, yes_option
 from winnow.config import cwd_config_path
+from winnow.config._editor import writable_format
 from winnow.config._writer import write_init_config
 from winnow.models.enums import HashAlgorithm
 
@@ -36,9 +37,10 @@ def init(
         ConfigError: If the configuration cannot be created.
     """
     target = config_path if config_path is not None else cwd_config_path()
+    writable_format(target, command="init")
     if target.exists() and not yes:
         click.confirm(
-            f"{target} already exists. Overwrite?",
+            f"Replace all settings in {target}?",
             abort=True,
         )
 

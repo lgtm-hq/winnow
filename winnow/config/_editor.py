@@ -30,11 +30,12 @@ _CRLF: Final = "\r\n"
 _BOM: Final = "﻿"
 
 
-def writable_format(path: Path) -> ConfigFormat:
-    """Return the format ``config set`` writes a config file in.
+def writable_format(path: Path, *, command: str = "config set") -> ConfigFormat:
+    """Return the format for writing a config file.
 
     Args:
         path: The config file; it need not exist.
+        command: The operation to name when refusing TOML.
 
     Returns:
         The file's own format, YAML or JSON.
@@ -46,9 +47,9 @@ def writable_format(path: Path) -> ConfigFormat:
     file_format = config_format(path)
     if file_format is ConfigFormat.TOML:
         raise ConfigError(
-            "config set cannot write TOML config files; edit the file by hand "
+            f"{command} cannot write TOML config files; edit the file by hand "
             "or use a YAML config file",
-            operation="set_config",
+            operation="set_config" if command == "config set" else "write_config",
             file_path=path,
         )
     return file_format

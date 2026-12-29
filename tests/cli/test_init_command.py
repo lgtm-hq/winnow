@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import stat
 from pathlib import Path
 
 import pytest
@@ -74,6 +75,7 @@ def test_init_aborts_when_overwrite_declined(tmp_path: Path) -> None:
         ["init", "--config", str(config_path)],
         input="n\n",
     )
+    assert_that(result.stdout).contains("Replace all settings")
 
     assert_that(result.exit_code).is_equal_to(ExitCode.FAILURE)
     assert_that(config_path.read_text(encoding="utf-8")).is_equal_to(original)
@@ -146,3 +148,62 @@ def test_init_reports_config_error_on_stderr(
     assert_that(result.stderr).contains("winnow init")
     assert_that(result.stdout).does_not_contain("Created configuration")
     assert_that(config_path.exists()).is_false()
+
+
+def test_init_json_config_loads(tmp_path: Path) -> None:
+    """A JSON config contains just the chosen hash algorithm."""
+    path = tmp_path / "café.json"
+    result = CliRunner().invoke(main, ["init", "--config", str(path)], input="phash\n")
+
+    assert_that(result.exit_code).is_equal_to(0)
+    assert_that(path.read_bytes()).is_equal_to(b'{\n  "hash_algorithm": "phash"\n}\n')
+    assert_that(load_config(path).hash_algorithm).is_equal_to(HashAlgorithm.PHASH)
+
+
+@pytest.mark.parametrize("suffix", [".toml", ".TML", ".ini", ".py"])
+@pytest.mark.parametrize("existing", [True, False])
+def test_init_refuses_toml_before_prompting(
+    tmp_path: Path,
+    suffix: str,
+    existing: bool,
+) -> None:
+    """Unwritable formats fail before either prompt and leave no changes."""
+    path = tmp_path / f"settings{suffix}"
+    original = b"workers = 7\r\n"
+    if existing:
+        path.write_bytes(original)
+
+    result = CliRunner().invoke(main, ["init", "--config", str(path)])
+
+    assert_that(result.exit_code).is_equal_to(ExitCode.FAILURE)
+    assert_that(result.stdout).is_empty()
+    if suffix in {".toml", ".TML"}:
+        assert_that(result.stderr).contains("init cannot write TOML").does_not_contain(
+            "config set",
+        )
+    else:
+        assert_that(result.stderr).contains("config files are not supported")
+    if existing:
+        assert_that(path.read_bytes()).is_equal_to(original)
+    else:
+        assert_that(path.exists()).is_false()
+
+
+def test_init_yes_keeps_link_and_permissions(tmp_path: Path) -> None:
+    """Overwriting through a link updates its target without changing its mode."""
+    target = tmp_path / "settings.yaml"
+    target.write_bytes(b"workers: 7\n")
+    target.chmod(0o644)
+    link = tmp_path / "link.yaml"
+    link.symlink_to(target)
+
+    result = CliRunner().invoke(
+        main,
+        ["init", "--yes", "--config", str(link)],
+        input="phash\n",
+    )
+
+    assert_that(result.exit_code).is_equal_to(0)
+    assert_that(link.is_symlink()).is_true()
+    assert_that(target.read_bytes()).is_equal_to(b"hash_algorithm: phash\n")
+    assert_that(stat.S_IMODE(target.stat().st_mode)).is_equal_to(0o644)

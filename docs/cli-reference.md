@@ -245,9 +245,15 @@ warning makes the audio facts unknown (see [External tools](#external-tools)).
 
 ### `winnow init`
 
-Asks for a hash algorithm (default `sha256`) and saves only `hash_algorithm` in
-`.winnow-config.yaml` in the working directory. If the file exists, `init` asks before
-replacing it. Use a command's own `--dry-run` flag to preview changes where supported.
+Asks for a hash algorithm (default `sha256`) and saves only `hash_algorithm`. The
+default file is `.winnow-config.yaml` in the working directory. If the file exists,
+`init` asks before replacing all its settings.
+
+With `--config`, `init` writes JSON for `.json` and YAML for other writable paths,
+including names without a suffix. Suffixes are case-insensitive. It refuses TOML
+(`.toml`, `.tml`), INI (`.ini`, `.conf`, `.properties`) and Python (`.py`) before asking
+any questions. Existing files keep their permissions. A symbolic link stays in place and
+must point to a regular file of the same format in its directory or a subdirectory.
 
 | Flag            | Description                                                     |
 | --------------- | --------------------------------------------------------------- |
@@ -345,7 +351,10 @@ is not refused above as YAML.
 
 ### `winnow config reset`
 
-Resets the configuration file to validated defaults.
+Replaces all settings in the file with validated defaults. Like
+[`winnow init`](#winnow-init), this writes JSON for `.json` and YAML for other writable
+paths, keeps file permissions and follows only links to the same format under the link's
+directory. TOML, INI and Python files are left untouched.
 
 | Flag            | Description                                                   |
 | --------------- | ------------------------------------------------------------- |
