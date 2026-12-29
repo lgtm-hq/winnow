@@ -23,7 +23,12 @@ from winnow.dedup.verify import DEFAULT_COMPARISON_PROFILE as PROFILE
 from winnow.media.registry import detect_media_type
 from winnow.models.evidence import FileSnapshot
 from winnow.models.media import MediaType
-from winnow.models.relations import Measurement, PairEvidence, RelationReason
+from winnow.models.relations import (
+    Measurement,
+    PairEvidence,
+    RelationReason,
+    RelationTier,
+)
 
 _CONTROLS = ("byte-copy", "png-metadata-stripped", "trim-control")
 _REUSED = [
@@ -161,6 +166,23 @@ def _pair(src: Path, dst: Path) -> PairEvidence:
     return pair
 
 
+def _without_measurements(c: Case, pair: PairEvidence) -> bool:
+    """Check the two window rows whose answer cannot be measured."""
+    if c.name.startswith("other-window"):
+        # The same window around another picture may look alike, never the same.
+        assert_that(pair.tier).is_in(None, RelationTier.SIMILAR)
+        return True
+    if c.name == "covered":
+        # A known miss of #405: 840x720 pixels are visible and not found. Once they
+        # are, this fails: take ``tracked_by`` off the row and drop this block.
+        assert_that((c.expected, c.tracked_by)).is_equal_to((T4, 405))
+        assert_that((pair.tier, pair.reason)).is_equal_to(
+            (None, RelationReason.NO_SHARED_REGION)
+        )
+        return True
+    return False
+
+
 @pytest.mark.parametrize("case_id", [*case_params((*SIMULATIONS, *_REUSED)), _OTHER])
 def test_simulated_pair(relationship_cases: GeneratedCases, case_id: str) -> None:
     """Each point must land on its side of the inclusive bounds in both orders."""
@@ -171,12 +193,7 @@ def test_simulated_pair(relationship_cases: GeneratedCases, case_id: str) -> Non
     )
     pair = _pair(src, dst)
     assert_that(_pair(dst, src)).is_equal_to(pair)
-    if c.name == "covered":
-        assert_that((c.expected, c.tracked_by)).is_equal_to((T4, 405))
-    if case_id == _OTHER or (c.name == "covered" and pair.tier is None):
-        # #405 currently misses the visible 840x720 rectangle.
-        assert_that(pair.reason).is_equal_to(RelationReason.NO_SHARED_REGION)
-        assert_that(pair.tier).is_none()
+    if _without_measurements(c, pair):
         return
     a, b = c.truth.coverage_source, c.truth.coverage_derived
     side = pair.snapshots_a or pytest.fail("missing endpoint")
@@ -213,3 +230,7 @@ def test_simulated_pair(relationship_cases: GeneratedCases, case_id: str) -> Non
         assert_that(m.changed_area).is_close_to(
             c.truth.changed_area, CHANGED_AREA_TOLERANCE
         )
+        if c.truth.transform and m.transform:
+            turn = c.truth.transform.orientation
+            turn = {6: 8, 8: 6}.get(turn, turn) if reverse else turn
+            assert_that(m.transform.orientation).is_equal_to(turn)
