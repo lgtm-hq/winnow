@@ -730,3 +730,64 @@ def test_every_shape_is_generated() -> None:
     shapes = {generate(seed).shape for seed in _SEEDS}
 
     assert_that(shapes).is_equal_to(set(Shape))
+
+
+def _pattern_case(seed: int) -> tuple[Case, _Style]:
+    """Vary the list's surroundings without changing earlier seeds (#457)."""
+    rng = _Picker(seed)
+    style = _Style(
+        mapping=int(rng.pick(["2", "4"])), offset=2, null="", true="true", gap=" "
+    )
+    pad = " " * style.mapping
+    gap = rng.pick([" ", "    "])
+    prop = rng.pick(["&p", "!!seq", "&p !!seq"])
+    note = rng.pick(_COMMENTS)
+    section = rng.pick(
+        [
+            f"paths: {{ include_patterns: [], exclude_patterns:{gap}[a] }}{note}",
+            f"paths:\n{pad}exclude_patterns:{gap}[a, b]{note}",
+            f"paths:\n{pad}exclude_patterns:\n{pad}  {prop}\n{pad}  - a",
+            f"paths:\n{pad}exclude_patterns:{gap}{prop} [a]{note}",
+            f"paths:\n{pad}exclude_patterns:\n{pad}  &p\n{pad}  - a"
+            f"\n{pad}include_patterns: *p",
+        ]
+    )
+    words = [
+        rng.pick(["?q", ":q", "x?y", "*q", "!q", "#q", "a,b", "[x]"]),
+        rng.pick(["yes", "No", "oN", "OFF", "Y", "n", "~", "null"]),
+        rng.pick(["1_000", "1:20", "2024-01-02", "1:20.5"]),
+    ]
+    text = "workers: 2\n" + section + rng.pick(["", "\n", "\n# end\n"])
+    return (
+        Case(
+            text,
+            Shape.REPLACE_LIST,
+            "paths.exclude_patterns",
+            words,
+            crlf=rng.chance(2),
+            bom=rng.chance(2),
+        ),
+        style,
+    )
+
+
+def test_generated_pattern_lists_keep_their_surroundings(tmp_path: Path) -> None:
+    """Only a shared anchor prevents replacing these lists."""
+    for seed in range(60):
+        case, style = _pattern_case(seed)
+        refusal = check(case, tmp_path, style)
+        if "include_patterns: *p" in case.text:
+            assert_that(refusal).contains("shared through a YAML anchor")
+        else:
+            assert_that(refusal).described_as(case.text).is_none()
+            original = case.raw(case.text)
+            target = next(item for item in ("- a", "[a, b]", "[a]") if item in original)
+            prefix, _, suffix = original.partition(target)
+            after = _read_raw(tmp_path / "c.yaml")
+            assert_that(after).starts_with(prefix)
+            assert_that(after.endswith(suffix)).is_true()
+            assert_that(after.endswith("\n")).is_equal_to(original.endswith("\n"))
+            older = YAML(typ="safe", pure=True)
+            older.version = (1, 1)
+            settings = older.load(after)
+            assert_that(settings["paths"]["exclude_patterns"]).is_equal_to(case.value)

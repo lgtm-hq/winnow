@@ -107,7 +107,11 @@ def test_comment_rule_for_every_kind_of_value(old: str, new: str, comment: str) 
     value_text = _OLD_VALUES[old].format(c=_COMMENT if comment == "comment" else "")
     text = f"key:{value_text}\nnext: 1\n"
     value = _NEW_VALUES[new]
-    kept = comment == "bare" or (old in _INLINE_OLD and new in _INLINE_NEW)
+    kept = (
+        comment == "bare"
+        or old == "flow"
+        or (old in _INLINE_OLD and new in _INLINE_NEW)
+    )
 
     if not kept:
         with pytest.raises(ConfigError, match=_COMMENT_ERROR):
@@ -487,10 +491,10 @@ def test_block_under_a_property_line_at_another_column_is_refused(
 def test_block_under_a_property_line_at_its_column_is_replaced(
     tmp_path: Path,
 ) -> None:
-    """Blocker 4: an anchor at the dashes' column is replaced with the list."""
+    """Blocker 4: an anchor at the dashes' column stays above the list."""
     after = _edit(tmp_path, "source_dirs:\n  &s\n  - /a\n", "source_dirs", ["/b"])
 
-    assert_that(after).is_equal_to("source_dirs:\n  - /b\n")
+    assert_that(after).is_equal_to("source_dirs:\n  &s\n  - /b\n")
 
 
 # Finding 5: trailing spaces after a replaced block.

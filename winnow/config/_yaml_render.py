@@ -17,6 +17,7 @@ from typing import Final
 from ruamel.yaml import YAML
 from ruamel.yaml.nodes import ScalarNode
 from ruamel.yaml.representer import RoundTripRepresenter
+from ruamel.yaml.resolver import VersionedResolver
 
 from winnow.config._yaml_tree import LINE_BREAKS, NodeKind, YamlNode, YamlTree
 
@@ -28,6 +29,10 @@ _MIN_ITEM_GAP: Final = 2
 _NULL_TAG: Final = "tag:yaml.org,2002:null"
 _STR_TAG: Final = "tag:yaml.org,2002:str"
 _PLACEHOLDER: Final = "k"
+_YAML_11: Final = VersionedResolver(version=(1, 1))
+_RESERVED_WORDS: Final = frozenset(
+    {"yes", "no", "on", "off", "y", "n", "true", "false", "null"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,9 +104,21 @@ class _Representer(RoundTripRepresenter):
         return self.represent_scalar(_NULL_TAG, "null")
 
     def represent_str(self, data: str) -> ScalarNode:
-        """Double-quote a string that holds a line break."""
+        """Keep strings on one line and unambiguous in YAML 1.1 and 1.2."""
         if any(char in LINE_BREAKS or char == "\r" for char in data):
             return self.represent_scalar(_STR_TAG, data, style='"')
+        # The emitter handles YAML 1.2. Also guard flow indicators, mixed
+        # case booleans and YAML 1.1 sexagesimal numbers such as 1:20.
+        if (
+            "?" in data
+            or data.startswith(":")
+            or data.lower() in _RESERVED_WORDS
+            or (
+                ":" in data
+                and _YAML_11.resolve(ScalarNode, data, (True, False)) != _STR_TAG
+            )
+        ):
+            return self.represent_scalar(_STR_TAG, data, style="'")
         node: ScalarNode = super().represent_str(data)
         return node
 
@@ -145,7 +162,7 @@ def render_inline(value: object, style: YamlStyle, *, flow: bool) -> str:
     if len(rendered) != len(text) - len(prefix) - len(suffix) or any(
         char in LINE_BREAKS for char in rendered
     ):
-        message = f"cannot write {value!r} on one line"
+        message = "cannot write the value on one line"
         raise ValueError(message)
     return rendered
 
