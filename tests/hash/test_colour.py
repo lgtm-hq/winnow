@@ -12,7 +12,7 @@ import pytest
 from assertpy import assert_that
 from PIL import ExifTags, Image, ImageCms, PngImagePlugin
 
-from scripts.relationship_cases import _family_picture
+from scripts.relationship_cases import _family_picture, _p3
 from tests.hash.orientation_support import orientation_exif, store_with_orientation
 from tests.hash.test_batch import _media
 from tests.relation_support import FIRST, SECOND
@@ -33,20 +33,6 @@ from winnow.hash import (
 from winnow.hash.normalize import NormalizedImage, display_pixels
 from winnow.models.media import MediaType
 from winnow.models.relations import ContentDigest, RelationTier
-
-
-def _p3() -> bytes:
-    """Give Pillow's sRGB profile the D50-adapted Display P3 primaries."""
-    data = bytearray(ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes())
-    data[24:36] = bytes(12)  # The time in seconds. Two calls must give equal files.
-    for name, xyz in (
-        (b"rXYZ", (33759, 15807, -69)),
-        (b"gXYZ", (19135, 45367, 2745)),
-        (b"bXYZ", (10296, 4363, 51385)),
-    ):
-        offset = struct.unpack_from(">I", data, data.index(name) + 4)[0]
-        struct.pack_into(">iii", data, offset + 8, *xyz)
-    return bytes(data)
 
 
 def _export(image: Image.Image) -> Image.Image:

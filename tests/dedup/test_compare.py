@@ -13,8 +13,8 @@ from assertpy import assert_that
 from PIL import ExifTags, Image
 from PIL.PngImagePlugin import PngInfo
 
-from scripts.relationship_cases import _family_picture
-from tests.hash.test_colour import _export, _p3
+from scripts.relationship_cases import _family_picture, _p3
+from tests.hash.test_colour import _export
 from tests.relation_support import FIRST, SECOND
 from winnow._image_open import holds_other_pictures, open_image_file
 from winnow.dedup import DuplicateFinder, HashedFile, compare, verify_image_pair

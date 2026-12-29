@@ -18,7 +18,8 @@ import struct
 import time
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
-from functools import cache
+from functools import cache, lru_cache
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Final
 
@@ -31,21 +32,27 @@ from PIL import (
     ImageDraw,
     ImageFont,
     ImageOps,
+    PngImagePlugin,
     features,
 )
 
 from scripts.relationship_rows import (
+    _NOT_A_COPY,
+    _NOTHING,
+    _WINDOW,
     ALREADY_DRAWN,
-    FORMATS,
+    CAMERAS,
     HEIGHT,
     OTHER_TEXT,
     ROWS,
+    SIMULATIONS,
     WIDTH,
     Case,
     CaseManifest,
     Row,
     Source,
     Step,
+    _stripped,
     unrelated_row,
 )
 from winnow._image_open import register_heif_decoder
@@ -65,7 +72,7 @@ class Limits:
     Args:
         max_bytes: Bytes written in total, the manifest included.
         max_seconds: Time in total, checked before each picture.
-        max_pixels: Size of one picture. One is held in memory at a time.
+        max_pixels: Size of one picture. Up to three sources are cached.
     """
 
     max_bytes: int = 256_000_000
@@ -135,13 +142,43 @@ def plan_relationship_cases(
         if step == png or family not in others
     ]
     sources += [
-        Source(path=f"pages/{name}.png", recipe=(draw, png), metadata="none")
+        Source(
+            path=f"pages/{name}.png",
+            recipe=(draw, png),
+            metadata="none",
+            orientation_tag=None,
+        )
         for name, draw in (("receipt", receipt), ("boarding", boarding))
     ]
+    for family, draw in families.items():
+        for folder, first, second in CAMERAS:
+            save = ("heic", 85) if folder == "heic" else ("jpeg", 85, 2)
+            if folder == "heic" and not capabilities.heic:
+                continue
+            for tag, name in zip((1, 6), (first, second), strict=True):
+                turn = (("turn", "ROTATE_90"),) if tag == 6 else ()
+                sources.append(
+                    Source(
+                        path=f"{family}/{folder}/{name}",
+                        recipe=(draw, *turn, save),
+                        metadata="wide" if folder == "heic" else "second",
+                        orientation_tag=tag,
+                    )
+                )
+        sources.append(Source(path=f"{family}/dual.jpg", recipe=(draw, ("mpo", 90))))
+    sources.extend(
+        Source(
+            path=f"{other}/window.png",
+            recipe=(draw, *_WINDOW, png),
+            metadata="none",
+            orientation_tag=None,
+        )
+        for other, draw in others.items()
+    )
     cases = [
         _case(row, family, capabilities=capabilities)
         for family in (PINNED, *families)
-        for row in ROWS
+        for row in (*ROWS, *SIMULATIONS)
         if row.problem or family != PINNED
     ]
     cases += [
@@ -149,6 +186,22 @@ def plan_relationship_cases(
         for family in families
         for other in others
     ]
+    cases.extend(
+        _case(
+            _stripped(
+                f"other-window-{other}",
+                _NOT_A_COPY,
+                ALREADY_DRAWN,
+                source="window-screenshot.png",
+                truth=_NOTHING,
+                why="same interface around different pictures",
+            ),
+            family,
+            derived=f"{other}/window.png",
+        )
+        for family in families
+        for other in others
+    )
     cases.append(_case(OTHER_TEXT, "pages", derived="pages/boarding.png"))
     return CaseManifest(sources=tuple(sources), cases=tuple(cases))
 
@@ -163,23 +216,26 @@ def _case(
     """Apply a row to a family; ``derived`` is given when that picture is a source."""
     kind = str(row.recipe[-1][0])
     suffix = Path(row.source).suffix if kind == "copy" else f".{kind}"
-    missing = kind in FORMATS and not getattr(capabilities, kind)
+    missing = row.requires and not getattr(capabilities, row.requires)
     tools = {} if missing else {"pillow": PIL.__version__}
     # PNG and TIFF keep the samples whatever library packs them.
+    if tools and row.source.lower().endswith(".jpg"):
+        tools.update({"libjpeg_turbo": str(features.version("libjpeg_turbo"))})
     codec = {"jpeg": "libjpeg_turbo", "webp": "webp"}.get(kind)
     if tools and codec is not None:
         tools[codec] = str(features.version(codec))
-    if tools and kind == "heic":
+    if tools and row.requires == "heic":
         import pillow_heif
 
         tools["pillow-heif"] = pillow_heif.__version__
     fields: dict[str, Any] = {name: getattr(row, name) for name in Row.model_fields}
     fields["source"] = f"{family}/{row.source}"
+    filename = row.filename or f"{row.name}{suffix}"
     return Case(
         **fields,
         case_id=f"{family}/{row.name}",
-        derived=derived or f"{family}/{row.name}{suffix}",
-        unavailable=f"{kind} cannot be written here" if missing else None,
+        derived=derived or f"{family}/{filename}",
+        unavailable=f"{row.requires} cannot be written here" if missing else None,
         tools=tools,
     )
 
@@ -223,22 +279,36 @@ def generate_relationship_cases(
     text = manifest.model_dump_json(indent=2).encode()
     written = len(text)
     jobs: list[tuple[str | None, str, tuple[Step, ...], str, int | None]] = [
-        (None, item.path, item.recipe, item.metadata, 1) for item in manifest.sources
+        (None, item.path, item.recipe, item.metadata, item.orientation_tag)
+        for item in manifest.sources
     ]
     jobs += [
         (case.source, case.derived, case.recipe, case.metadata, case.orientation_tag)
         for case in manifest.cases
         if not case.unavailable and case.recipe[0] != ALREADY_DRAWN
     ]
+
+    @lru_cache(maxsize=3)
+    def opened(name: str) -> Image.Image:
+        with Image.open(output / name) as image:
+            return ImageOps.exif_transpose(image)
+
     for source, target, recipe, metadata, tag in jobs:
         if time.monotonic() >= deadline:
             raise CaseLimitError("generation takes too long")
         path = output / target
-        path.parent.mkdir(exist_ok=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
         if recipe[0][0] == "copy":
             shutil.copyfile(output / str(source), path)
+        elif recipe[0][0] == "rewrite":
+            data = (output / str(source)).read_bytes()
+            old = opened(str(source)).info["exif"]
+            new = _export_exif().ljust(len(old), b"\0")
+            if len(new) != len(old) or data.count(old) != 1:
+                raise ValueError("expected one fixed-size EXIF block")
+            path.write_bytes(data.replace(old, new))
         else:
-            start = None if source is None else output / source
+            start = opened(source).copy() if source else Image.new("RGB", (1, 1))
             picture = _picture(start, recipe[:-1], max_pixels=allowed.max_pixels)
             _save(picture, path, recipe[-1], metadata=metadata, orientation_tag=tag)
         written += path.stat().st_size
@@ -249,16 +319,12 @@ def generate_relationship_cases(
 
 
 def _picture(
-    source: Path | None,
+    picture: Image.Image,
     steps: Sequence[Step],
     *,
     max_pixels: int,
 ) -> Image.Image:
-    """Open the source, if there is one, and run the steps on it."""
-    picture = Image.new("RGB", (1, 1))
-    if source is not None:
-        with Image.open(source) as opened:
-            picture = opened.convert("RGB")
+    """Run the recipe on a private copy of the input."""
     for name, *arguments in steps:
         picture = _STEPS[str(name)](picture, *arguments)
         if picture.width * picture.height > max_pixels:
@@ -280,7 +346,22 @@ def _save(
     kind, *arguments = step
     name, *settings = _ENCODERS[str(kind)]
     options: dict[str, Any] = dict(zip(settings, arguments, strict=True))
-    if metadata != "none":
+    if kind == "mpo":
+        options.update(
+            save_all=True, append_images=[clean.convert("L").resize((64, 48))]
+        )
+    if metadata == "screen":
+        note = PngImagePlugin.PngInfo()
+        note.add_text("Software", "Screen Capture")
+        options["pnginfo"] = note
+    elif metadata == "export":
+        options.update(exif=_export_exif(), icc_profile=picture.info["icc_profile"])
+    elif metadata in ("wide", "second"):
+        camera = _exif(orientation_tag, camera=True)
+        if metadata == "second":
+            camera[271], camera[272] = "Imaginary Mobile", "Pocket Two"
+        options.update(exif=camera.tobytes(), icc_profile=_p3())
+    elif metadata != "none":
         options["icc_profile"] = _icc_profile()
     if metadata in ("kept", "orientation+icc"):
         exif = _exif(orientation_tag, camera=metadata == "kept")
@@ -289,6 +370,7 @@ def _save(
 
 
 _ENCODERS: Final[dict[str, tuple[str, ...]]] = {
+    "mpo": ("MPO", "quality"),
     "png": ("PNG", "compress_level"),
     "tiff": ("TIFF",),
     "jpeg": ("JPEG", "quality", "subsampling"),
@@ -323,6 +405,44 @@ def _icc_profile() -> bytes:
     made = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB"))
     profile: bytes = made.tobytes()
     return profile[:24] + struct.pack(">6H", 2019, 1, 1, 0, 0, 0) + profile[36:]
+
+
+@cache
+def _p3() -> bytes:
+    """Give Pillow's sRGB profile the D50-adapted Display P3 primaries."""
+    data = bytearray(ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes())
+    data[24:36] = bytes(12)  # The time in seconds. Two calls must give equal files.
+    for name, xyz in (
+        (b"rXYZ", (33759, 15807, -69)),
+        (b"gXYZ", (19135, 45367, 2745)),
+        (b"bXYZ", (10296, 4363, 51385)),
+    ):
+        offset = struct.unpack_from(">I", data, data.index(name) + 4)[0]
+        struct.pack_into(">iii", data, offset + 8, *xyz)
+    return bytes(data)
+
+
+def _export_exif() -> bytes:
+    """Export date and keywords, without GPS."""
+    tags = _exif(1, camera=False)
+    taken = tags.get_ifd(ExifTags.IFD.Exif)
+    taken[ExifTags.Base.DateTimeOriginal] = "2020:03:04 12:00:00"
+    tags[ExifTags.Base.XPKeywords] = "holiday".encode("utf-16le")
+    return bytes(tags.tobytes())
+
+
+def _srgb(image: Image.Image) -> Image.Image:
+    """Render a wide-colour photo for an ordinary screen."""
+    ImageCms.profileToProfile(
+        image,
+        BytesIO(image.info["icc_profile"]),
+        ImageCms.createProfile("sRGB"),
+        inPlace=True,
+        renderingIntent=ImageCms.Intent.RELATIVE_COLORIMETRIC,
+        flags=ImageCms.Flags.BLACKPOINTCOMPENSATION,
+    )
+    image.info["icc_profile"] = _icc_profile()
+    return image
 
 
 def _pinned_picture() -> Image.Image:
@@ -440,6 +560,8 @@ _STEPS: Final[dict[str, Callable[..., Image.Image]]] = {
     "greyscale": lambda picture: picture.convert("L").convert("RGB"),
     "sepia": _sepia,
     "fill": _fill,
+    "balance": lambda p, r, b: p.convert("RGB", (r, 0, 0, 0, 0, 1, 0, 0, 0, 0, b, 0)),
+    "srgb": _srgb,
     "phone": _phone,
     "window": _window,
 }
