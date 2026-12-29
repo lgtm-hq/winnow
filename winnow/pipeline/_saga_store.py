@@ -216,7 +216,8 @@ def _snapshot(path: Path, connection: sqlite3.Connection) -> None:
     Without the index nobody has the log open, and an ordinary connection would
     create one. A closed log is complete in its main file, which SQLite can read as
     immutable. A writer that arrives meanwhile brings the index along, which starts
-    another attempt.
+    another attempt. One that closes between the look and the read can leave this
+    reader with an index of its own, which the next ordinary open removes.
     """
     source = path.resolve(strict=True)
     files = [Path(f"{source}{end}") for end in ("", "-wal", "-shm", "-journal")]
@@ -228,14 +229,28 @@ def _snapshot(path: Path, connection: sqlite3.Connection) -> None:
         if index is None and wal is not None and wal[2]:
             _copy_with_wal(files[0], files[1], connection)
         else:
-            mode = "mode=ro" if index else "mode=ro&immutable=1"
-            with closing(sqlite3.connect(f"{source.as_uri()}?{mode}", uri=True)) as log:
-                log.backup(connection)
+            try:
+                _load(source, connection, immutable=index is None)
+            except sqlite3.OperationalError:
+                if index is not None and _stamp(files[2]) is None:
+                    continue  # The last writer closed the log just now.
+                raise
             if index is not None:
                 return
         if before == [*map(_stamp, files)]:
             return
     raise _refusal(path, "changing")
+
+
+def _load(source: Path, connection: sqlite3.Connection, *, immutable: bool) -> None:
+    """Copy all pages in one read transaction."""
+    mode = "mode=ro&immutable=1" if immutable else "mode=ro"
+    uri = f"{source.as_uri()}?{mode}"
+    with closing(sqlite3.connect(uri, uri=True, timeout=CONNECT_TIMEOUT)) as log:
+        # backup() alone waits for a lock without end. A read obeys the time limit.
+        log.execute("BEGIN")
+        log.execute("SELECT count(*) FROM sqlite_master").fetchone()
+        log.backup(connection)
 
 
 def _copy_with_wal(main: Path, wal: Path, connection: sqlite3.Connection) -> None:
@@ -279,9 +294,9 @@ def _open_readonly(path: Path) -> sqlite3.Connection:
     except BaseException as error:
         connection.close()
         if isinstance(error, OSError):
-            raise _refusal(
-                path, "unreadable" if path.exists() else "missing"
-            ) from error
+            # exists() is also false where the folder may not be searched.
+            gone = isinstance(error, FileNotFoundError) and not path.exists()
+            raise _refusal(path, "missing" if gone else "unreadable") from error
         if isinstance(error, sqlite3.OperationalError) and not tables:
             # An access or disk error does not tell what kind of file it is.
             raise _refusal(path, "unreadable") from error

@@ -472,7 +472,9 @@ def test_readonly_refuses_incompatible(db_path: Path, reason: str) -> None:
     assert_that(_folder(folder)).is_equal_to(before)
 
 
-@pytest.mark.parametrize("reason", ["unreadable", "journal", "non-regular"])
+@pytest.mark.parametrize(
+    "reason", ["unreadable", "folder", "loop", "journal", "non-regular"]
+)
 def test_readonly_refuses_unsafe(db_path: Path, reason: str) -> None:
     """A log that cannot be read now is never called a foreign file."""
     with SagaLog(db_path):
@@ -481,14 +483,26 @@ def test_readonly_refuses_unsafe(db_path: Path, reason: str) -> None:
         db_path.chmod(0)
         if os.access(db_path, os.R_OK):
             pytest.skip("this account may read everything")
+    elif reason == "folder":
+        db_path.parent.chmod(0)
+        if os.access(db_path, os.R_OK):
+            db_path.parent.chmod(0o700)
+            pytest.skip("this account may read everything")
+    elif reason == "loop":
+        db_path.unlink()
+        db_path.symlink_to(db_path)
     elif reason == "journal":
         Path(f"{db_path}-journal").write_bytes(b"x")
     else:
         db_path.unlink()
         db_path.mkdir()
-    with pytest.raises(SagaError) as error:
-        SagaLog.open_readonly(db_path)
-    assert_that(error.value.context.details).contains_entry({"reason": reason})
+    try:
+        with pytest.raises(SagaError) as error:
+            SagaLog.open_readonly(db_path)
+    finally:
+        db_path.parent.chmod(0o700)
+    expected = "unreadable" if reason in ("folder", "loop") else reason
+    assert_that(error.value.context.details).contains_entry({"reason": expected})
 
 
 def test_readonly_wal_restart(saga_log: SagaLog, db_path: Path) -> None:
@@ -592,6 +606,69 @@ def test_readonly_after_a_crash(db_path: Path) -> None:
     with SagaLog.open_readonly(db_path) as log:
         assert_that(log.list_sessions()).is_length(60)
     assert_that(_folder(db_path.parent)).is_equal_to(before)
+
+
+_LOCKED_READ = """
+import fcntl, os, sys
+from winnow.exceptions import SagaError
+from winnow.pipeline import SagaLog, _saga_store
+_saga_store.CONNECT_TIMEOUT = 0.1
+ready, done = os.pipe(), os.pipe()
+if not os.fork():
+    with open(sys.argv[1], "r+b") as file:
+        fcntl.lockf(file, fcntl.LOCK_EX, 512, 0x40000000)
+        os.write(ready[1], b"x")
+        os.read(done[0], 1)
+    os._exit(0)
+os.read(ready[0], 1)
+try:
+    SagaLog.open_readonly(sys.argv[1])
+except SagaError as error:
+    print(error.context.details["reason"])
+os.write(done[1], b"x")
+os.wait()
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX locks and fork")
+def test_readonly_does_not_wait_forever(db_path: Path) -> None:
+    """Another process with an exclusive lock ends in a refusal, not in a hang."""
+    with SagaLog(db_path):
+        index = Path(f"{db_path}-shm").read_bytes()
+    Path(f"{db_path}-shm").write_bytes(index)
+    result = run_script(
+        [sys.executable, "-c", _LOCKED_READ, str(db_path)],
+        cwd=Path.cwd(),
+        env=os.environ,
+        timeout=20,
+    )
+    assert_that(result.stdout.strip()).described_as(result.stderr).is_equal_to(
+        "unreadable"
+    )
+
+
+def test_readonly_retries_when_the_writer_just_closed(
+    db_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The index can vanish between the look and the read."""
+    writer = SagaLog(db_path)
+    _new_session(writer, db_path.parent)
+    load, calls = saga_store._load, 0
+
+    def close_first(
+        source: Path, connection: sqlite3.Connection, *, immutable: bool
+    ) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            writer.close()
+            raise sqlite3.OperationalError("unable to open database file")
+        load(source, connection, immutable=immutable)
+
+    monkeypatch.setattr(saga_store, "_load", close_first)
+    with SagaLog.open_readonly(db_path) as log:
+        assert_that(log.list_sessions()).is_length(1)
+    assert_that(calls).is_equal_to(2)
 
 
 def test_readonly_during_a_partial_checkpoint(saga_log: SagaLog, db_path: Path) -> None:
