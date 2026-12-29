@@ -15,6 +15,7 @@ from winnow.dedup.finder import (
     DuplicateFinder,
     HashedFile,
     find_duplicates,
+    hashed_files_from_batch,
 )
 from winnow.dedup.quality import (
     QualityComparator,
@@ -36,5 +37,6 @@ __all__ = [
     "RankedMedia",
     "SharpnessProvider",
     "find_duplicates",
+    "hashed_files_from_batch",
     "laplacian_sharpness",
 ]

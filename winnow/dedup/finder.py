@@ -29,9 +29,15 @@ from pathlib import Path
 from typing import Final, NamedTuple, Self
 
 from winnow.dedup._band_index import candidate_pairs
+from winnow.dedup._orientation_candidates import (
+    decode_orientations,
+    iter_orientation_edges,
+)
 from winnow.dedup._union_find import UnionFind
 from winnow.exceptions import DuplicateError, HashError
+from winnow.hash.batch import BatchHashResult
 from winnow.hash.digest import DecodedDigest, decode_digest
+from winnow.hash.hashed_media import HashedMedia
 from winnow.hash.image_hasher import PERCEPTUAL_ALGORITHMS
 from winnow.models.config import DEFAULT_HASH_DISTANCE_THRESHOLD, WinnowConfig
 from winnow.models.duplicates import DuplicateGroup, DuplicatePair
@@ -55,6 +61,9 @@ class HashedFile:
             Files compare only when id and version both match; ``None`` for
             both means a hash made without a declared profile.
         hash_profile_version: Version of that preprocessing.
+        orientation_hashes: Optional ``(orientation, hash)`` pairs for EXIF
+            orientations ``2..8`` under the same algorithm, width and hash
+            profile as ``perceptual_hash``.
     """
 
     path: Path
@@ -62,17 +71,36 @@ class HashedFile:
     media_type: MediaType
     hash_profile_id: str | None = None
     hash_profile_version: int | None = None
+    orientation_hashes: tuple[tuple[int, str], ...] = ()
+
+    @classmethod
+    def from_hashed_media(cls, item: HashedMedia) -> Self:
+        """Build a :class:`HashedFile` from one :class:`HashedMedia` result."""
+        oris = tuple((o, h.serialize()) for o, h in item.orientation_hashes)
+        return cls(
+            path=item.media.path,
+            perceptual_hash=item.perceptual_hash.serialize(),
+            media_type=item.media.media_type,
+            hash_profile_id=item.hash_profile_id,
+            hash_profile_version=item.hash_profile_version,
+            orientation_hashes=oris,
+        )
 
 
 @dataclass(frozen=True, slots=True)
 class CandidatePair:
-    """One proposed file pair within the hash threshold; carries no tier."""
+    """One proposed file pair within the hash threshold; carries no tier.
+
+    ``orientation`` is the EXIF orientation ``1..8`` applied to ``path_a`` to
+    align it with ``path_b`` (``1`` means upright).
+    """
 
     path_a: Path
     path_b: Path
     media_type: MediaType
     distance: int
     bit_length: int
+    orientation: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,13 +218,32 @@ class DuplicateFinder:
             files,
             assume_algorithm=assume_algorithm,
         )
+        orientations = decode_orientations(items, decoded, assume_algorithm)
         paths = [item.path for item in items]
+        closest_first = max_candidates_per_file is not None
         for key in sorted(partitions, key=_partition_sort_key):
+            indices = partitions[key]
+            edges = (
+                iter_orientation_edges(
+                    decoded=decoded,
+                    orientations=orientations,
+                    bit_length=key.bit_length,
+                    indices=indices,
+                    threshold=self.threshold,
+                    closest_first=closest_first,
+                )
+                if orientations and any(i in orientations for i in indices)
+                else self._iter_partition_edges(
+                    decoded=decoded,
+                    bit_length=key.bit_length,
+                    indices=indices,
+                    closest_first=closest_first,
+                )
+            )
             yield from self._stream_partition(
                 paths=paths,
-                decoded=decoded,
                 key=key,
-                indices=partitions[key],
+                edges=edges,
                 batch_size=batch_size,
                 cap=max_candidates_per_file,
             )
@@ -209,8 +256,9 @@ class DuplicateFinder:
     ) -> list[DuplicateGroup]:
         """Group similar files into duplicate groups sorted by size.
 
-        A group's pairs are the links that joined it, not every close pair in it;
-        :meth:`iter_candidate_batches` gives those.
+        A group's pairs link equal hashes in a chain and each pair of near hash
+        values once, between the first files that have them, not every close
+        pair in the group; :meth:`iter_candidate_batches` gives those.
 
         Args:
             files: Media files paired with their perceptual hashes.
@@ -307,8 +355,8 @@ class DuplicateFinder:
         bit_length: int,
         indices: list[int],
         closest_first: bool = False,
-    ) -> Iterator[tuple[int, int, int]]:
-        """Yield canonical ``(left, right, distance)`` pairs lazily.
+    ) -> Iterator[tuple[int, int, int, int]]:
+        """Yield canonical ``(left, right, distance, 1)`` pairs lazily, all upright.
 
         Args:
             decoded: Decoded hashes by file index.
@@ -325,7 +373,7 @@ class DuplicateFinder:
         ordered = sorted(buckets)
         for value in ordered:
             for left, right in combinations(buckets[value], 2):
-                yield (left, right, 0)
+                yield (left, right, 0, 1)
         largest = min(self.threshold, bit_length)
         for limit in range(1, largest + 1) if closest_first else (largest,):
             for val_a, val_b in candidate_pairs(
@@ -337,15 +385,14 @@ class DuplicateFinder:
                 if closest_first and distance < limit:
                     continue  # Given in an earlier round.
                 for left, right in product(buckets[val_a], buckets[val_b]):
-                    yield (min(left, right), max(left, right), distance)
+                    yield (min(left, right), max(left, right), distance, 1)
 
     def _stream_partition(
         self,
         *,
         paths: list[Path],
-        decoded: list[DecodedDigest],
         key: _PartitionKey,
-        indices: list[int],
+        edges: Iterator[tuple[int, int, int, int]],
         batch_size: int,
         cap: int | None,
     ) -> Iterator[CandidateBatch]:
@@ -355,18 +402,14 @@ class DuplicateFinder:
         untested: list[CandidatePair] = []
         media_type = key.media_type
         bit_length = key.bit_length
-        for left, right, distance in self._iter_partition_edges(
-            decoded=decoded,
-            bit_length=bit_length,
-            indices=indices,
-            closest_first=cap is not None,
-        ):
+        for left, right, distance, orientation in edges:
             pair = CandidatePair(
                 path_a=paths[left],
                 path_b=paths[right],
                 media_type=media_type,
                 distance=distance,
                 bit_length=bit_length,
+                orientation=orientation,
             )
             if (
                 cap is not None
@@ -479,6 +522,14 @@ class DuplicateFinder:
                     file_path=item.path,
                 )
             seen.add(item.path)
+
+
+def hashed_files_from_batch(
+    result: BatchHashResult | Iterable[HashedMedia],
+) -> list[HashedFile]:
+    """Convert :func:`~winnow.hash.batch.hash_media_files` output to ``HashedFile``s."""
+    items = result.hashed if isinstance(result, BatchHashResult) else result
+    return [HashedFile.from_hashed_media(item) for item in items]
 
 
 def find_duplicates(
@@ -681,4 +732,5 @@ __all__ = [
     "DuplicateFinder",
     "HashedFile",
     "find_duplicates",
+    "hashed_files_from_batch",
 ]
