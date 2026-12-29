@@ -560,6 +560,26 @@ def _integer_overlap(
     return fitted
 
 
+def _frame_agreement(
+    a: tuple[int, int], b: tuple[int, int], tr: PictureTransform
+) -> tuple[bool, float]:
+    """Compare oriented frames in the same order used to fit the transform."""
+    w, h = a if tr.orientation <= 4 else a[::-1]
+    # The smaller width and height can each be rounded by one pixel. Their
+    # allowed uniform scale intervals must intersect (cross-multiply).
+    shape_matches = abs(w * b[1] - h * b[0]) <= max(w + h, sum(b))
+
+    def error(src: int, dst: int, scale: float, shift: float) -> float:
+        # Both signed endpoint errors are in b. Divide by the scale when
+        # a is smaller so that reversing the transform gives the same error.
+        return max(abs(shift), abs(shift + scale * src - dst)) / max(1.0, scale)
+
+    return shape_matches, max(
+        error(w, b[0], tr.scale_x, tr.translate_x),
+        error(h, b[1], tr.scale_y, tr.translate_y),
+    )
+
+
 def _measure_ordered(
     a_img: Image.Image, b_img: Image.Image, *, points: int, swapped: bool
 ) -> PictureMeasurements:
@@ -617,7 +637,10 @@ def _measure_ordered(
     else:
         tr_o, ca, cb, tm_o = tr, al.coverage_a, al.coverage_b, tm
         boxes = _map_boxes(raw, grid, box_b, b_img.size)
+    shape_matches, corner_error = _frame_agreement(a_img.size, b_img.size, tr)
     return PictureMeasurements(
+        shape_matches=shape_matches,
+        corner_error_px=corner_error,
         complete=True,
         shared_region=True,
         transform=tr_o,

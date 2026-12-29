@@ -31,14 +31,17 @@ from typing import Final, Literal, NamedTuple, Self
 from winnow.dedup._band_index import candidate_pairs
 from winnow.dedup._orientation_candidates import (
     EDGE_INFO,
+    RegionKeys,
     decode_content_regions,
     decode_orientations,
+    decode_squares,
     decode_tiles,
     iter_orientation_edges,
 )
 from winnow.dedup._union_find import UnionFind
 from winnow.exceptions import DuplicateError, HashError
 from winnow.hash.batch import BatchHashResult
+from winnow.hash.content_region import SquareKey
 from winnow.hash.digest import DecodedDigest, decode_digest
 from winnow.hash.hashed_media import HashedMedia
 from winnow.hash.image_hasher import PERCEPTUAL_ALGORITHMS
@@ -69,6 +72,7 @@ class HashedFile:
             profile as ``perceptual_hash``.
         content_region_hash: Optional upright hash of the border-trimmed content
             region under the same algorithm, width and hash profile.
+        square: Optional square crop key or square target size.
         tile_hashes: Optional ``(tile_name, hash)`` pairs for upright fixed
             sub-region tiles under the same algorithm, width and hash profile.
     """
@@ -81,6 +85,7 @@ class HashedFile:
     orientation_hashes: tuple[tuple[int, str], ...] = ()
     content_region_hash: str | None = None
     tile_hashes: tuple[tuple[str, str], ...] = ()
+    square: SquareKey | None = None
 
     @classmethod
     def from_hashed_media(cls, item: HashedMedia) -> Self:
@@ -101,6 +106,7 @@ class HashedFile:
             orientation_hashes=oris,
             content_region_hash=content,
             tile_hashes=tiles,
+            square=item.square,
         )
 
 
@@ -110,10 +116,11 @@ class CandidatePair:
 
     ``orientation`` is the EXIF orientation ``1..8`` applied to ``path_a`` to
     align it with ``path_b`` (``1`` means upright). ``key`` names the winning
-    candidate key (``"upright"``, ``"orientation"``, ``"content_region"``, or
-    ``"tile"``), ``key_side`` names whose content region or tile was compared
+    candidate key (``"upright"``, ``"orientation"``, ``"content_region"``, ``"tile"``
+    or ``"square"``). ``key_side`` names whose region or crop was compared
     (``"both"`` for the other keys), and ``key_tile`` names the winning tile
-    when ``key == "tile"`` (``None`` otherwise).
+    when ``key == "tile"`` (``None`` otherwise). For a square, ``crop_box`` is
+    the half-open pixel box on the displayed picture named by ``key_side``.
     """
 
     path_a: Path
@@ -125,6 +132,7 @@ class CandidatePair:
     key: str = "upright"
     key_side: Literal["both", "a", "b"] = "both"
     key_tile: str | None = None
+    crop_box: tuple[int, int, int, int] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -245,12 +253,14 @@ class DuplicateFinder:
         orientations = decode_orientations(items, decoded, assume_algorithm)
         content_regions = decode_content_regions(items, decoded, assume_algorithm)
         tiles = decode_tiles(items, decoded, assume_algorithm)
-        paths = [item.path for item in items]
+        squares = decode_squares(items, decoded)
+        regions = RegionKeys(content_regions, tiles, squares)
         closest_first = max_candidates_per_file is not None
         for key in sorted(partitions, key=_partition_sort_key):
             indices = partitions[key]
-            has_extra = (orientations or content_regions or tiles) and any(
-                i in orientations or i in content_regions or i in tiles for i in indices
+            has_extra = (orientations or content_regions or tiles or squares) and any(
+                i in orientations or i in content_regions or i in tiles or i in squares
+                for i in indices
             )
             edges = (
                 iter_orientation_edges(
@@ -259,8 +269,7 @@ class DuplicateFinder:
                     indices=indices,
                     threshold=self.threshold,
                     closest_first=closest_first,
-                    content_regions=content_regions,
-                    tiles=tiles,
+                    regions=regions,
                 )
                 if has_extra
                 else self._iter_partition_edges(
@@ -271,7 +280,7 @@ class DuplicateFinder:
                 )
             )
             yield from self._stream_partition(
-                paths=paths,
+                items=items,
                 key=key,
                 edges=edges,
                 batch_size=batch_size,
@@ -420,23 +429,29 @@ class DuplicateFinder:
     def _stream_partition(
         self,
         *,
-        paths: list[Path],
+        items: list[HashedFile],
         key: _PartitionKey,
         edges: Iterator[tuple[int, int, int, int]],
         batch_size: int,
         cap: int | None,
     ) -> Iterator[CandidateBatch]:
         """Yield bounded batches for one partition while tracking per-file caps."""
-        counts = [0] * len(paths) if cap is not None else None
+        counts = [0] * len(items) if cap is not None else None
         kept: list[CandidatePair] = []
         untested: list[CandidatePair] = []
         media_type = key.media_type
         bit_length = key.bit_length
         for left, right, distance, code in edges:
             orientation, key_name, key_side, key_tile = EDGE_INFO[code]
+            square = (
+                items[left if key_side == "a" else right].square
+                if key_name == "square"
+                else None
+            )
             pair = CandidatePair(
-                path_a=paths[left],
-                path_b=paths[right],
+                crop_box=square.box if square else None,
+                path_a=items[left].path,
+                path_b=items[right].path,
                 media_type=media_type,
                 distance=distance,
                 bit_length=bit_length,

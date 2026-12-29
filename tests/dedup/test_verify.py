@@ -284,7 +284,7 @@ def test_an_opaque_picture_with_an_alpha_channel_is_measured_once(
     assert_that(calls).is_length(1)
 
 
-@pytest.mark.parametrize("rows", [18, 10])
+@pytest.mark.parametrize("rows", [18, 10, 4, 1])
 def test_a_strip_cut_off_or_added_is_a_change(rows: int) -> None:
     """The strip may hold the only date or price, though the rest is the same."""
     whole = _family_picture(1)
@@ -292,6 +292,12 @@ def test_a_strip_cut_off_or_added_is_a_change(rows: int) -> None:
     pair = _verify(whole, cut)
     assert_that(pair.tier).is_equal_to(RelationTier.SAME_PICTURE)
     assert_that(pair.unchanged).is_false()
+    if pair.measurements is None:
+        raise AssertionError("missing geometry")
+    assert_that(pair.measurements.shape_matches).is_equal_to(rows == 1)
+    assert_that(pair.measurements.corner_error_px).is_close_to(rows, 0.1)
+    if rows == 1:
+        assert_that(_verify(cut, whole).unchanged).is_false()
 
 
 def test_a_changed_file_says_nothing_about_colours() -> None:
@@ -463,3 +469,14 @@ def test_strictest_profile_from_generated_controls(
     assert_that(profile.min_structure).is_close_to(
         (max(flat) + min(positives)) / 2, 1e-6
     )
+
+
+def test_preserving_shape_cannot_hide_a_cut() -> None:
+    """A missing rim or a strip stretched back to size moves the corners."""
+    whole = _family_picture(1)
+    rim = whole.crop((1, 1, 639, 479))
+    stretched = whole.crop((0, 0, 640, 478)).resize(whole.size)
+    for cut in (rim, stretched):
+        assert_that(_verify(whole, cut).unchanged).is_false()
+    turned = whole.resize((305, 229)).transpose(Image.Transpose.ROTATE_90)
+    assert_that(_verify(whole, turned).unchanged).is_true()

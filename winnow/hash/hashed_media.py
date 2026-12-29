@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from winnow.hash.content_region import SquareKey
 from winnow.hash.image_hasher import PerceptualHash
 from winnow.models.media import MediaFile
 
@@ -25,6 +26,7 @@ class HashedMedia:
             orientations ``2..8``, computed under the same hash profile.
         content_region_hash: Optional upright hash of the border-trimmed content
             region, under the same hash profile.
+        square: Optional square crop key or square target size.
         tile_hashes: Optional ``(tile_name, hash)`` pairs for fixed upright
             sub-region tiles, under the same hash profile.
     """
@@ -37,3 +39,4 @@ class HashedMedia:
     orientation_hashes: tuple[tuple[int, PerceptualHash], ...] = ()
     content_region_hash: PerceptualHash | None = None
     tile_hashes: tuple[tuple[str, PerceptualHash], ...] = ()
+    square: SquareKey | None = None

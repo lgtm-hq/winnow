@@ -16,7 +16,7 @@ from typing import Final, Literal, Protocol
 
 from winnow.dedup._band_index import BandIndex, candidate_pairs, tile_pairs
 from winnow.exceptions import DuplicateError, HashError
-from winnow.hash.content_region import TILE_INDEX, TILE_NAMES
+from winnow.hash.content_region import TILE_INDEX, TILE_NAMES, SquareKey
 from winnow.hash.digest import DecodedDigest, decode_digest
 from winnow.hash.normalize import INVERSE_ORIENTATION, ORIENTATION_TRANSFORMS
 from winnow.models.enums import HashAlgorithm
@@ -29,10 +29,14 @@ _CODE_CONTENT: Final[int] = 16
 _CODE_CONTENT_BOTH: Final[int] = 18
 _CODE_TILE_UP: Final[int] = 20
 _CODE_TILE_CR: Final[int] = _CODE_TILE_UP + 2 * len(TILE_NAMES)
+_CODE_SQUARE: Final = _CODE_TILE_CR + 2 * len(TILE_NAMES)
+_SQUARE_LIMIT: Final = 4
 _Tiles = dict[int, dict[int, int]]
 
 EDGE_INFO: Final[dict[int, tuple[int, str, KeySide, str | None]]] = {
     1: (1, "upright", "both", None),
+    _CODE_SQUARE: (1, "square", "a", None),
+    _CODE_SQUARE + 1: (1, "square", "b", None),
     **{o: (o, "orientation", "both", None) for o in range(2, 9)},
     _CODE_CONTENT: (1, "content_region", "a", None),
     _CODE_CONTENT + 1: (1, "content_region", "b", None),
@@ -57,6 +61,8 @@ class _OrientedInput(Protocol):
     def content_region_hash(self) -> str | None: ...
     @property
     def tile_hashes(self) -> tuple[tuple[str, str], ...]: ...
+    @property
+    def square(self) -> SquareKey | None: ...
 
 
 def _bad(
@@ -131,6 +137,33 @@ def decode_content_regions(
     return out
 
 
+def decode_squares(
+    items: Sequence[_OrientedInput], decoded: Sequence[DecodedDigest]
+) -> dict[int, int | None]:
+    """Record square targets as None and non-square probes as 64-bit pHashes."""
+    out: dict[int, int | None] = {}
+    for idx, item in enumerate(items):
+        square = item.square
+        if square is None:
+            continue
+        upright, digest = decoded[idx], square.digest
+        if upright.bit_length != 64 or upright.algorithm != HashAlgorithm.PHASH:
+            raise _bad("square key requires a 64-bit pHash", item.path)
+        if min(square.size) <= 0 or (square.box is None) != (digest is None):
+            raise _bad("square key mismatches displayed size", item.path)
+        if digest is None:
+            out[idx] = None
+            continue
+        try:
+            probe = decode_digest(digest.serialize())
+        except HashError as err:
+            raise _bad("invalid square hash", item.path) from err
+        if probe.bit_length != 64 or probe.algorithm != upright.algorithm:
+            raise _bad("square hash mismatches upright", item.path)
+        out[idx] = probe.value
+    return out
+
+
 def decode_tiles(
     items: Sequence[_OrientedInput],
     decoded: Sequence[DecodedDigest],
@@ -162,6 +195,31 @@ def decode_tiles(
 
 
 @dataclass(frozen=True, slots=True)
+class RegionKeys:
+    """Upright region hashes keyed by file index across all partitions."""
+
+    content: dict[int, int]
+    tiles: _Tiles
+    squares: dict[int, int | None]
+
+    def square_buckets(
+        self, indices: list[int], upright: list[int]
+    ) -> tuple[dict[int, list[int]], dict[int, list[int]]]:
+        """Group square targets and probes separately, without indexing tiles."""
+        targets: dict[int, list[int]] = defaultdict(list)
+        probes: dict[int, list[int]] = defaultdict(list)
+        if self.squares:
+            for idx in indices:
+                if idx in self.squares and self.squares[idx] is None:
+                    targets[upright[idx]].append(idx)
+            if targets:
+                for idx in indices:
+                    if (value := self.squares.get(idx)) is not None:
+                        probes[value].append(idx)
+        return probes, targets
+
+
+@dataclass(frozen=True, slots=True)
 class _PartitionScan:
     """Prepared lookup tables for multi-key candidate search in one partition."""
 
@@ -178,6 +236,47 @@ class _PartitionScan:
     tiles: _Tiles
     t_buckets: dict[int, int | list[int]]
     t_values: list[int]
+    squares: dict[int, int | None]
+    square_probes: dict[int, list[int]]
+    square_targets: dict[int, list[int]]
+
+    def _square_edges(
+        self, threshold: int, exact_distance: int | None = None
+    ) -> Iterator[tuple[int, int, int, int]]:
+        """Join centred crops only to square upright hashes, inside the usual cap."""
+        if not self.square_probes or not self.square_targets:
+            return
+        if exact_distance is not None and exact_distance > _SQUARE_LIMIT:
+            return
+        probes, targets = self.square_probes, self.square_targets
+        hits = (
+            tile_pairs(list(probes), list(targets), 64, min(threshold, _SQUARE_LIMIT))
+            if threshold
+            else ((v, v) for v in targets if v in probes)
+        )
+        for query, target in hits:
+            dist = (query ^ target).bit_count()
+            if (dist == 0) != (threshold == 0) or (
+                exact_distance is not None and dist != exact_distance
+            ):
+                continue
+            for src, dst in product(probes[query], self.square_targets[target]):
+                left, right = (src, dst) if src < dst else (dst, src)
+                code = _CODE_SQUARE + int(src > dst)
+                if self.is_best(left, right, dist, code, 0):
+                    yield left, right, dist, code
+
+    def _better_square(self, left: int, right: int, dist: int) -> bool:
+        """Earlier keys win ties. A square outside its own limit never competes."""
+        if left not in self.squares or right not in self.squares:
+            return False
+        src, dst = (left, right) if self.squares[right] is None else (right, left)
+        probe = self.squares[src]
+        return (
+            probe is not None
+            and self.squares[dst] is None
+            and (probe ^ self.upright[dst]).bit_count() <= min(dist - 1, _SQUARE_LIMIT)
+        )
 
     def _better_content(self, left: int, right: int, key: tuple[int, int, int]) -> bool:
         """Return whether a content-region comparison beats ``key``."""
@@ -231,7 +330,9 @@ class _PartitionScan:
             for m, v in zip(_INV, r_o, strict=True)
         ):
             return False
-        if self.content and self._better_content(left, right, key):
+        if (self.content and self._better_content(left, right, key)) or (
+            dist and self.square_probes and self._better_square(left, right, dist)
+        ):
             return False
         return (
             not self.t_values
@@ -313,6 +414,7 @@ class _PartitionScan:
                     yield (left, right, 0, _CODE_CONTENT_BOTH)
         if self.t_values:
             yield from self._tile_edges(0)
+        yield from self._square_edges(0)
 
     def _iter_content_near(
         self, threshold: int, exact_distance: int | None
@@ -351,6 +453,7 @@ class _PartitionScan:
             yield from self._iter_queries_near(threshold, exact_distance)
         if self.t_values:
             yield from self._tile_edges(threshold, exact_distance)
+        yield from self._square_edges(threshold, exact_distance)
 
     def _iter_queries_near(
         self, threshold: int, exact_distance: int | None
@@ -431,8 +534,7 @@ def iter_orientation_edges(
     indices: list[int],
     threshold: int,
     closest_first: bool,
-    content_regions: dict[int, int],
-    tiles: _Tiles,
+    regions: RegionKeys,
 ) -> Iterator[tuple[int, int, int, int]]:
     """Stream canonical ``(left, right, distance, edge_code)`` pairs lazily."""
     if len(indices) < 2:
@@ -443,6 +545,7 @@ def iter_orientation_edges(
     q_buckets: dict[int, int | list[int]] = {}
     c_buckets: dict[int, list[int]] = defaultdict(list)
     eff_c: dict[int, int] = {}
+    tiles = regions.tiles
     for idx in indices:
         u_buckets[upright[idx]].append(idx)
         row = orientations.get(idx)
@@ -451,7 +554,7 @@ def iter_orientation_edges(
                 if val is None or val == upright[idx]:
                     continue  # As close as the upright hash, which wins a tie.
                 _add_q(q_buckets, val, (idx << 5) | ori)
-        c_val = content_regions.get(idx)
+        c_val = regions.content.get(idx)
         if c_val is not None and c_val != upright[idx]:
             eff_c[idx] = c_val
             c_buckets[c_val].append(idx)
@@ -471,6 +574,8 @@ def iter_orientation_edges(
         tiles,
         t_buckets,
         list(t_buckets),
+        regions.squares,
+        *regions.square_buckets(indices, upright),
     )
     yield from scan.iter_exact()
     largest = min(threshold, bit_length)
@@ -486,6 +591,8 @@ __all__ = [
     "KeySide",
     "decode_content_regions",
     "decode_orientations",
+    "RegionKeys",
+    "decode_squares",
     "decode_tiles",
     "iter_orientation_edges",
 ]

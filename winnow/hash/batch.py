@@ -24,10 +24,10 @@ from winnow.exceptions import CacheError, HashError
 from winnow.hash.cache_entry import CacheEntry
 from winnow.hash.cache_key import CacheKey
 from winnow.hash.cache_policy import CachePolicy
-from winnow.hash.content_region import TILE_INDEX, CandidateHashes
+from winnow.hash.content_region import TILE_INDEX, CandidateHashes, SquareKey
 from winnow.hash.hash_failure import HashFailure
 from winnow.hash.hashed_media import HashedMedia
-from winnow.hash.image_hasher import PerceptualHash
+from winnow.hash.image_hasher import ImageHasher, PerceptualHash
 from winnow.hash.normalize import ORIENTATION_TRANSFORMS
 from winnow.models.evidence import FileSnapshot
 
@@ -70,7 +70,7 @@ class CandidateKeyOptions:
     Attributes:
         orientations: Hashes of orientations 2..8.
         content_region: Hash of the picture without its plain border.
-        tiles: Hashes of the fixed parts in ``TILE_BOXES``.
+        tiles: Fixed tiles and the centred square for the 64-bit pHash profile.
     """
 
     orientations: bool = False
@@ -135,6 +135,7 @@ class _Job:
         include_orientations: Whether to resolve and cache orientations 2..8.
         include_content_region: Whether to resolve and cache the content region.
         include_tiles: Whether to resolve and cache fixed sub-region tiles.
+        previous: Complete v1 hit for this snapshot, missing only the square key.
     """
 
     index: int
@@ -144,6 +145,7 @@ class _Job:
     include_orientations: bool = False
     include_content_region: bool = False
     include_tiles: bool = False
+    previous: HashedMedia | None = None
 
 
 def _tiles_in_order(
@@ -213,9 +215,20 @@ def _compute_digests(job: _Job, key_path: Path, display_path: Path) -> tuple[
     tuple[tuple[int, PerceptualHash], ...],
     PerceptualHash | None,
     tuple[tuple[str, PerceptualHash], ...],
+    SquareKey | None,
 ]:
     """Compute the requested digests for ``job`` in one decode."""
     oris: tuple[tuple[int, PerceptualHash], ...] = ()
+    if job.previous is not None and isinstance(job.hasher, ImageHasher):
+        old = job.previous
+        return (
+            old.perceptual_hash,
+            old.orientation_hashes,
+            old.content_region_hash,
+            old.tile_hashes,
+            job.hasher.hash_file_square(key_path),
+        )
+    square = None
     content: PerceptualHash | None = None
     tiles: tuple[tuple[str, PerceptualHash], ...] = ()
     if job.include_tiles and isinstance(job.hasher, _TileHasher):
@@ -227,6 +240,7 @@ def _compute_digests(job: _Job, key_path: Path, display_path: Path) -> tuple[
         )
         upright = got.upright
         content = got.content_region if job.include_content_region else None
+        square = got.square
         tiles = _tiles_in_order(got.tiles, display_path)
         if job.include_orientations:
             oris = _in_order(dict(got.orientations), display_path)
@@ -243,7 +257,7 @@ def _compute_digests(job: _Job, key_path: Path, display_path: Path) -> tuple[
         upright = all_hashes[1]
     else:
         upright = job.hasher.hash_file(key_path)
-    return upright, oris, content, tiles
+    return upright, oris, content, tiles, square
 
 
 def _hash_job(job: _Job) -> tuple[CacheKey, HashedMedia | HashFailure]:
@@ -269,7 +283,8 @@ def _hash_job(job: _Job) -> tuple[CacheKey, HashedMedia | HashFailure]:
         for attempt in range(_MAX_ATTEMPTS):
             if attempt:
                 key = CacheKey.from_file(path, job.hasher.cache_algorithm)
-            perceptual_hash, orientation_hashes, content_hash, tile_hashes = (
+                job = replace(job, previous=None)
+            perceptual_hash, orientation_hashes, content_hash, tile_hashes, square = (
                 _compute_digests(job, key.path, path)
             )
             all_digests = (
@@ -277,6 +292,7 @@ def _hash_job(job: _Job) -> tuple[CacheKey, HashedMedia | HashFailure]:
                 *(h for _, h in orientation_hashes),
                 *((content_hash,) if content_hash is not None else ()),
                 *(h for _, h in tile_hashes),
+                *((square.digest,) if square and square.digest else ()),
             )
             if not all(_fits_hasher(h, job.hasher) for h in all_digests):
                 raise HashError(
@@ -296,6 +312,7 @@ def _hash_job(job: _Job) -> tuple[CacheKey, HashedMedia | HashFailure]:
                     orientation_hashes=orientation_hashes,
                     content_region_hash=content_hash,
                     tile_hashes=tile_hashes,
+                    square=square,
                 )
             logger.debug("{} changed while it was hashed: {}", path, changes)
     except (HashError, CacheError) as exc:
@@ -400,6 +417,25 @@ def _attach_tiles(
     if not isinstance(job.hasher, _TileHasher):
         return hit
     raw = cached.get(replace(job.key, algorithm=job.hasher.tile_cache_algorithm()))
+    if not raw:
+        return None
+    if isinstance(job.hasher, ImageHasher) and job.hasher.includes_square:
+        # A v2 row also carries the displayed dimensions, even for flat pictures.
+        size, _, rest = raw.partition("|")
+        digest, _, raw = rest.partition("|")
+        try:
+            w, h = map(int, size.split("x"))
+        except ValueError:
+            return None
+        parsed = _from_cache(job, digest) if digest else None
+        square = SquareKey((w, h), parsed.perceptual_hash if parsed else None)
+        if (
+            min(w, h) <= 0
+            or (digest and not parsed)
+            or (square.box is None) != (parsed is None)
+        ):
+            return None
+        hit = replace(hit, square=square)
     if raw == _NO_REGION:
         return hit
     tiles = _unpack_tiles(job, raw) if raw else None
@@ -432,6 +468,32 @@ def _from_cache_with_orientations(
     return _attach_tiles(job, hit, cached) if job.include_tiles else hit
 
 
+def _reuse_v1(
+    misses: list[_Job], cache: HashCache, cached: Mapping[CacheKey, str]
+) -> None:
+    """Look up older tiles in one batch only for otherwise cached pictures."""
+    wanted = {
+        index: replace(job.key, algorithm=f"{job.hasher.cache_algorithm}:tiles-v1")
+        for index, job in enumerate(misses)
+        if job.include_tiles
+        and job.key in cached
+        and isinstance(job.hasher, ImageHasher)
+        and job.hasher.includes_square
+        and replace(job.key, algorithm=job.hasher.tile_cache_algorithm()) not in cached
+    }
+    if not wanted:
+        return
+    rows = cache.get_many(list(wanted.values()))
+    for index, key in wanted.items():
+        job = misses[index]
+        if (raw := rows.get(key)) is None:
+            continue
+        tiles = () if raw == _NO_REGION else _unpack_tiles(job, raw)
+        hit = _from_cache_with_orientations(replace(job, include_tiles=False), cached)
+        if tiles is not None and hit is not None:
+            misses[index] = replace(job, previous=replace(hit, tile_hashes=tiles))
+
+
 def _extra_entries(
     job: _Job, key: CacheKey, out: HashedMedia
 ) -> tuple[CacheEntry, ...]:
@@ -451,6 +513,10 @@ def _extra_entries(
             else f"{len(out.tile_hashes)}:"
             + ",".join(f"{n}={h.serialize()}" for n, h in out.tile_hashes)
         )
+        if out.square:
+            w, h = out.square.size
+            digest = out.square.digest.serialize() if out.square.digest else ""
+            td = f"{w}x{h}|{digest}|{td}"
         entries.append(CacheEntry(key=tk, digest=td))
     return tuple(entries)
 
@@ -630,6 +696,8 @@ def hash_candidate_files(
         else:
             outcomes[job.index] = hit
 
+    if cached and cache is not None and misses:
+        _reuse_v1(misses, cache, cached)
     fresh = _hash_misses(misses, workers=workers)
     for job, (_, outcome) in zip(misses, fresh, strict=True):
         outcomes[job.index] = outcome

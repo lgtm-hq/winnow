@@ -28,7 +28,7 @@ from winnow.models.relations import (
 # resizes was family-1/upscaled-2x-stripped.
 DEFAULT_COMPARISON_PROFILE: Final = ComparisonProfile(
     id="strictest",
-    version=1,
+    version=2,
     hash_profile_id="orientation",
     hash_profile_version=1,
     min_coverage=0.9520833333333334,

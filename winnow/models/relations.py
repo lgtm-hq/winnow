@@ -75,6 +75,11 @@ FULL_COVERAGE: Final[float] = 0.985
 640x480, which is how exactly an alignment is known."""
 
 
+MAX_CORNER_ERROR_PX: Final = 0.6
+"""Worst displacement on 340 generated copies was 0.508 smaller-image pixels,
+rounded up to a tenth. A one-pixel strip moved a corner by at least 0.99."""
+
+
 class RelationTier(StrEnum):
     """What was established about a pair, declared strongest first."""
 
@@ -423,6 +428,8 @@ class PictureMeasurements(BaseModel):
         complete: Whether the verification ran to its end.
         shared_region: Whether a region both pictures share was verified.
         transform: The fitted mapping, or ``None`` when no allowed one was found.
+        shape_matches: Aspect ratios agree within pixel rounding after turning.
+        corner_error_px: Largest edge displacement in smaller-picture pixels.
         coverage_a: Share of picture ``a`` that lies in the shared region.
         coverage_b: Share of picture ``b`` that lies in the shared region.
         tone_map: The fitted global colour mapping.
@@ -439,6 +446,8 @@ class PictureMeasurements(BaseModel):
     complete: StrictBool
     shared_region: StrictBool
     transform: PictureTransform | None = None
+    shape_matches: StrictBool | None = None
+    corner_error_px: Annotated[float, Field(ge=0)] | None = None
     coverage_a: Fraction01 | None = None
     coverage_b: Fraction01 | None = None
     tone_map: ToneMap | None = None
@@ -805,8 +814,8 @@ class PairEvidence(PassOutcome):
         "nothing changed". It is never proof that two files are interchangeable:
         that takes an exact tier. A resized, re-encoded, turned or mirrored copy is
         unchanged. So is what the measurement cannot see: a change of brightness of
-        about 3 percent, another range of 16-bit greyscale, a rim of up to about
-        1 percent of the picture, an edit that a small copy no longer shows, and
+        about 3 percent, another range of 16-bit greyscale, an edge shift measured
+        at most 0.6 pixels at the smaller scale, an edit lost on resizing, and
         the limits of :func:`winnow.dedup.measure.measure_picture_pair`.
 
         Returns:
@@ -820,6 +829,9 @@ class PairEvidence(PassOutcome):
         return (
             self.tier == RelationTier.SAME_PICTURE
             and measured is not None
+            and measured.shape_matches is True
+            and measured.corner_error_px is not None
+            and measured.corner_error_px <= MAX_CORNER_ERROR_PX
             and min(measured.coverage_a or 0.0, measured.coverage_b or 0.0)
             >= FULL_COVERAGE
             and measured.changed_area == 0

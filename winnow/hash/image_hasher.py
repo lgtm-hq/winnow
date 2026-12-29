@@ -30,6 +30,7 @@ from winnow.hash.content_region import (
     CONTENT_REGION_KEY_VERSION,
     TILE_KEY_VERSION,
     CandidateHashes,
+    SquareKey,
     _shrink_gray,
     extract_content_region_hash,
     extract_tile_hashes,
@@ -383,7 +384,35 @@ class ImageHasher:
 
     def tile_cache_algorithm(self) -> str:
         """Return the single versioned cache key identity for all tiles."""
-        return f"{self.cache_algorithm}:tiles-v{TILE_KEY_VERSION}"
+        version = TILE_KEY_VERSION if self.includes_square else 1
+        return f"{self.cache_algorithm}:tiles-v{version}"
+
+    @property
+    def includes_square(self) -> bool:
+        """Only the 64-bit pHash profile has a measured square limit."""
+        return self.algorithm == HashAlgorithm.PHASH and self.hash_size == 8
+
+    def _square_key(self, gray: Image.Image) -> SquareKey:
+        """Crop at full size and go straight to pHash's own sampling grid."""
+        square = SquareKey(gray.size)
+        if (box := square.box) is None:
+            return square
+        # As in _turned, avoid ImageHash copying the full crop to convert to L.
+        side = self.hash_size * _PHASH_FACTOR
+        sample = gray.crop(box).resize((side, side), Image.Resampling.LANCZOS)
+        return SquareKey(gray.size, self._hash_gray(sample))
+
+    def hash_file_square(self, path: Path) -> SquareKey:
+        """Complete a v1 cache hit with only the missing square information."""
+        try:
+            with open_image_file(path, load=True) as image:
+                displayed = normalize_orientation(image).image
+                gray = displayed if displayed.mode == "L" else displayed.convert("L")
+                return self._square_key(gray)
+        except (OSError, ValueError, ImageReadError) as err:
+            raise HashError(
+                "read failed", operation="hash_keys", file_path=path
+            ) from err
 
     def hash_candidate_keys(
         self,
@@ -414,7 +443,13 @@ class ImageHasher:
                 else None
             )
             tiles = extract_tile_hashes(small, self._hash_gray) if include_tiles else ()
+            square = (
+                self._square_key(gray)
+                if include_tiles and self.includes_square
+                else None
+            )
             return CandidateHashes(
+                square=square,
                 upright=upright,
                 orientations=orientations,
                 content_region=region,
