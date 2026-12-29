@@ -254,10 +254,11 @@ def test_save_at_exchange(
     assert_that(describe_tree(tmp_path)).is_equal_to(expected)
 
 
+@pytest.mark.parametrize("helper", [False, True], ids=["command", "helper"])
 @pytest.mark.parametrize("tick", [False, True], ids=["later", "same-tick"])
 @pytest.mark.parametrize("op", ["move", "cross", "copy"])
 def test_second_save_in_place(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, op: str, tick: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, op: str, tick: bool, helper: bool
 ) -> None:
     """A save into the published file is named, and never handed to the source."""
     a, b = tmp_path / "source", tmp_path / "disk" / "target"
@@ -280,8 +281,12 @@ def test_second_save_in_place(
         return matches(entry, *rest)
 
     monkeypatch.setattr(_guard, "_matches", save_again)
-    with pytest.raises(PipelineError, match="changed") as caught:
-        (CopyFile if op == "copy" else MoveFile)(a, b).execute()
+    failure = FileSystemOperationError if helper else PipelineError
+    with pytest.raises(failure, match="changed") as caught:
+        if helper:
+            (atomic_copy if op == "copy" else atomic_move)(a, b)
+        else:
+            (CopyFile if op == "copy" else MoveFile)(a, b).execute()
     tree = describe_tree(tmp_path)
     assert_that(tree["disk/target"]).is_equal_to(b"late")
     assert_that(tree[str(held[0].relative_to(tmp_path))]).is_equal_to(b"SECOND")
@@ -347,8 +352,9 @@ def test_failure_after_publishing_a_copy_over_its_source(
     assert_that(describe_tree(tmp_path)).is_equal_to(before)
 
 
+@pytest.mark.parametrize("stuck", [False, True], ids=["undone", "copy-stuck"])
 def test_commit_after_a_caught_failure_leaves_nothing_behind(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stuck: bool
 ) -> None:
     """A step that failed and was undone does not hide what earlier ones set aside."""
     folder, target = tmp_path / "folder", tmp_path / "target"
@@ -364,9 +370,16 @@ def test_commit_after_a_caught_failure_leaves_nothing_behind(
         transaction.delete(target / "f")
         with monkeypatch.context() as patch:
             patch.setattr("winnow.fs._copy.sync_directory", fail)
-            with pytest.raises(FileSystemOperationError, match="disk error"):
+            if stuck:
+                patch.setattr("winnow.fs._recovery.remove_path", fail)
+            with pytest.raises(FileSystemOperationError) as caught:
                 transaction.copy(tmp_path / "other", target)
     assert_that(list(tmp_path.rglob(".*.tmp"))).is_empty()
+    left = list(tmp_path.rglob(".*.rec"))
+    assert_that(left).is_length(1 if stuck else 0)
+    for path in left:
+        assert_that(path.read_bytes()).is_equal_to(b"other")
+        assert_that(str(caught.value)).contains(str(path))
     assert_that(target.is_dir()).is_true()
 
 

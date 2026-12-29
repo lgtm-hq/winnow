@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import errno
 import shutil
+from collections.abc import Callable
 from functools import partial
 from pathlib import Path, PurePath
 
@@ -152,17 +153,21 @@ def apply_copy(
     except (OSError, shutil.Error) as error:
         if published:
             # The private name now holds the old entry, not our staged copy.
-            ledger.set_aside.add(destination_tombstone)
-            rollback_copy(
-                original=original,
-                destination=destination,
-                copied=copied,
-                destination_tombstone=destination_tombstone,
-                stand_in=stand_in,
-                backups=backups,
-                ledger=ledger,
+            _undo_published(
+                destination,
+                destination_tombstone,
+                ledger,
+                partial(
+                    rollback_copy,
+                    original=original,
+                    destination=destination,
+                    copied=copied,
+                    destination_tombstone=destination_tombstone,
+                    stand_in=stand_in,
+                    backups=backups,
+                    ledger=ledger,
+                ),
             )
-            ledger.set_aside.follow(destination)
             destination_tombstone = None
         failure = _copy_failure(
             source=source,
@@ -204,6 +209,28 @@ def apply_copy(
             destination_tombstone,
         ),
     )
+
+
+def _undo_published(
+    destination: Path,
+    tombstone: Path | None,
+    ledger: RecoveryLedger,
+    rollback: Callable[[], None],
+) -> None:
+    """Undo a copy that failed after it was published.
+
+    Args:
+        destination: Destination path of the copy.
+        tombstone: Private name that holds the prior destination, if any.
+        ledger: Record shared by all steps of the transaction.
+        rollback: The undo itself, which may raise.
+    """
+    ledger.set_aside.add(tombstone)
+    try:
+        rollback()
+    finally:
+        # Earlier steps look for what they set aside inside the destination.
+        ledger.set_aside.follow(destination)
 
 
 def rollback_copy(

@@ -104,6 +104,10 @@ def replace_backed(
     On failure the caller may unwind the staged source only after we have
     reclaimed it. If a third version arrived during the swap back, keep it too.
     """
+    # Only a same-disk move has no other copy to compare its source with later.
+    published = undo.published if undo is not None else None
+    if undo is None and original is None:
+        published = file_evidence(staged)
     if (
         record.identity is None
         or record.identity[2] == stat.S_IFDIR
@@ -121,7 +125,7 @@ def replace_backed(
             or entry_identity(staged) != record.identity
             # The published file can be the source itself, saved to by its new name.
             or take_snapshot(staged) != record.snapshot
-            or (undo is not None and file_evidence(staged) != undo.published)
+            or (published is not None and file_evidence(staged) != published)
             or (original is not None and not same_content(staged, original))
         ):
             raise OSError("the published entry changed during recovery")
