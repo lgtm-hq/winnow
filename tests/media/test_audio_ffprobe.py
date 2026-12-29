@@ -38,7 +38,7 @@ from tests.media.fixtures.audio.generate_audio_fixtures import (
     FragmentCut,
     FrameCut,
 )
-from winnow.media import audio as audio_module
+from winnow.media import _stream_probe
 from winnow.media._ffprobe import (
     FFMPEG,
     ffmpeg_available,
@@ -853,7 +853,7 @@ def test_symlink_form_matches_descriptor_form(
 ) -> None:
     """The private-link fallback gives the same facts as the descriptor."""
     by_descriptor = extract_audio_metadata(AUDIO_DIR / name)
-    monkeypatch.setattr(audio_module, "fd_protocol_supported", lambda binary: False)
+    monkeypatch.setattr(_stream_probe, "fd_protocol_supported", lambda binary: False)
 
     by_link = extract_audio_metadata(AUDIO_DIR / name)
 

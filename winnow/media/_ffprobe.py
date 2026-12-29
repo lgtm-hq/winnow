@@ -7,9 +7,8 @@ shell, and every process is started by :func:`_spawn`.
 
 Two runners live here:
 
-* :func:`run_command` captures text output with a time-out. The video reader
-  uses it.
-* :func:`run_bounded` is the guarded runner the audio reader uses. The child
+* :func:`run_command` captures text output with a time-out for frame extraction.
+* :func:`run_bounded` guards audio and video metadata reads. The child
   runs in its own process group (its own session on POSIX); the run time,
   the bytes read from stdout and stderr, and the length of one stdout line
   are bounded, and on any breach the whole group is killed and the child
@@ -360,7 +359,7 @@ class _Supervisor:
         stdout_limit: Maximum stdout bytes.
         stderr_limit: Maximum stderr bytes.
         on_stdout_line: Line callback, or ``None`` to keep stdout.
-        line_limit: Longest stdout line for the callback.
+        trim_stderr: Drop what exceeds ``stderr_limit`` instead of failing.
     """
 
     def __init__(
@@ -370,7 +369,7 @@ class _Supervisor:
         stdout_limit: int,
         stderr_limit: int,
         on_stdout_line: Callable[[bytes], None] | None,
-        line_limit: int,
+        trim_stderr: bool,
     ) -> None:
         self._process = process
         self._stdout_parts: list[bytes] = []
@@ -378,7 +377,7 @@ class _Supervisor:
         self._overflow = threading.Event()
         self._errors: list[BaseException] = []
         self._splitter = (
-            _LineSplitter(on_stdout_line, line_limit)
+            _LineSplitter(on_stdout_line, LINE_LIMIT_BYTES)
             if on_stdout_line is not None
             else None
         )
@@ -397,6 +396,7 @@ class _Supervisor:
             threading.Thread(
                 target=self._pump,
                 args=(self._pipes[1], stderr_limit, self._stderr_parts.append),
+                kwargs={"trim": trim_stderr},
                 daemon=True,
             ),
         ]
@@ -519,6 +519,8 @@ class _Supervisor:
         stream: IO[bytes],
         limit: int,
         sink: Callable[[bytes], None],
+        *,
+        trim: bool = False,
     ) -> None:
         """Copy a pipe into ``sink`` until EOF or a breach.
 
@@ -529,6 +531,7 @@ class _Supervisor:
             stream: Pipe to read.
             limit: Maximum number of bytes accepted.
             sink: Receives each chunk read within the limit.
+            trim: Read on past the limit without keeping anything more.
         """
         total = 0
         try:
@@ -536,10 +539,12 @@ class _Supervisor:
                 chunk = os.read(stream.fileno(), _READ_CHUNK)
                 if not chunk:
                     return
+                room = limit - total
                 total += len(chunk)
-                if total > limit:
+                if total > limit and not trim:
                     raise _BoundExceededError
-                sink(chunk)
+                if room > 0:
+                    sink(chunk[:room])
         except _BoundExceededError:
             self._overflow.set()
             self.kill()
@@ -556,7 +561,7 @@ def run_bounded(
     stdout_limit: int,
     stderr_limit: int,
     on_stdout_line: Callable[[bytes], None] | None = None,
-    line_limit: int = LINE_LIMIT_BYTES,
+    trim_stderr: bool = False,
 ) -> BoundedRun:
     """Run a guarded ffprobe command.
 
@@ -576,7 +581,9 @@ def run_bounded(
         stderr_limit: Maximum stderr bytes.
         on_stdout_line: When given, receives each stdout line (without the
             newline) as it arrives and stdout is not kept.
-        line_limit: Longest stdout line passed to ``on_stdout_line``.
+        trim_stderr: Keep the first ``stderr_limit`` bytes and drop the rest
+            instead of ending the run. A slightly damaged file can cause any
+            number of messages beside a good answer. The time-out still holds.
 
     Returns:
         The exit status, captured output, and breach flags. A child that is
@@ -600,7 +607,7 @@ def run_bounded(
             stdout_limit=stdout_limit,
             stderr_limit=stderr_limit,
             on_stdout_line=on_stdout_line,
-            line_limit=line_limit,
+            trim_stderr=trim_stderr,
         )
         return supervisor.run(timeout)
     finally:

@@ -1,4 +1,4 @@
-"""Stream types from guarded ffprobe, for detection rules 3 and 4 (#393).
+"""Shared guarded ffprobe inputs and stream types for detection (#393).
 
 Matroska and WebM carry no media type in their header, and an MPEG
 transport stream's program tables may be missing from its first bytes. For
@@ -16,11 +16,17 @@ so.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import stat
+import tempfile
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Final
 
+from winnow.exceptions import MediaError
 from winnow.media._ffprobe import (
     FFPROBE,
     BoundedRunError,
@@ -45,6 +51,105 @@ _CODEC_TYPES: Final[dict[str, MediaType]] = {
     "video": MediaType.VIDEO,
     "audio": MediaType.AUDIO,
 }
+
+
+_DESCRIPTOR_DIR: Final[Path] = Path("/dev/fd")
+FileIdentity = tuple[int, int, int, int]
+"""Device, inode, size and modification time in nanoseconds."""
+
+
+def file_identity(info: os.stat_result) -> FileIdentity:
+    """Identify a file and its revision from stat or fstat."""
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def path_identity(path: Path) -> FileIdentity | None:
+    """Identify the file a name currently points to, if accessible."""
+    try:
+        info = path.stat()
+        return file_identity(info) if stat.S_ISREG(info.st_mode) else None
+    except OSError:
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class ProbeSource:
+    """One regular file, passed on stdin or through a private, suffixless link."""
+
+    stdin: int
+    size: int
+    protocol: str
+    input_args: tuple[str, ...]
+    named_path: Path | None = None
+
+    def rewind(self) -> None:
+        """Reset the shared offset between the audio header and packet reads."""
+        os.lseek(self.stdin, 0, os.SEEK_SET)
+
+    def identity(self) -> FileIdentity:
+        """Identify the open file."""
+        return file_identity(os.fstat(self.stdin))
+
+    def path_matches(self) -> bool:
+        """Check the target when the link cannot point at stdin (A12g)."""
+        return (
+            self.named_path is None or path_identity(self.named_path) == self.identity()
+        )
+
+
+@contextlib.contextmanager
+def probe_source(path: Path, binary: str, *, kind: str) -> Iterator[ProbeSource]:
+    """Open once, nonblocking so even a FIFO swapped in cannot stall the caller.
+
+    Prefer fd: then a link to the child's stdin. Only without /dev/fd does
+    the link use the original path, checked against the descriptor (A6, A12g).
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    with contextlib.ExitStack() as stack:
+        try:
+            action = f"cannot open {kind} file"
+            fd = os.open(path, flags)
+            stack.callback(os.close, fd)
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise MediaError(
+                    f"{kind} path is not a regular file",
+                    operation=f"extract_{kind}_metadata",
+                    file_path=path,
+                )
+            if fd_protocol_supported(binary):
+                source = ProbeSource(fd, info.st_size, "fd", ("-fd", "0", "fd:"))
+            else:
+                action = f"cannot link {kind} file for ffprobe"
+                folder = stack.enter_context(
+                    tempfile.TemporaryDirectory(prefix="winnow-ffprobe-")
+                )
+                link = Path(folder) / "input"
+                target = None if _DESCRIPTOR_DIR.is_dir() else path.absolute()
+                link.symlink_to(target or _DESCRIPTOR_DIR / "0")
+                source = ProbeSource(
+                    fd, info.st_size, "file", (f"file:{link}",), target
+                )
+        except OSError as exc:
+            raise MediaError(
+                action,
+                operation=f"extract_{kind}_metadata",
+                file_path=path,
+                details={"error": str(exc)},
+            ) from exc
+        yield source
+
+
+def is_attached_pic(stream: Mapping[str, object]) -> bool:
+    """Report whether ffprobe marked a stream as cover art."""
+    return disposition_set(stream, "attached_pic")
+
+
+def disposition_set(stream: Mapping[str, object], key: str) -> bool:
+    """Accept only the integer one for a set disposition bit."""
+    disposition = stream.get("disposition")
+    value = disposition.get(key) if isinstance(disposition, dict) else None
+    return isinstance(value, int) and not isinstance(value, bool) and value == 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,8 +241,7 @@ def _interpret(stdout: bytes) -> StreamProbe:
         if not isinstance(stream, dict):
             return StreamProbe(None, "ffprobe=malformed stream entry", True)
         kind = stream.get("codec_type")
-        disposition = stream.get("disposition")
-        cover = isinstance(disposition, dict) and disposition.get("attached_pic") == 1
+        cover = is_attached_pic(stream)
         kinds.append("cover" if cover and kind == "video" else str(kind))
     listed = ",".join(kinds) or "(none)"
     for kind, media_type in _CODEC_TYPES.items():
