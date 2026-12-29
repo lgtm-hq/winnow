@@ -70,6 +70,11 @@ PixelBox = tuple[Count, Count, Positive, Positive]
 """Left, top, right and bottom in pixels of ``b``; right and bottom are outside."""
 
 
+FULL_COVERAGE: Final[float] = 0.985
+"""Coverage from which a picture counts as whole: two pixels on every edge at
+640x480, which is how exactly an alignment is known."""
+
+
 class RelationTier(StrEnum):
     """What was established about a pair, declared strongest first."""
 
@@ -314,7 +319,7 @@ class PictureBounds(BaseModel):
 class ComparisonProfile(PictureBounds):
     """A versioned set of bounds that pairs are judged by.
 
-    There is no default profile here: #405 measures the first one.
+    The shipped default lives in :mod:`winnow.dedup.verify`.
 
     Args:
         id: The profile's name.
@@ -323,6 +328,7 @@ class ComparisonProfile(PictureBounds):
         hash_profile_version: That hash profile's version.
         tone_map_family: The only kind of tone map the verifier may fit.
         calibration_version: The measurement the bounds came from, if any.
+        control_rows: Generated rows used to set or check these bounds.
     """
 
     id: Text
@@ -331,6 +337,7 @@ class ComparisonProfile(PictureBounds):
     hash_profile_version: Positive
     tone_map_family: Literal["monotone-curves-matrix"] = "monotone-curves-matrix"
     calibration_version: Text | None = None
+    control_rows: tuple[Text, ...] = ()
 
     def bounds(self) -> PictureBounds:
         """Return the bounds alone, as pair evidence stores them.
@@ -506,6 +513,15 @@ class EndpointSnapshots(BaseModel):
 
     before: FileSnapshot
     after: FileSnapshot | None = None
+
+    @property
+    def fingerprint(self) -> str:
+        """Return the pair endpoint for this file, shared across comparisons.
+
+        Returns:
+            The cached fingerprint of the required before snapshot.
+        """
+        return str(_fingerprint(self.before))
 
     def unchanged(self) -> bool:
         """Tell whether the file was checked after reading and looked the same.
@@ -759,6 +775,57 @@ class PairEvidence(PassOutcome):
     metadata_differences: tuple[MetadataDifference, ...] = ()
     warnings: tuple[Text, ...] = ()
 
+    @property
+    def colours_changed(self) -> bool | None:
+        """Tell whether the pictures differ before a new tone is allowed for.
+
+        This is what to say about a ``same_picture`` pair: same picture, other
+        colours. It does not follow the profile's bound. Very strong compression
+        sets it too. For "nothing changed" use :attr:`unchanged`.
+
+        Returns:
+            Whether any area differs without the tone map, or ``None`` when that
+            was not measured or the result does not stand, as for a changed file.
+        """
+        measured = self.measurements
+        if (
+            self.status == ComparisonStatus.INCONCLUSIVE
+            or measured is None
+            or not measured.complete
+            or measured.changed_area_unmapped is None
+        ):
+            return None
+        return measured.changed_area_unmapped > 0
+
+    @property
+    def unchanged(self) -> bool:
+        """Tell whether the pair is the same picture with no change found at all.
+
+        The only thing a report, a best-copy choice or a file action may take for
+        "nothing changed". It is never proof that two files are interchangeable:
+        that takes an exact tier. A resized, re-encoded, turned or mirrored copy is
+        unchanged. So is what the measurement cannot see: a change of brightness of
+        about 3 percent, another range of 16-bit greyscale, a rim of up to about
+        1 percent of the picture, an edit that a small copy no longer shows, and
+        the limits of :func:`winnow.dedup.measure.measure_picture_pair`.
+
+        Returns:
+            True for an exact tier, or for ``same_picture`` with both pictures
+            covered and no changed area, with and without the tone map. False also
+            when it is unknown.
+        """
+        if self.tier in (RelationTier.IDENTICAL_BYTES, RelationTier.IDENTICAL_CONTENT):
+            return True
+        measured = self.measurements
+        return (
+            self.tier == RelationTier.SAME_PICTURE
+            and measured is not None
+            and min(measured.coverage_a or 0.0, measured.coverage_b or 0.0)
+            >= FULL_COVERAGE
+            and measured.changed_area == 0
+            and self.colours_changed is False
+        )
+
     @model_validator(mode="after")
     def _check_evidence(self) -> Self:
         """Reject a record whose evidence does not carry its claim.
@@ -829,7 +896,7 @@ class PairEvidence(PassOutcome):
                 if completed:
                     raise ValueError("a completed comparison needs both snapshots")
                 continue
-            if _fingerprint(snapshots.before) != endpoint:
+            if snapshots.fingerprint != endpoint:
                 raise ValueError("a snapshot does not belong to its endpoint")
             if completed and not snapshots.unchanged():
                 raise ValueError("a completed comparison needs unchanged files")

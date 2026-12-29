@@ -26,9 +26,11 @@ from winnow.dedup.quality import (
     SharpnessProvider,
 )
 from winnow.dedup.sharpness import laplacian_sharpness
+from winnow.dedup.verify import DEFAULT_COMPARISON_PROFILE, verify_image_pair
 
 __all__ = [
     "DEFAULT_CANDIDATE_BATCH_SIZE",
+    "DEFAULT_COMPARISON_PROFILE",
     "DEFAULT_HASH_DISTANCE_THRESHOLD",
     "AlignmentResult",
     "CandidateBatch",
@@ -44,4 +46,5 @@ __all__ = [
     "hashed_files_from_batch",
     "laplacian_sharpness",
     "measure_picture_pair",
+    "verify_image_pair",
 ]
