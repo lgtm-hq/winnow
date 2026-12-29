@@ -21,6 +21,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+## [0.49.0] - 2026-12-29
+
+### Added
+
+- **dedup**: find square crops and notice missing strips (#651) (7adb1f3)
+
 ## [0.48.1] - 2026-12-29
 
 ### Fixed
