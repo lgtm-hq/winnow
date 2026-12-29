@@ -46,6 +46,9 @@ from winnow.models.evidence import FileSnapshot, Text, TimeValue, snapshot_finge
 RELATION_SCHEMA_VERSION: Final[int] = 1
 """Schema version of :class:`PairEvidence`. Bump on any change to a stored shape."""
 
+OTHER_PICTURES_WARNING: Final[str] = "other_pictures_not_compared"
+"""Warning, after the side, that a file holds pictures no comparison looked at."""
+
 _MODEL_CONFIG: Final[ConfigDict] = ConfigDict(
     frozen=True,
     extra="forbid",
@@ -833,7 +836,8 @@ class PairEvidence(PassOutcome):
             True for an exact tier, or for ``same_picture`` with both pictures
             covered, the same frame established and no changed area, with and
             without the tone map. False also when it is unknown, as in older
-            results without these numbers.
+            results without these numbers, or when a file holds further pictures
+            that were not compared, such as a brightness map.
         """
         if self.tier in (RelationTier.IDENTICAL_BYTES, RelationTier.IDENTICAL_CONTENT):
             return True
@@ -844,6 +848,7 @@ class PairEvidence(PassOutcome):
             and measured.frame_match is not None
             and measured.corner_error_px is not None
             and measured.covered_without_changes
+            and not any(w.endswith(OTHER_PICTURES_WARNING) for w in self.warnings)
         )
 
     @model_validator(mode="after")

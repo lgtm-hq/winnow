@@ -13,7 +13,12 @@ from threading import Lock
 import PIL
 from PIL import Image
 
-from winnow._image_open import ImageReadError, keep_metadata, open_image_file
+from winnow._image_open import (
+    ImageReadError,
+    holds_other_pictures,
+    keep_metadata,
+    open_image_file,
+)
 from winnow.dedup._orientation_candidates import _SQUARE_LIMIT
 from winnow.dedup.align import invert_transform
 from winnow.dedup.finder import CandidateBatch, CandidatePair
@@ -92,9 +97,10 @@ def _decode(
         if file.before.differences(FileSnapshot.from_stat(file.path, info)):
             return Reason.FILE_CHANGED
         with open_image_file(file.path) as im:
-            others = getattr(im, "n_frames", 1) != 1
+            others = holds_other_pictures(im)
             # In a multi-picture JPEG the first one is the photo that is shown.
-            if (others and im.format != "MPO") or im.width * im.height > (
+            several = getattr(im, "n_frames", 1) != 1
+            if (several and im.format != "MPO") or im.width * im.height > (
                 Image.MAX_IMAGE_PIXELS or 89_478_485
             ):
                 return Reason.UNSUPPORTED
@@ -285,7 +291,7 @@ class _Scan:
                 return _Result(failure=evidence.reason or Reason.INCOMPLETE)
             result.measured = evidence.measurements
             result.warnings = evidence.warnings + tuple(
-                f"{side}_other_pictures_not_compared"
+                f"{side}_{rel.OTHER_PICTURES_WARNING}"
                 for side, picture in (("a", first), ("b", second))
                 if picture.others
             )

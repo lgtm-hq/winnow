@@ -16,7 +16,7 @@ from PIL.PngImagePlugin import PngInfo
 from scripts.relationship_cases import _family_picture
 from tests.hash.test_colour import _export, _p3
 from tests.relation_support import FIRST, SECOND
-from winnow._image_open import open_image_file
+from winnow._image_open import holds_other_pictures, open_image_file
 from winnow.dedup import DuplicateFinder, HashedFile, compare, verify_image_pair
 from winnow.dedup.finder import CandidateBatch, CandidatePair, PairVerifier
 from winnow.hash import hash_open_image
@@ -105,9 +105,11 @@ def test_wide_colours_are_converted_only_for_an_export(
     assert_that(capfd.readouterr().err).does_not_contain("colour profile")
 
 
-@pytest.mark.parametrize("mode", ["RGB", "P", "I;16"])
+@pytest.mark.parametrize(
+    ("mode", "notes"), [("RGB", 0), ("P", 0), ("I;16", 0), ("RGB", 200)]
+)
 def test_short_colour_declaration_survives_every_read(
-    tmp_path: Path, mode: str
+    tmp_path: Path, mode: str, notes: int
 ) -> None:
     """Equal samples with other colours differ, also when they are read again."""
     picture = _family_picture(1).convert("L" if mode == "I;16" else mode)
@@ -115,6 +117,8 @@ def test_short_colour_declaration_survives_every_read(
         picture = picture.convert("I").point(lambda value: value * 257).convert(mode)
     tagged, plain, third = (tmp_path / f"{name}.png" for name in "abc")
     info = PngInfo()
+    for number in range(notes):
+        info.add_text("Comment", str(number))
     info.add(b"cICP", bytes((9, 16, 0, 1)))
     picture.save(tagged, pnginfo=info)
     picture.save(plain)
@@ -132,24 +136,46 @@ def test_short_colour_declaration_survives_every_read(
 def test_first_picture_of_a_phone_file_is_compared(tmp_path: Path) -> None:
     """Phones keep a brightness map or a second view behind the photo."""
     photo, extra = _family_picture(1), Image.new("RGB", (64, 48), "grey")
-    names = ("phone", "again", "plain", "scene")
-    phone, again, plain, scene = paths = [tmp_path / f"{n}.jpg" for n in names]
+    names = ("phone", "again", "plain", "scene", "bright")
+    phone, again, plain, scene, bright = paths = [tmp_path / f"{n}.jpg" for n in names]
     photo.save(phone, "MPO", save_all=True, append_images=[extra], quality=90)
     photo.save(again, "MPO", save_all=True, append_images=[extra], quality=80)
     photo.save(plain, quality=85)
     _family_picture(2).save(scene, "MPO", save_all=True, append_images=[extra])
+    # Pillow opens a file with this note as a plain JPEG.
+    note = b'http://ns.adobe.com/xap/1.0/\0<x hdrgm:Version="1.0"/>'
+    data = phone.read_bytes()
+    size = (len(note) + 2).to_bytes(2, "big")
+    bright.write_bytes(data[:2] + b"\xff\xe1" + size + note + data[2:])
     found = {}
     for pair in _scan(paths):
         sides = (pair.snapshots_a, pair.snapshots_b)
         found[frozenset(Path(s.before.path).stem for s in sides if s and s.before)] = (
             pair
         )
-    for names_, count in ((("phone", "again"), 2), (("phone", "plain"), 1)):
+    for names_, count in (
+        (("phone", "again"), 2),
+        (("phone", "plain"), 1),
+        (("bright", "plain"), 1),
+    ):
         pair = found[frozenset(names_)]
         assert_that(pair.tier).is_equal_to(RelationTier.SAME_PICTURE)
         assert_that(pair.warnings).is_length(count)
         assert_that(pair.warnings[0]).ends_with("_other_pictures_not_compared")
+        # The other pictures may differ or be gone, so nothing may rely on it.
+        assert_that(pair.unchanged).is_false()
+        assert_that(pair.model_copy(update={"warnings": ()}).unchanged).is_true()
     assert_that(found[frozenset(("phone", "scene"))].tier).is_none()
+
+
+@pytest.mark.parametrize("key", ["aux", "depth_images", "mp"])
+def test_planes_behind_a_picture_are_noticed(key: str) -> None:
+    """HEIC names its brightness map and depth plane, and is one frame."""
+    picture = Image.new("RGB", (8, 8))
+    picture.info[key] = []
+    assert_that(holds_other_pictures(picture)).is_false()
+    picture.info[key] = [1]
+    assert_that(holds_other_pictures(picture)).is_true()
 
 
 def test_adobe_rgb_without_a_profile_is_reported(tmp_path: Path) -> None:
