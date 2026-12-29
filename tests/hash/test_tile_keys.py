@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 from assertpy import assert_that
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageOps
 
 from scripts.relationship_cases import _family_picture, _page
 from winnow._image_open import open_image_file
@@ -23,7 +23,6 @@ from winnow.hash import (
     CandidateKeyOptions,
     HashCache,
     ImageHasher,
-    has_sufficient_detail,
     hash_candidate_files,
     hash_media_files,
 )
@@ -73,8 +72,10 @@ def test_tile_definitions_and_opt_in_extraction() -> None:
     without = hasher.hash_candidate_keys(photo)
     assert_that(without.tiles).is_empty()
 
+    framed = ImageOps.expand(photo, 40, "white")
+    assert_that(hasher.hash_candidate_keys(framed).content_region).is_not_none()
     with_tiles = hasher.hash_candidate_keys(
-        photo, include_content_region=False, include_tiles=True
+        framed, include_content_region=False, include_tiles=True
     )
     assert_that(with_tiles.content_region).is_none()
     assert_that(tuple(name for name, _ in with_tiles.tiles)).is_equal_to(TILE_NAMES)
@@ -96,8 +97,6 @@ def test_plain_stripes_and_sparse_text_emit_no_tiles() -> None:
     for image in plain_cases:
         keys = hasher.hash_candidate_keys(image, include_tiles=True)
         assert_that(keys.tiles).is_empty()
-    assert_that(has_sufficient_detail(_stripes(horizontal=True))).is_false()
-    assert_that(has_sufficient_detail(_stripes(horizontal=False))).is_false()
 
     # A half-plain picture emits tiles only where detail is present.
     half = Image.new("RGB", (640, 480), "white")
@@ -157,9 +156,10 @@ def test_cold_warm_cache_single_decode_and_corrupt_row_recovery(
         bad_rows = (
             "",
             "malformed",
-            f"unknown={good_digest}",
-            f"c90={good_digest},c90={good_digest}",
-            f"c90={HashAlgorithm.DHASH.value}:8:0000000000000000",
+            f"1:unknown={good_digest}",
+            f"2:c90={good_digest},c90={good_digest}",
+            f"1:c90={HashAlgorithm.DHASH.value}:8:0000000000000000",
+            f"2:c90={good_digest}",
         )
         for expected_decodes, broken in enumerate(bad_rows, start=5):
             cache.set(tile_key, broken)
@@ -222,4 +222,4 @@ def test_tile_order_canonicalization_and_invalid_hasher_output(
 def test_hash_candidate_files_rejects_invalid_workers() -> None:
     """``hash_candidate_files`` raises ``HashError`` when ``workers < 1``."""
     with pytest.raises(HashError):
-        hash_candidate_files([], hashers={MediaType.IMAGE: ImageHasher()}, workers=0)
+        hash_candidate_files([], hashers={}, keys=CandidateKeyOptions(), workers=0)

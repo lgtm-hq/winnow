@@ -379,6 +379,22 @@ def _attach_content(
     return replace(hit, content_region_hash=c_hit.perceptual_hash)
 
 
+def _unpack_tiles(job: _Job, raw: str) -> tuple[tuple[str, PerceptualHash], ...] | None:
+    """Read a packed row, or return ``None`` when it is cut short or damaged."""
+    count, _, packed = raw.partition(":")
+    items = packed.split(",")
+    if count != str(len(items)):
+        return None
+    parsed: dict[str, PerceptualHash] = {}
+    for item in items:
+        name, _, digest = item.partition("=")
+        hit = _from_cache(job, digest)
+        if hit is None or name not in TILE_INDEX or name in parsed:
+            return None
+        parsed[name] = hit.perceptual_hash
+    return tuple((n, parsed[n]) for n in sorted(parsed, key=TILE_INDEX.__getitem__))
+
+
 def _attach_tiles(
     job: _Job, hit: HashedMedia, cached: Mapping[CacheKey, str]
 ) -> HashedMedia | None:
@@ -388,22 +404,8 @@ def _attach_tiles(
     raw = cached.get(replace(job.key, algorithm=job.hasher.tile_cache_algorithm()))
     if raw == _NO_REGION:
         return hit
-    if not raw:
-        return None
-    parsed: dict[str, PerceptualHash] = {}
-    for item in raw.split(","):
-        name, sep, digest_str = item.partition("=")
-        if not sep or name not in TILE_INDEX or name in parsed:
-            return None
-        if (t_hit := _from_cache(job, digest_str)) is None:
-            return None
-        parsed[name] = t_hit.perceptual_hash
-    return replace(
-        hit,
-        tile_hashes=tuple(
-            (n, parsed[n]) for n in sorted(parsed, key=TILE_INDEX.__getitem__)
-        ),
-    )
+    tiles = _unpack_tiles(job, raw) if raw else None
+    return None if tiles is None else replace(hit, tile_hashes=tiles)
 
 
 def _from_cache_with_orientations(
@@ -448,7 +450,8 @@ def _extra_entries(
         td = (
             _NO_REGION
             if not out.tile_hashes
-            else ",".join(f"{n}={h.serialize()}" for n, h in out.tile_hashes)
+            else f"{len(out.tile_hashes)}:"
+            + ",".join(f"{n}={h.serialize()}" for n, h in out.tile_hashes)
         )
         entries.append(CacheEntry(key=tk, digest=td))
     return tuple(entries)
@@ -518,11 +521,6 @@ def _hash_misses(
         return list(executor.map(_hash_job, misses))
 
 
-_ALL_KEYS: Final[CandidateKeyOptions] = CandidateKeyOptions(
-    orientations=True, content_region=True, tiles=True
-)
-
-
 def hash_media_files(
     files: Iterable[MediaFile],
     *,
@@ -582,7 +580,7 @@ def hash_candidate_files(
     files: Iterable[MediaFile],
     *,
     hashers: Mapping[MediaType, PerceptualHasher],
-    keys: CandidateKeyOptions = _ALL_KEYS,
+    keys: CandidateKeyOptions,
     cache: HashCache | None = None,
     cache_policy: CachePolicy = CachePolicy.USE,
     workers: int = 1,

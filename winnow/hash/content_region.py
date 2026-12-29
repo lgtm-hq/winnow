@@ -11,7 +11,7 @@ from PIL import Image, ImageChops, ImageStat
 if TYPE_CHECKING:
     from winnow.hash.image_hasher import PerceptualHash
 
-CONTENT_REGION_KEY_VERSION: Final[int] = 2
+CONTENT_REGION_KEY_VERSION: Final[int] = 1
 TILE_KEY_VERSION: Final[int] = 1
 
 TILE_BOXES: Final[tuple[tuple[str, tuple[float, float, float, float]], ...]] = (
@@ -104,25 +104,49 @@ def trim_uniform_borders(
     return (x0, y0, x1, y1)
 
 
-def has_sufficient_detail(image: Image.Image) -> bool:
-    """Return whether ``image`` holds enough 2D non-linear detail to emit a key."""
-    if min(image.size) < 4:
-        return False
+def _detail_sample(image: Image.Image) -> Image.Image:
+    """Return the 32x32 grey copy on which detail is judged."""
     g = image if image.mode == "L" else image.convert("L")
-    p = g.resize((32, 32), Image.Resampling.BOX)
-    if ImageStat.Stat(p).stddev[0] < 10.0:
-        return False
+    return g.resize((32, 32), Image.Resampling.BOX)
+
+
+def _curvatures(p: Image.Image) -> tuple[Image.Image, Image.Image]:
+    """Return how far each inner pixel is from its horizontal and vertical trend."""
     ah = ImageChops.blend(p.crop((0, 0, 30, 32)), p.crop((2, 0, 32, 32)), 0.5)
     av = ImageChops.blend(p.crop((0, 0, 32, 30)), p.crop((0, 2, 32, 32)), 0.5)
     dh = ImageChops.difference(p.crop((1, 0, 31, 32)), ah).crop((3, 4, 27, 28))
     dv = ImageChops.difference(p.crop((0, 1, 32, 31)), av).crop((4, 3, 28, 27))
-    # Require 2D curvature on both axes so 1D stripes and sparse text emit no key.
-    return (
-        ImageStat.Stat(dh).mean[0] >= 1.5
-        and ImageStat.Stat(dv).mean[0] >= 1.5
-        and sum(dh.histogram()[3:]) >= 116
-        and sum(dv.histogram()[3:]) >= 116
-    )
+    return dh, dv
+
+
+def has_sufficient_detail(image: Image.Image) -> bool:
+    """Return whether ``image`` holds enough non-linear detail to emit a key."""
+    if min(image.size) < 4:
+        return False
+    p = _detail_sample(image)
+    if ImageStat.Stat(p).stddev[0] < 8.0:
+        return False
+    dh, dv = _curvatures(p)
+    # Inner 24x24 excludes a 4 px rim so a thin frame around a flat box fails.
+    curv = ImageChops.lighter(dh, dv)
+    return ImageStat.Stat(curv).mean[0] >= 1.5 and sum(curv.histogram()[3:]) >= 116
+
+
+def _has_detail_both_ways(image: Image.Image) -> bool:
+    """Return whether a tile holds detail across and down.
+
+    Stricter than :func:`has_sufficient_detail`: a file has many tiles, and stripes
+    or a few words would otherwise propose every other striped or written page.
+    """
+    p = _detail_sample(image)
+    if ImageStat.Stat(p).stddev[0] < 10.0:
+        return False
+    for curve in _curvatures(p):
+        counts = curve.histogram()
+        total = sum(value * count for value, count in enumerate(counts))
+        if total < 1.5 * sum(counts) or sum(counts[3:]) < 116:
+            return False
+    return True
 
 
 def extract_content_region_hash(
@@ -148,7 +172,7 @@ def extract_tile_hashes(
     for name, (bx0, by0, bx1, by1) in TILE_BOXES:
         x0, y0 = round(bx0 * w), round(by0 * h)
         x1, y1 = round(bx1 * w), round(by1 * h)
-        if min(x1 - x0, y1 - y0) >= 8 and has_sufficient_detail(
+        if min(x1 - x0, y1 - y0) >= 8 and _has_detail_both_ways(
             sub := small.crop((x0, y0, x1, y1))
         ):
             out.append((name, hash_fn(sub)))
