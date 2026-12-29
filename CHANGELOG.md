@@ -21,6 +21,17 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+## [0.47.0] - 2026-12-29
+
+### Added
+
+- **dedup**: verify picture pairs against the strictest profile (#639) (dff6ce3)
+
+### Fixed
+
+- **dedup**: notice one changed digit in scans and small print (#641) (78ed7c7)
+- **fs**: give up a file only when its copy on the other disk is right (#642) (356389e)
+
 ## [0.46.0] - 2026-12-29
 
 ### Added
