@@ -21,6 +21,21 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+## [0.53.0] - 2026-12-29
+
+### Added
+
+- expand image copy pairs on demand (#680) (37fb4f4)
+- group exact image copies and related pictures for scans (#678) (391a5a6)
+
+### Changed
+
+- **deps**: update dependency lgtm-hq/lgtm-ci to v0.131.1 (patch) (#681) (4c99faf)
+
+### Fixed
+
+- **config**: preserve one-line YAML lists and quote ambiguous text (#683) (6086b62)
+
 ## [0.52.1] - 2026-12-29
 
 ### Fixed
