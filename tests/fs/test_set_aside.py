@@ -174,13 +174,20 @@ def test_failed_step_does_not_lose_track_of_a_hidden_file(
     restored: bool,
 ) -> None:
     """It is found after a failed move, also if the folder could not be put back."""
+    (root / "library" / "album").mkdir()
     working_replace = Path.replace
+    failed_publish = False
 
     def replace(self: Path, target: str | Path) -> Path:
         """Rename the folder into staging, but not on from there."""
+        nonlocal failed_publish
         target = Path(target)
-        if target.name == "album" and (target.parent != root or not restored):
-            raise OSError("injected")
+        if target.name == "album":
+            if target.parent != root and not failed_publish:
+                failed_publish = True
+                raise OSError("injected")
+            if target.parent == root and not restored:
+                raise OSError("injected")
         return working_replace(self, target)
 
     with FileSystemTransaction(backup=False) as transaction:

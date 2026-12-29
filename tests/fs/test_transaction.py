@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import errno
-import shutil
 from pathlib import Path
 from typing import Any
 
 import pytest
 from assertpy import assert_that
 
+from tests.fs.rollback_helpers import split_devices
 from winnow.fs import (
     BackupOptions,
     FileOperation,
@@ -64,17 +64,17 @@ def test_atomic_copy_failure_leaves_destination_unchanged(
     source.write_text("new\n", encoding="utf-8")
     destination.write_text("old\n", encoding="utf-8")
 
-    def fail_copy2(
-        src: str | Path,
-        dst: str | Path,
+    def fail_copy(
         *,
-        follow_symlinks: bool = True,
+        source: Path,
+        destination: Path,
+        **options: Any,
     ) -> None:
         """Raise a deterministic copy failure for monkeypatching."""
-        del src, dst, follow_symlinks
+        del source, destination, options
         raise OSError("copy failed")
 
-    monkeypatch.setattr(shutil, "copy2", fail_copy2)
+    monkeypatch.setattr(transaction_module, "copy_path", fail_copy)
 
     with pytest.raises(FileSystemOperationError):
         atomic_copy(source=source, destination=destination)
@@ -299,14 +299,14 @@ def test_copy_cleanup_failure_is_attached_and_original_error_raised(
     destination = tmp_path / "destination.txt"
     source.write_text("new\n", encoding="utf-8")
 
-    def fail_copy2(
-        src: str | Path,
-        dst: str | Path,
+    def fail_copy(
         *,
-        follow_symlinks: bool = True,
+        source: Path,
+        destination: Path,
+        **options: Any,
     ) -> None:
         """Raise a deterministic copy failure for monkeypatching."""
-        del src, dst, follow_symlinks
+        del source, destination, options
         raise OSError("copy failed")
 
     def fail_cleanup(path: Path) -> None:
@@ -314,7 +314,7 @@ def test_copy_cleanup_failure_is_attached_and_original_error_raised(
         del path
         raise OSError("cleanup failed")
 
-    monkeypatch.setattr(shutil, "copy2", fail_copy2)
+    monkeypatch.setattr(transaction_module, "copy_path", fail_copy)
     monkeypatch.setattr(transaction_module, "_cleanup_path", fail_cleanup)
 
     with pytest.raises(FileSystemOperationError) as exc_info:
@@ -602,15 +602,7 @@ def test_move_falls_back_to_copy_on_cross_device_error(
     destination = destination_dir / "destination.txt"
     source.write_text("payload\n", encoding="utf-8")
 
-    original_replace = Path.replace
-
-    def cross_device_replace(self: Path, target: str | Path) -> Path:
-        """Simulate EXDEV when renaming the source into the staging path."""
-        if self == source and Path(target).parent == destination_dir:
-            raise OSError(errno.EXDEV, "cross-device link")
-        return original_replace(self, target)
-
-    monkeypatch.setattr(Path, "replace", cross_device_replace)
+    split_devices(monkeypatch)
 
     log = atomic_move(source=source, destination=destination, backup=False)
 
@@ -818,22 +810,12 @@ def test_move_rejects_directory_destination_inside_source_tree_on_exdev(
     (source / "file.txt").write_text("payload\n", encoding="utf-8")
     destination = nested / "clone"
 
-    original_replace = Path.replace
-
-    def cross_device_replace(self: Path, target: str | Path) -> Path:
-        """Force the EXDEV copy fallback when staging the source rename."""
-        if self == source and Path(target).parent == nested:
-            raise OSError(errno.EXDEV, "cross-device link")
-        return original_replace(self, target)
-
-    monkeypatch.setattr(Path, "replace", cross_device_replace)
+    split_devices(monkeypatch)
 
     snapshot_before = _tree_snapshot(tmp_path)
 
     with pytest.raises(FileSystemOperationError):
         atomic_move(source=source, destination=destination, backup=False)
-
-    monkeypatch.setattr(Path, "replace", original_replace)
 
     assert_that(_tree_snapshot(tmp_path)).is_equal_to(snapshot_before)
 

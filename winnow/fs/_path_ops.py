@@ -12,11 +12,69 @@ import contextlib
 import os
 import shutil
 import stat
+from collections.abc import Iterator
+from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
-from winnow.fs._compare import LeaveOut
+from winnow.fs._compare import Identity, LeaveOut, entry_identity
 from winnow.fs._tree_removal import remove_tree
+
+_ACTIVE_SLOT: ContextVar[TemporarySlot | None] = ContextVar(
+    "_ACTIVE_SLOT", default=None
+)
+
+
+@dataclass(slots=True)
+class TemporarySlot:
+    """Tracks whether this step exclusively created a temporary path."""
+
+    path: Path
+    state: str = "uncreated"
+    identity: Identity | None = None
+
+    @contextlib.contextmanager
+    def track(self) -> Iterator[None]:
+        """Activate ownership tracking while copying into ``path``."""
+        self.state, token = "unknown", _ACTIVE_SLOT.set(self)
+        try:
+            yield
+        except FileExistsError:
+            self.state = "uncreated" if self.state == "unknown" else self.state
+            raise
+        finally:
+            _ACTIVE_SLOT.reset(token)
+
+    def is_owned(self) -> bool:
+        """Return whether ``path`` belongs to this step and may be removed."""
+        if self.state == "created":
+            return self.identity is None or entry_identity(self.path) == self.identity
+        return self.state == "unknown"
+
+
+def _mark_created(path: Path, identity: Identity | None) -> None:
+    """Record exclusive creation on the active slot when ``path`` matches."""
+    if (slot := _ACTIVE_SLOT.get()) is not None and slot.path == path:
+        slot.state, slot.identity = "created", identity
+
+
+def _copy_file_exclusive(source: Path | str, destination: Path | str) -> None:
+    """Copy one regular file exclusively without following or overwriting."""
+    nf = getattr(os, "O_NOFOLLOW", 0)
+    src_fd = os.open(source, os.O_RDONLY | nf)
+    try:
+        dst_fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nf, 0o600)
+    except BaseException:
+        os.close(src_fd)
+        raise
+    with os.fdopen(src_fd, "rb") as sf, os.fdopen(dst_fd, "wb") as df:
+        st = os.fstat(dst_fd)
+        _mark_created(
+            Path(destination), (st.st_dev, st.st_ino, stat.S_IFMT(st.st_mode))
+        )
+        shutil.copyfileobj(sf, df)
+    shutil.copystat(source, destination, follow_symlinks=False)
 
 
 def copy_path(
@@ -25,20 +83,28 @@ def copy_path(
     destination: Path,
     leave_out: LeaveOut | None = None,
 ) -> None:
-    """Copy a file, directory, or symlink preserving metadata.
-
-    Mode and timestamps are preserved via ``copy2``/``copytree``; file
-    ownership is not.
-
-    Args:
-        source: Entry to copy.
-        destination: Path of the copy.
-        leave_out: Picks the entries beneath a directory that are not copied.
-    """
-    if source.is_dir() and not source.is_symlink():
-        shutil.copytree(source, destination, symlinks=True, ignore=leave_out)
+    """Copy a file, directory, or symlink exclusively, preserving metadata."""
+    slot = _ACTIVE_SLOT.get()
+    if slot is not None and slot.path == destination and slot.state == "unknown":
+        slot.state = "uncreated"
+    if source.is_symlink():
+        os.symlink(os.readlink(source), destination)
+        _mark_created(destination, entry_identity(destination))
+        shutil.copystat(source, destination, follow_symlinks=False)
         return
-    shutil.copy2(source, destination, follow_symlinks=False)
+    if source.is_dir():
+        os.mkdir(destination, 0o700)
+        _mark_created(destination, entry_identity(destination))
+        shutil.copytree(
+            source,
+            destination,
+            symlinks=True,
+            ignore=leave_out,
+            copy_function=_copy_file_exclusive,
+            dirs_exist_ok=True,
+        )
+        return
+    _copy_file_exclusive(source, destination)
 
 
 def path_exists(path: Path) -> bool:

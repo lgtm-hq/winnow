@@ -570,6 +570,7 @@ def test_failed_move_protects_its_data_from_earlier_steps(
     source, _ = pair
     template, album = tmp_path / "template", tmp_path / "album"
     template.mkdir()
+    (template / "b.jpg").write_bytes(OLD_DESTINATION)
     destination = album / "b.jpg"
     original_replace = Path.replace
 

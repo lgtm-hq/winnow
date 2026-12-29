@@ -15,6 +15,7 @@ from pathlib import Path, PurePath
 # Circular by design: winnow.fs.transaction imports this module and hosts the
 # patchable helper bindings. Attributes are only resolved at call time, after
 # both modules have fully initialized.
+from winnow.fs import _exclusive_rename
 from winnow.fs import transaction as _txn
 from winnow.fs._cleanup import CleanupStep, drop_empty_directories
 from winnow.fs._compare import (
@@ -33,6 +34,7 @@ from winnow.fs._operation import (
     validate_source,
 )
 from winnow.fs._path_ops import (
+    TemporarySlot,
     path_exists,
     sync_directory,
     sync_path,
@@ -83,7 +85,9 @@ def apply_copy(
             error=error,
         ) from error
     given, destination = destination, locate_entry(destination)
+    target_vacant = not path_exists(destination)
     temp_path = temporary_path(destination)
+    temp_slot = TemporarySlot(temp_path)
     destination_tombstone: Path | None = None
     destination_renamed = False
     stand_in: StandIn | None = None
@@ -91,9 +95,12 @@ def apply_copy(
     backup_directories: list[Path] = []
 
     try:
-        _stage_source_copy(source=source, temp_path=temp_path, ledger=ledger)
+        if target_vacant:
+            _exclusive_rename.check_exclusive_rename_support(destination.parent)
+        with temp_slot.track():
+            _stage_source_copy(source=source, temp_path=temp_path, ledger=ledger)
         original = locate_entry(source)
-        if path_exists(destination):
+        if not target_vacant and path_exists(destination):
             replaced = entry_identity(destination)
             inside = _path_inside(source, destination)
             destination_tombstone, destination_renamed = _stage_existing_destination(
@@ -107,13 +114,17 @@ def apply_copy(
             if inside is not None:
                 original = destination_tombstone / inside
         copied = record_entry(temp_path)
-        _execute_replace(temp_path=temp_path, destination=destination)
+        _execute_replace(
+            temp_path=temp_path,
+            destination=destination,
+            exclusive=target_vacant,
+        )
         copied = copied.published_at(destination)
     except (OSError, shutil.Error) as error:
         failure = _copy_failure(
             source=source,
             destination=destination,
-            temp_path=temp_path,
+            temp_path=temp_path if temp_slot.is_owned() else None,
             destination_tombstone=destination_tombstone,
             destination_renamed=destination_renamed,
             backups=backups,
@@ -306,13 +317,16 @@ def stage_destination_for_replace(destination: Path) -> tuple[Path, bool]:
     if destination.is_dir() and not destination.is_symlink():
         destination.replace(tombstone)
         return tombstone, True
+    slot = TemporarySlot(tombstone)
     try:
-        _txn.copy_path(source=destination, destination=tombstone)
+        with slot.track():
+            _txn.copy_path(source=destination, destination=tombstone)
     except (OSError, shutil.Error) as error:
-        try:
-            _txn._cleanup_path(tombstone)
-        except (OSError, shutil.Error) as cleanup_error:
-            error.add_note(f"cleanup failed: {cleanup_error}")
+        if slot.is_owned():
+            try:
+                _txn._cleanup_path(tombstone)
+            except (OSError, shutil.Error) as cleanup_error:
+                error.add_note(f"cleanup failed: {cleanup_error}")
         raise
     return tombstone, False
 
@@ -321,7 +335,7 @@ def _copy_failure(
     *,
     source: Path,
     destination: Path,
-    temp_path: Path,
+    temp_path: Path | None,
     destination_tombstone: Path | None,
     destination_renamed: bool,
     backups: list[Path],
@@ -332,7 +346,7 @@ def _copy_failure(
     Args:
         source: Source path of the failed copy.
         destination: Destination path of the failed copy.
-        temp_path: Staging path holding the partial copy.
+        temp_path: Staging path holding our partial copy, or ``None`` when not ours.
         destination_tombstone: Staged prior destination content, if any.
         destination_renamed: Whether the destination was renamed aside.
         backups: Backups created before the failure.
@@ -348,7 +362,10 @@ def _copy_failure(
         path=source,
         error=error,
     )
-    cleanups: list[CleanupStep] = [lambda: _txn._cleanup_path(temp_path)]
+    cleanups: list[CleanupStep] = []
+    if temp_path is not None:
+        staged = temp_path
+        cleanups.append(lambda: _txn._cleanup_path(staged))
     if destination_tombstone is not None:
         tombstone = destination_tombstone
         if destination_renamed:
@@ -386,14 +403,19 @@ def _execute_replace(
     *,
     temp_path: Path,
     destination: Path,
+    exclusive: bool = False,
 ) -> None:
-    """Atomically replace the destination with the staged copy.
+    """Atomically publish the staged copy at the destination.
 
     Args:
         temp_path: Fully staged and synced copy of the source.
-        destination: Destination path to replace.
+        destination: Destination path to create or replace.
+        exclusive: Whether to refuse an occupied destination atomically.
     """
-    temp_path.replace(destination)
+    if exclusive:
+        _exclusive_rename.rename_exclusive(temp_path, destination)
+    else:
+        temp_path.replace(destination)
     sync_directory(destination.parent)
 
 

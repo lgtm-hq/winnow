@@ -19,6 +19,7 @@ from pathlib import Path
 # Circular by design: winnow.fs.transaction imports this module and hosts the
 # patchable helper bindings. Attributes are only resolved at call time, after
 # both modules have fully initialized.
+from winnow.fs import _exclusive_rename
 from winnow.fs import transaction as _txn
 from winnow.fs._cleanup import drop_empty_directories
 from winnow.fs._compare import (
@@ -30,6 +31,7 @@ from winnow.fs._compare import (
     locate_entry,
     record_entry,
     same_content,
+    same_entry,
 )
 from winnow.fs._copy import (
     reject_recursive_directory_copy,
@@ -43,6 +45,7 @@ from winnow.fs._operation import (
     validate_source,
 )
 from winnow.fs._path_ops import (
+    TemporarySlot,
     path_exists,
     sync_directory,
     sync_path,
@@ -86,9 +89,10 @@ class _MoveStaging:
             it: one look at each entry of a moved folder, also when it commits.
     """
 
-    temp_path: Path
     source_folder: Folder
     destination_folder: Folder
+    temp_path: Path | None = None
+    temp_slot: TemporarySlot | None = None
     backups: list[Path] = field(default_factory=list)
     backup_directories: list[Path] = field(default_factory=list)
     destination_tombstone: Path | None = None
@@ -138,14 +142,24 @@ def apply_move(
         ) from error
     given_source, source = source, locate_entry(source)
     given_destination, destination = destination, locate_entry(destination)
+    if source == destination:
+        return AppliedOperation(
+            log=OperationLog(
+                operation=FileOperation.MOVE,
+                source=given_source,
+                destination=given_destination,
+            ),
+            rollback=lambda _: None,
+            commit=lambda: None,
+        )
+    target_vacant = not path_exists(destination) or same_entry(source, destination)
     staging = _MoveStaging(
-        temp_path=temporary_path(destination),
         source_folder=entry_folder(source),
         destination_folder=entry_folder(destination),
     )
 
     try:
-        if path_exists(destination):
+        if not target_vacant:
             _stage_existing_destination(
                 destination=destination,
                 backup_options=backup_options,
@@ -157,8 +171,14 @@ def apply_move(
             destination=destination,
             staging=staging,
             ledger=ledger,
+            vacant=target_vacant,
         )
-        _execute_replace(source=source, destination=destination, staging=staging)
+        _execute_replace(
+            source=source,
+            destination=destination,
+            staging=staging,
+            exclusive=target_vacant,
+        )
     except (OSError, shutil.Error) as error:
         raise _move_failure(
             source=source,
@@ -253,10 +273,15 @@ def _restore_prior_state(
         check: Whether to verify folders and set-aside entries before changing
             anything.
     """
+    owned_temp = (
+        staging.temp_path
+        if staging.temp_slot is None or staging.temp_slot.is_owned()
+        else None
+    )
     report.watch(
         source if staging.source_touched else None,
         destination,
-        staging.temp_path,
+        owned_temp,
         staging.source_tombstone,
         staging.destination_tombstone,
         *staging.backups,
@@ -325,7 +350,7 @@ def _return_renamed_source(
         Whether the original no longer occupies the destination.
     """
     if not staging.destination_replaced:
-        if restore_entry(
+        if staging.temp_path is not None and restore_entry(
             staging.temp_path,
             source,
             folder=staging.source_folder,
@@ -336,7 +361,11 @@ def _return_renamed_source(
     if not entry_present(destination):
         report.add(f"moved original is no longer at {destination}", source)
         return True
-    if staging.destination_tombstone is None and entry_present(source):
+    if (
+        staging.destination_tombstone is None
+        and entry_present(source)
+        and not same_entry(source, destination)
+    ):
         report.add(
             f"left the original at {destination} because {source} exists again",
             source,
@@ -483,6 +512,8 @@ def _discard_staged_copy(
         report: Report that receives any conflict.
     """
     copy = staging.temp_path
+    if copy is None or (staging.temp_slot and not staging.temp_slot.is_owned()):
+        return
     if not entry_present(copy):
         return
     if staging.source_copied or not os.path.lexists(original):
@@ -538,16 +569,25 @@ def _execute_replace(
     source: Path,
     destination: Path,
     staging: _MoveStaging,
+    exclusive: bool = False,
 ) -> None:
-    """Replace the destination with staged content and retire the source.
+    """Publish staged content at the destination and retire an EXDEV source.
 
     Args:
         source: Source path of the move.
-        destination: Destination path to replace.
+        destination: Destination path to create or replace.
         staging: Staging state accumulated while applying the move.
+        exclusive: Whether to refuse an occupied destination atomically.
     """
+    if staging.destination_replaced:
+        return
+    if staging.temp_path is None:
+        raise OSError(errno.EINVAL, "missing move staging path")
     staging.moved = record_entry(staging.temp_path, folder=staging.destination_folder)
-    staging.temp_path.replace(destination)
+    if exclusive:
+        _exclusive_rename.rename_exclusive(staging.temp_path, destination)
+    else:
+        staging.temp_path.replace(destination)
     staging.destination_replaced = True
     staging.moved = staging.moved.published_at(destination)
     sync_directory(destination.parent)
@@ -651,14 +691,16 @@ def _stage_source_into_temp(
     destination: Path,
     staging: _MoveStaging,
     ledger: RecoveryLedger,
+    vacant: bool = False,
 ) -> None:
-    """Move the source into staging, falling back to copy across devices.
+    """Move the source directly or into staging, falling back to copy on EXDEV.
 
     Args:
         source: Source path to move.
-        destination: Destination path, used by the recursion guard.
+        destination: Destination path, used for direct rename and recursion guard.
         staging: Staging state to record the rename outcome in.
         ledger: Record shared by all steps. What they set aside is not copied.
+        vacant: Whether ``destination`` was vacant when checked.
 
     Raises:
         OSError: When the rename fails for a reason other than ``EXDEV``, or
@@ -666,8 +708,19 @@ def _stage_source_into_temp(
     """
     staging.source_touched = True
     try:
-        source.replace(staging.temp_path)
-        staging.source_moved_to_temp = True
+        if vacant:
+            staging.moved = record_entry(source, folder=staging.destination_folder)
+            _exclusive_rename.rename_exclusive(source, destination)
+            staging.source_moved_to_temp = True
+            staging.destination_replaced = True
+            staging.moved = staging.moved.published_at(destination)
+            sync_directory(destination.parent)
+            if source.parent != destination.parent:
+                sync_directory(source.parent)
+        else:
+            staging.temp_path = temporary_path(destination)
+            source.replace(staging.temp_path)
+            staging.source_moved_to_temp = True
     except OSError as error:
         if error.errno != errno.EXDEV:
             raise
@@ -676,13 +729,19 @@ def _stage_source_into_temp(
             destination=destination,
             operation=FileOperation.MOVE,
         )
-        _txn.copy_path(
-            source=source,
-            destination=staging.temp_path,
-            leave_out=ledger.set_aside.leave_out,
-        )
+        if vacant:
+            _exclusive_rename.check_exclusive_rename_support(destination.parent)
+        temp_path = staging.temp_path or temporary_path(destination)
+        staging.temp_path = temp_path
+        staging.temp_slot = TemporarySlot(temp_path)
+        with staging.temp_slot.track():
+            _txn.copy_path(
+                source=source,
+                destination=temp_path,
+                leave_out=ledger.set_aside.leave_out,
+            )
         staging.source_copied = True
-        sync_path(staging.temp_path)
+        sync_path(temp_path)
 
 
 def _validate_move(
