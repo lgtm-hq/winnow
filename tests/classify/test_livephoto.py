@@ -505,9 +505,7 @@ def test_detect_live_photos_symlink_policies_match_stats(
 
     monkeypatch.setattr(os, "open", tracking_open)
     scan = detect_live_photos(lib, policy=policy)
-    images = stats.counts_by_type.get(MediaType.IMAGE, 0) + (
-        stats.typed_by_name or {}
-    ).get(MediaType.IMAGE, 0)
+    images = stats.counts_by_type.get(MediaType.IMAGE, 0)
     assert_that(opened_outside).is_empty()
     assert_that(scan.unpaired_stills).is_length(images)
     assert_that((scan.complete, scan.refused_link_count)).is_equal_to(

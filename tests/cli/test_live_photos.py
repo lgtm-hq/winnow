@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from importlib import import_module
 from pathlib import Path
 from typing import Any
@@ -221,7 +222,7 @@ def test_cli_reports_unreadable_directory_and_root(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Unlistable subdirectories and a mode-000 root exit 0 and report coverage."""
+    """Unlistable subdirectories exit 0 and report incomplete coverage."""
     cfg, lib, runner = tmp_path / "w.toml", tmp_path / "lib", CliRunner()
     cfg.write_text("")
     keep, locked = _jpg(lib / "keep.jpg"), lib / "locked"
@@ -247,7 +248,19 @@ def test_cli_reports_unreadable_directory_and_root(
     )
     assert_that(p["unreadable_directory_examples"]).is_equal_to([str(locked)])
 
-    root = tmp_path / "root_locked"
+
+@pytest.mark.skipif(
+    sys.platform.startswith("win"),
+    reason="chmod 000 has no effect on Windows",
+)
+@pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0,
+    reason="root bypasses directory permissions",
+)
+def test_cli_reports_unreadable_root(tmp_path: Path) -> None:
+    """A mode-000 root exits 0 and reports incomplete coverage."""
+    cfg, root, runner = tmp_path / "w.toml", tmp_path / "root_locked", CliRunner()
+    cfg.write_text("")
     _jpg(root / "in.jpg")
     root.chmod(0)
     try:

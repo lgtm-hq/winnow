@@ -21,8 +21,10 @@ from tests.media.conftest import FIXTURE_DIR
 from tests.media.ebml_support import AUDIO as MKV_AUDIO
 from tests.media.ebml_support import cluster, matroska, tracks
 from tests.media.signature_support import program_stream
+from winnow.classify.livephoto import detect_live_photos
 from winnow.exceptions import MediaError
 from winnow.fs.walk import (
+    DIRECTORY_CHANGED,
     Location,
     WalkEvent,
     WalkEventKind,
@@ -54,6 +56,7 @@ from winnow.models.evidence import FileSnapshot
 from winnow.models.media import MediaMetadata, MediaType
 from winnow.models.pipeline import PipelineResult, RunMetadata
 from winnow.pipeline import DiscoveryStep, PipelineContext, RunState
+from winnow.pipeline.steps import discovery
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -2515,3 +2518,61 @@ def test_stats_reports_files_after_the_root_itself_is_retargeted(
 
     assert_that(stats.total_files).is_equal_to(1)
     assert_that(stats.unreadable_examples).is_equal_to((root / "b.jpg",))
+
+
+@pytest.mark.parametrize("policy", list(SymlinkPolicy))
+def test_folder_above_root_moved_and_linked_back_is_incomplete(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    policy: SymlinkPolicy,
+) -> None:
+    """Moving an ancestor above the root marks stats, live-photos and Discovery."""
+    parent = tmp_path / "parent"
+    root = parent / "library"
+    _write_jpeg(root / "a.jpg")
+    _write_jpeg(root / "b.jpg")
+    moved = tmp_path / "moved"
+
+    def move_parent() -> None:
+        parent.rename(moved)
+        parent.symlink_to(moved)
+
+    def reset_parent() -> None:
+        parent.unlink()
+        moved.rename(parent)
+
+    walk_policy = WalkPolicy(symlink_policy=policy)
+    with monkeypatch.context() as patch:
+        _act_before_second_name(patch, move_parent)
+        stats = collect_directory_stats(root, policy=walk_policy)
+    reset_parent()
+
+    with monkeypatch.context() as patch:
+        _act_before_second_name(patch, move_parent)
+        scan = detect_live_photos(root, policy=walk_policy)
+    reset_parent()
+
+    assert_that(stats.complete).is_false()
+    assert_that(stats.unreadable_directory_examples).is_equal_to((root,))
+    assert_that(scan.complete).is_false()
+    assert_that(scan.unreadable_directory_examples).is_equal_to((root,))
+
+    did_move = False
+
+    def moving_detect(path: Path) -> MediaType | None:
+        nonlocal did_move
+        if not did_move:
+            did_move = True
+            move_parent()
+        return detect_media_type(path)
+
+    monkeypatch.setattr(discovery, "detect_media_type", moving_detect)
+    config = WinnowConfig(
+        follow_symlinks=policy is SymlinkPolicy.FOLLOW,
+        symlink_policy=policy,
+    )
+    state = _discover(root, config=config)
+
+    assert_that(state.result.errors).is_not_empty()
+    assert_that(state.result.errors[-1]).contains(str(root), DIRECTORY_CHANGED)
