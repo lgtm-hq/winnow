@@ -18,6 +18,15 @@ DEFAULT_TONE_CURVE_POINTS: Final[int] = _tone.DEFAULT_TONE_CURVE_POINTS
 CHANGED_AREA_TOLERANCE: Final[float] = 0.002
 """Area accuracy for the 640x480 patch control, never a floor for edits."""
 _MEASURE_SIDE: Final = 1024
+# The first pass already measures broad and colour-only changes. At full
+# resolution look for fine strokes. On the generated copies even sharpening
+# reached only 87 levels where the blurred seed also fired, against at least
+# 231 at three pixels for one changed 24px digit.
+_DETAIL_PEAK: Final = 102
+_ISOLATED_PEAK: Final = 70
+_TILE: Final = 512
+_HALO: Final = 16
+_LUMA_SEED: Final = 0.18
 _BIL: Final = Image.Resampling.BILINEAR
 _AFF: Final = Image.Transform.AFFINE
 _YCBCR_T: Final = np.array(
@@ -117,13 +126,43 @@ def _trim_plain_border(src: Any, dst: Any) -> tuple[int, int, int, int]:
     return y0, y1, *trim(src[y0:y1], dst[y0:y1], 0)
 
 
-def _group_boxes(grow: Any, seed: Any) -> tuple[int, list[PixelBox]]:
+def _shifted_patch(a: Any, b: Any, box: PixelBox) -> bool:
+    """Check whether one rigid shift explains an entire small mark and its rim."""
+    x, y, right, bottom = box
+    h, w = a.shape
+    if max(right - x, bottom - y) > _HALO or min(x, y, w - right, h - bottom) < 4:
+        return False
+    # Keep two pixels around the mark in the reference so a shift cannot
+    # simply push new ink out of view. Match the shape, not individual pixels.
+    patch = a[y - 2 : bottom + 2, x - 2 : right + 2].astype("i2")
+    nearby = b[y - 4 : bottom + 4, x - 4 : right + 4]
+    windows = np.lib.stride_tricks.sliding_window_view(nearby, patch.shape)
+    return bool(np.any(np.abs(windows - patch).max(axis=(-2, -1)) < _ISOLATED_PEAK / 2))
+
+
+def _group_boxes(
+    grow: Any,
+    seed: Any,
+    *,
+    core: PixelBox | None = None,
+    support: int = 10,
+    luma: tuple[Any, Any] | None = None,
+) -> tuple[int, list[PixelBox]]:
     """Group 8-connected 4x4 blocks and keep components with enough support."""
     h, w = grow.shape
     bh, bw = (h + 3) // 4, (w + 3) // 4
     pw = ((0, bh * 4 - h), (0, bw * 4 - w))
     gc = np.pad(grow, pw).reshape(bh, 4, bw, 4).sum((1, 3))
     sc = np.pad(seed, pw).reshape(bh, 4, bw, 4).sum((1, 3))
+    # Neighbouring tiles can support the same component across a seam.
+    # Only pixels inside the disjoint core contribute to area and boxes.
+    visible = gc
+    if core is not None:
+        x, y, r, b = core
+        grow = grow.copy()
+        grow[: max(y, 0)] = grow[b:] = False
+        grow[:, : max(x, 0)] = grow[:, r:] = False
+        visible = np.pad(grow, pw).reshape(bh, 4, bw, 4).sum((1, 3))
     seen, kept, boxes = gc > 0, 0, []
     ys, xs = np.nonzero(seen)
     for sy, sx in zip(ys.tolist(), xs.tolist(), strict=True):
@@ -131,8 +170,10 @@ def _group_boxes(grow: Any, seed: Any) -> tuple[int, list[PixelBox]]:
             continue
         stack, seen[sy, sx], cg, cs = [(sy, sx)], False, 0, 0
         y0, y1, x0, x1 = sy, sy, sx, sx
+        reported = 0
         while stack:
             cy, cx = stack.pop()
+            reported += int(visible[cy, cx])
             cg, cs = cg + int(gc[cy, cx]), cs + int(sc[cy, cx])
             y0, y1, x0, x1 = min(y0, cy), max(y1, cy), min(x0, cx), max(x1, cx)
             for ny in range(max(0, cy - 1), min(bh, cy + 2)):
@@ -140,13 +181,16 @@ def _group_boxes(grow: Any, seed: Any) -> tuple[int, list[PixelBox]]:
                     if seen[ny, nx]:
                         seen[ny, nx] = False
                         stack.append((ny, nx))
-        if cg >= 10 and cs >= 3:
-            kept += cg
+        if cg >= support and cs >= 3 and reported:
             bx0, by0 = x0 * 4, y0 * 4
             bx1, by1 = min(w, (x1 + 1) * 4), min(h, (y1 + 1) * 4)
             ry, rx = np.nonzero(grow[by0:by1, bx0:bx1])
             lx, ty = bx0 + int(rx.min()), by0 + int(ry.min())
-            boxes.append((lx, ty, bx0 + int(rx.max()) + 1, by0 + int(ry.max()) + 1))
+            box = (lx, ty, bx0 + int(rx.max()) + 1, by0 + int(ry.max()) + 1)
+            if luma is not None and _shifted_patch(*luma, box):
+                continue
+            kept += reported
+            boxes.append(box)
     return kept, boxes
 
 
@@ -175,6 +219,11 @@ def _coherent_change(delta: Any, *, mapped: bool) -> Any:
     return expand(luma, 16) | expand(chroma, step)
 
 
+def _luma_support(dy3: Any, dy5: Any) -> Any:
+    """Include the softer edge around a sharp stroke at either resolution."""
+    return (dy3 > 0.11) | (dy5 > 0.07)
+
+
 def _changed_regions(
     src: Any, dst: Any, *, mapped: bool = True
 ) -> tuple[int, list[PixelBox]]:
@@ -188,15 +237,172 @@ def _changed_regions(
     c5b = _win3(_win3(ycb[..., 1:], None), None)
     dc5 = _sym_box_dist(c5a, c5b, 2)
     # Isolated chroma spikes are common in strongly compressed JPEG.
-    seed = (dy3 > 0.18) | (dy5 > 0.115) | (_win3(dc5, np.minimum) > 0.135)
+    seed = (dy3 > _LUMA_SEED) | (dy5 > 0.115) | (_win3(dc5, np.minimum) > 0.135)
     # Keep precise boxes when possible. A weak, coherent edit needs a wider view.
     if np.any(seed):
-        grow = (dy3 > 0.11) | (dy5 > 0.07) | (dc5 > 0.085)
+        grow = _luma_support(dy3, dy5) | (dc5 > 0.085)
         count, boxes = _group_boxes(grow, seed)
         if count:
             return count, boxes
     coarse = _coherent_change(yca - ycb, mapped=mapped)
     return _group_boxes(coarse, coarse) if np.any(coarse) else (0, [])
+
+
+def _detail_tile(
+    image: Image.Image, box: _BoxF, size: tuple[int, int], tile: PixelBox
+) -> Image.Image:
+    """Read one part of the shared grid without resizing the whole picture."""
+    x, y, right, bottom = tile
+    left, top, end_x, end_y = box
+    if round(end_x) - round(left) == size[0]:
+        left, end_x = round(left), round(end_x)
+    if round(end_y) - round(top) == size[1]:
+        top, end_y = round(top), round(end_y)
+    sx, sy = (end_x - left) / size[0], (end_y - top) / size[1]
+    if sx == sy == 1:
+        dx, dy = round(left), round(top)
+        patch = image.crop((x + dx, y + dy, right + dx, bottom + dy))
+    else:
+        bounds = (
+            left + x * sx,
+            top + y * sy,
+            min(image.width, left + right * sx),
+            min(image.height, top + bottom * sy),
+        )
+        patch = image.resize(
+            (right - x, bottom - y),
+            Image.Resampling.BICUBIC,
+            box=bounds,
+            reducing_gap=2.0,
+        )
+    return patch if patch.mode == "RGB" else patch.convert("RGB")
+
+
+def _local_shift(a: Any, b: Any) -> tuple[int, int]:
+    """Estimate a remaining integer shift from the surrounding detail.
+
+    Work on projections first. Accept the offset only if it reduces the
+    actual residual over the same interior, never by dropping an edge.
+    """
+    h, w = a.shape
+    pad = min(_HALO // 2, min(h, w) // 4)
+    if pad < 2:
+        return 0, 0
+
+    def offset(axis: int) -> int:
+        x, y = a.mean(axis), b.mean(axis)
+        n = len(x) - 2 * pad
+        err = [np.abs(x[pad:-pad] - y[i : i + n]).sum() for i in range(2 * pad + 1)]
+        return int(np.argmin(err)) - pad if min(err) < err[pad] else 0
+
+    dy, dx = offset(1), offset(0)
+    if not (dx or dy):
+        return 0, 0
+
+    # A new dot near a tile edge can leave one interior when shifted.
+    # Require improvement in both, so a plain background cannot erase it.
+    def middle(z: Any, row: int = 0, col: int = 0) -> Any:
+        return z[pad + row : h - pad + row, pad + col : w - pad + col].astype("i2")
+
+    ma, mb = middle(a), middle(b)
+    before = np.abs(ma - mb).sum()
+    if (
+        np.abs(ma - middle(b, dy, dx)).sum() < before
+        and np.abs(middle(a, -dy, -dx) - mb).sum() < before
+    ):
+        return dy, dx
+    return 0, 0
+
+
+def _strokes(
+    a: Any, b: Any, core: PixelBox, *, finer: bool = True
+) -> tuple[int, list[PixelBox]]:
+    """Find both broad strokes and isolated peaks that survive a change of focus."""
+    delta = np.abs(a.astype("i2") - b)
+    peak = int(delta.max())
+    if peak <= _ISOLATED_PEAK:
+        return 0, []
+    ya, yb = (_win3(z.astype("f4"), None) for z in (a, b))
+    # Measure compression on shared edges. A few new strokes must not
+    # estimate their own noise, even if they occupy hundreds of pixels.
+    # Ignore weak gradients from resampling a smooth background.
+    edges = np.minimum(np.abs(a - ya), np.abs(b - yb)) > 8
+    residual = delta[edges]
+    rank = 2 * residual.size // 3
+    noise = int(np.partition(residual, rank)[rank]) if residual.size else 0
+    # The upper third can contain edited strokes. The displaced receipt
+    # reached 145 levels with edge noise 11. The cap sits between the
+    # screenshot boundary (203) and the weakest clean 24px stroke (231).
+    limit = max(_ISOLATED_PEAK, min(208, 16 * noise))
+    # The first pass already tested broad strokes on an uncapped grid.
+    broad = finer and peak > _DETAIL_PEAK
+    if broad:
+        dist = _sym_box_dist(ya, yb, 1) / 255
+        seed = (dist > _LUMA_SEED) & (delta > _DETAIL_PEAK)
+        if np.any(seed):
+            wide = _sym_box_dist(_win3(ya, None), _win3(yb, None), 1) / 255
+            count, boxes = _group_boxes(
+                _luma_support(dist, wide), seed, core=core, luma=(a, b)
+            )
+            if count:
+                return count, boxes
+    if peak <= limit:
+        return 0, []
+    # One pixel of neighbourhood tolerance can hide the entire stroke.
+    # Require the same sign and half the contrast when either side is blurred.
+    da, db = a - yb, ya - b
+    contrast = np.maximum(np.minimum(da, db), np.minimum(-da, -db))
+    seed = (delta > limit) & (contrast > limit / 2)
+    if not np.any(seed):
+        return 0, []
+    return _group_boxes(delta > limit / 2, seed, core=core, support=3, luma=(a, b))
+
+
+def _detail_changes(
+    first: Image.Image,
+    second: Image.Image,
+    box_a: _BoxF,
+    box_b: _BoxF,
+    size: tuple[int, int],
+    mapping: list[Any],
+) -> tuple[int, int, list[PixelBox]]:
+    """Check all tiles for small edits, counting each pixel only in its core."""
+    width, height = size
+    finer = max(size) > _MEASURE_SIDE
+    count = unmapped = 0
+    boxes: list[PixelBox] = []
+    for y in range(0, height, _TILE):
+        for x in range(0, width, _TILE):
+            x0, y0 = max(x - _HALO, 0), max(y - _HALO, 0)
+            x1 = min(x + _TILE + _HALO, width)
+            y1 = min(y + _TILE + _HALO, height)
+            tile = (x0, y0, x1, y1)
+            src = _detail_tile(first, box_a, size, tile)
+            dst = _detail_tile(second, box_b, size, tile)
+            a, b = np.asarray(src.convert("L")), np.asarray(dst.convert("L"))
+            if np.abs(a.astype("i2") - b).max() <= _ISOLATED_PEAK:
+                continue
+            dy, dx = _local_shift(a, b)
+            left, top = max(0, -dx), max(0, -dy)
+            right, bottom = x1 - x0 - max(0, dx), y1 - y0 - max(0, dy)
+            a = a[top:bottom, left:right]
+            b = b[top + dy : bottom + dy, left + dx : right + dx]
+            ox, oy = x0 + left, y0 + top
+            core = (x - ox, y - oy, x + _TILE - ox, y + _TILE - oy)
+            n, _ = _strokes(a, b, core, finer=finer)
+            if not n:
+                continue
+            unmapped += n
+            rgb = np.asarray(src, "f4")[top:bottom, left:right] / 255
+            mapped = _search.luma_of(_tone.apply_tone_map(rgb, *mapping))
+            n, local = _strokes(
+                (mapped * 255).round().astype("u1"), b, core, finer=finer
+            )
+            count += n
+            boxes.extend(
+                (x0 + ox, y0 + oy, x1 + ox, y1 + oy) for x0, y0, x1, y1 in local
+            )
+    return count, unmapped, boxes
 
 
 def _structure_retained(ov_a: Any, ov_b: Any, changed: bool) -> float | None:
@@ -263,16 +469,10 @@ def _map_boxes(
     return tuple(sorted(mapped))
 
 
-def _measure_ordered(
-    a_img: Image.Image, b_img: Image.Image, *, points: int, swapped: bool
-) -> PictureMeasurements:
-    """Align and measure an already-ordered pair, mirroring when ``swapped``."""
-    al = _al._align_ordered(a_img, b_img)
-    if not al.complete or not al.shared_region or al.transform is None:
-        return PictureMeasurements(complete=al.complete, shared_region=False)
-    tr: PictureTransform = al.transform
-    t_op = ORIENTATION_TRANSFORMS.get(tr.orientation)
-    src_a = a_img if t_op is None else a_img.transpose(t_op)
+def _overlap_boxes(
+    src_a: Image.Image, b_img: Image.Image, tr: PictureTransform
+) -> tuple[_BoxF, _BoxF]:
+    """Use the same overlap and pixel snapping for both comparison grids."""
     (aw, ah), (wb, hb) = src_a.size, b_img.size
     sx, sy, tx, ty = tr.scale_x, tr.scale_y, tr.translate_x, tr.translate_y
     bx0, by0 = max(0.0, tx), max(0.0, ty)
@@ -295,6 +495,82 @@ def _measure_ordered(
         snapped = sample(src_a, full) - sample(b_img, full)
         if np.abs(snapped).mean() <= np.abs(found).mean():
             box_a = box_b = full
+    return box_a, box_b
+
+
+def _smooth_residual(
+    a: Image.Image, b: Image.Image, box_a: _BoxF, box_b: _BoxF
+) -> float:
+    """Compare smooth pixels from the whole overlap.
+
+    A sparse look also likes a whole-pixel shift for a copy that was really
+    rescaled by a fraction of a percent.
+    """
+    x, y, r, d = box_a
+    cap = min(1.0, _MEASURE_SIDE / max(r - x, d - y))
+    size = (max(1, round((r - x) * cap)), max(1, round((d - y) * cap)))
+
+    def sample(im: Image.Image, box: _BoxF) -> Any:
+        return np.asarray(im.convert("L").resize(size, _BIL, box=box), "i2")
+
+    return float(np.abs(sample(a, box_a) - sample(b, box_b)).mean())
+
+
+def _integer_overlap(
+    a: Image.Image, b: Image.Image, box_a: _BoxF, box_b: _BoxF
+) -> tuple[_BoxF, _BoxF]:
+    """Check for a pure crop before resampling the high-resolution tiles."""
+    if box_a == box_b:
+        return box_a, box_b
+    x, y, r, d = box_a
+    u, v, s, t = box_b
+    tol = _al.ALIGNMENT_TOLERANCE_PX * max(r - x, d - y) / 640
+    if max(abs(r - x - (s - u)), abs(d - y - (t - v))) > tol:
+        return box_a, box_b
+
+    def sample(im: Image.Image, box: _BoxF) -> Any:
+        thumb = im.resize((128, 128), Image.Resampling.NEAREST, box=box)
+        return np.asarray(thumb.convert("L"), "i2")
+
+    # Test every integer between the offsets at the two ends of each axis,
+    # allowing one extra pixel for translation error. Bound work on panoramas.
+    def shifts(lo: float, hi: float) -> range:
+        mid = round((lo + hi) / 2)
+        start = max(mid - 8, math.floor(min(lo, hi)) - 1)
+        end = min(mid + 8, math.ceil(max(lo, hi)) + 1)
+        return range(start, end + 1)
+
+    fitted = box_a, box_b
+    best = np.abs(sample(a, box_a) - sample(b, box_b)).sum()
+    for dx in shifts(u - x, s - r):
+        for dy in shifts(v - y, t - d):
+            left, top = max(0, -dx), max(0, -dy)
+            right, bottom = min(a.width, b.width - dx), min(a.height, b.height - dy)
+            if right <= left or bottom <= top:
+                continue
+            ca = (left, top, right, bottom)
+            cb = (left + dx, top + dy, right + dx, bottom + dy)
+            error = np.abs(sample(a, ca) - sample(b, cb)).sum()
+            if error < best:
+                best, box_a, box_b = error, ca, cb
+    if (box_a, box_b) == fitted or _smooth_residual(
+        a, b, box_a, box_b
+    ) < _smooth_residual(a, b, *fitted):
+        return box_a, box_b
+    return fitted
+
+
+def _measure_ordered(
+    a_img: Image.Image, b_img: Image.Image, *, points: int, swapped: bool
+) -> PictureMeasurements:
+    """Align and measure an already-ordered pair, mirroring when ``swapped``."""
+    al = _al._align_ordered(a_img, b_img)
+    if not al.complete or not al.shared_region or al.transform is None:
+        return PictureMeasurements(complete=al.complete, shared_region=False)
+    tr: PictureTransform = al.transform
+    t_op = ORIENTATION_TRANSFORMS.get(tr.orientation)
+    src_a = a_img if t_op is None else a_img.transpose(t_op)
+    box_a, box_b = _overlap_boxes(src_a, b_img, tr)
     ow_r = min(box_a[2] - box_a[0], box_b[2] - box_b[0])
     oh_r = min(box_a[3] - box_a[1], box_b[3] - box_b[1])
     cap = min(1.0, float(_MEASURE_SIDE) / max(ow_r, oh_r))
@@ -310,22 +586,37 @@ def _measure_ordered(
     count, raw = _changed_regions(mapped, dst)
     # The map can take a recoloured object for a new tone. Look without it too.
     unmapped, _ = _changed_regions(ov_s, _refine_target(ov_s, ov_d), mapped=False)
-    area = unmapped_area = 0.0
-    if count or unmapped:
-        y0, y1, x0, x1 = _trim_plain_border(ov_a, ov_b)
-        content = (y1 - y0) * (x1 - x0)
-        area, unmapped_area = min(1.0, count / content), min(1.0, unmapped / content)
     struct = _structure_retained(ov_s, dst, bool(raw))
     if struct is None:
         return PictureMeasurements(complete=False, shared_region=False)
+    grid = sz
+    # Either nonzero area already records a change. Do not mix resolutions.
+    if not (count or unmapped):
+        box_a, box_b = _integer_overlap(src_a, b_img, box_a, box_b)
+        grid = (
+            min(round(b[2]) - round(b[0]) for b in (box_a, box_b)),
+            min(round(b[3]) - round(b[1]) for b in (box_a, box_b)),
+        )
+        src, target = (src_a, b_img) if from_a else (b_img, src_a)
+        first, second = (box_a, box_b) if from_a else (box_b, box_a)
+        count, unmapped, raw = _detail_changes(
+            src, target, first, second, grid, mapping
+        )
+    area = unmapped_area = 0.0
+    if count or unmapped:
+        y0, y1, x0, x1 = _trim_plain_border(ov_a, ov_b)
+        # Keep the first pass's plain-border estimate on the finer grid.
+        scale = (grid[0] * grid[1]) / (sz[0] * sz[1])
+        content = (y1 - y0) * (x1 - x0) * scale
+        area, unmapped_area = min(1.0, count / content), min(1.0, unmapped / content)
     if swapped:
         tr_o = _al.invert_transform(tr, a_img.size, b_img.size)
         ca, cb = al.coverage_b, al.coverage_a
         tm_o = tm.model_copy(update={"source": "b" if from_a else "a"})
-        boxes = _map_boxes(raw, sz, box_a, a_img.size, tr.orientation)
+        boxes = _map_boxes(raw, grid, box_a, a_img.size, tr.orientation)
     else:
         tr_o, ca, cb, tm_o = tr, al.coverage_a, al.coverage_b, tm
-        boxes = _map_boxes(raw, sz, box_b, b_img.size)
+        boxes = _map_boxes(raw, grid, box_b, b_img.size)
     return PictureMeasurements(
         complete=True,
         shared_region=True,
@@ -350,9 +641,17 @@ def measure_picture_pair(
     """Align and measure two decoded, orientation-normalized pictures.
 
     Changed area excludes plain borders. Boxes are in the second picture.
-    The long side is capped at 1,024 samples. Details only a few samples wide
-    (such as one changed digit in a full-page scan) may disappear. Local blur
-    and mosaics that preserve average colour can also go undetected.
+    A first pass uses up to 1,024 samples on the long side. If both areas
+    are zero, check for short strokes at the smaller overlap's resolution,
+    even if the first pass already used every pixel. On generated totals,
+    all digit pairs registered from a nominal 12 px in the default font
+    (black, grey or blue on white), both clean and at matching JPEG quality
+    down to 50. Differently compressed pairs can need larger type.
+    A point becoming a comma, or l becoming I, may be missed up to 16 px. So can
+    edits in pale text when each copy has its own grain. Halving and restoring
+    text or shifting halftone by half a pixel can register as changes.
+    Boxes can split at tile boundaries. Fine changes of hue alone, low-contrast
+    marks, local blur and mosaics that preserve average colour may go unseen.
     Greyscale conversion can register as an edit if only one logo had colour.
     A recoloured half or object can be taken for a new tone: the changed area is
     then zero, but not the one measured without the map. Only both at zero mean
