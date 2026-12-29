@@ -11,6 +11,7 @@ commands.
 from __future__ import annotations
 
 import contextlib
+import os
 import shutil
 import sqlite3
 import stat
@@ -219,7 +220,8 @@ def _snapshot(path: Path, connection: sqlite3.Connection) -> None:
     another attempt. One that closes between the look and the read can leave this
     reader with an index of its own, which the next ordinary open removes.
     """
-    source = path.resolve(strict=True)
+    # Path.resolve() raises RuntimeError for a link loop before Python 3.13.
+    source = Path(os.path.realpath(path, strict=True))
     files = [Path(f"{source}{end}") for end in ("", "-wal", "-shm", "-journal")]
     for _ in range(_SNAPSHOT_ATTEMPTS):
         before = [*map(_stamp, files)]
