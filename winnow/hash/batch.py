@@ -13,10 +13,10 @@ that takes a new comparison of the bytes (see :mod:`winnow.hash.cache`).
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from string import hexdigits
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, Protocol, runtime_checkable
 
 from loguru import logger
 
@@ -27,6 +27,7 @@ from winnow.hash.cache_policy import CachePolicy
 from winnow.hash.hash_failure import HashFailure
 from winnow.hash.hashed_media import HashedMedia
 from winnow.hash.image_hasher import PerceptualHash
+from winnow.hash.normalize import ORIENTATION_TRANSFORMS
 from winnow.models.evidence import FileSnapshot
 
 if TYPE_CHECKING:
@@ -58,6 +59,26 @@ class BatchHashResult:
     failures: list[HashFailure]
 
 
+@runtime_checkable
+class _OrientationHasher(Protocol):
+    """Hasher capability for computing all eight orientations from one decode."""
+
+    def orientation_cache_algorithm(self, orientation: int) -> str: ...
+    def hash_file_orientations(self, path: Path) -> dict[int, PerceptualHash]: ...
+
+
+def _orientation_keys(
+    key: CacheKey, hasher: PerceptualHasher
+) -> tuple[tuple[int, CacheKey], ...]:
+    """Return ``(orientation, cache_key)`` pairs for orientations ``2..8``."""
+    if not isinstance(hasher, _OrientationHasher):
+        return ()
+    return tuple(
+        (ori, replace(key, algorithm=hasher.orientation_cache_algorithm(ori)))
+        for ori in ORIENTATION_TRANSFORMS
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _Job:
     """A file that has a hasher and a cache key, awaiting a digest.
@@ -67,12 +88,14 @@ class _Job:
         media: The media file to hash.
         hasher: Hasher selected for ``media.media_type``.
         key: Cache key identifying the file for ``hasher``.
+        include_orientations: Whether to resolve and cache orientations 2..8.
     """
 
     index: int
     media: MediaFile
     hasher: PerceptualHasher
     key: CacheKey
+    include_orientations: bool = False
 
 
 def _changes_since(job: _Job, key: CacheKey) -> tuple[str, ...]:
@@ -129,8 +152,25 @@ def _hash_job(job: _Job) -> tuple[CacheKey, HashedMedia | HashFailure]:
         for attempt in range(_MAX_ATTEMPTS):
             if attempt:
                 key = CacheKey.from_file(path, job.hasher.cache_algorithm)
-            perceptual_hash = job.hasher.hash_file(key.path)
-            if not _fits_hasher(perceptual_hash, job.hasher):
+            orientation_hashes: tuple[tuple[int, PerceptualHash], ...] = ()
+            if job.include_orientations and isinstance(job.hasher, _OrientationHasher):
+                all_hashes = job.hasher.hash_file_orientations(key.path)
+                if not all(ori in all_hashes for ori in (1, *ORIENTATION_TRANSFORMS)):
+                    raise HashError(
+                        "hasher returned incomplete orientation hashes",
+                        operation=_OPERATION,
+                        file_path=path,
+                    )
+                perceptual_hash = all_hashes[1]
+                orientation_hashes = tuple(
+                    (ori, all_hashes[ori]) for ori in ORIENTATION_TRANSFORMS
+                )
+            else:
+                perceptual_hash = job.hasher.hash_file(key.path)
+            if not all(
+                _fits_hasher(h, job.hasher)
+                for h in (perceptual_hash, *(h for _, h in orientation_hashes))
+            ):
                 raise HashError(
                     "hasher returned a hash that does not fit its own description",
                     operation=_OPERATION,
@@ -145,6 +185,7 @@ def _hash_job(job: _Job) -> tuple[CacheKey, HashedMedia | HashFailure]:
                     from_cache=False,
                     hash_profile_id=job.hasher.hash_profile_id,
                     hash_profile_version=job.hasher.hash_profile_version,
+                    orientation_hashes=orientation_hashes,
                 )
             logger.debug("{} changed while it was hashed: {}", path, changes)
     except (HashError, CacheError) as exc:
@@ -211,15 +252,38 @@ def _from_cache(job: _Job, digest: str) -> HashedMedia | None:
     )
 
 
+def _from_cache_with_orientations(
+    job: _Job,
+    cached: Mapping[CacheKey, str],
+) -> HashedMedia | None:
+    """Rebuild a cached result including orientations 2..8 when requested."""
+    raw = cached.get(job.key)
+    hit = _from_cache(job, raw) if raw is not None else None
+    if hit is None or not job.include_orientations:
+        return hit
+    oris: list[tuple[int, PerceptualHash]] = []
+    for ori, ori_key in _orientation_keys(job.key, job.hasher):
+        ori_raw = cached.get(ori_key)
+        ori_hit = _from_cache(job, ori_raw) if ori_raw is not None else None
+        if ori_hit is None:
+            return None
+        oris.append((ori, ori_hit.perceptual_hash))
+    return replace(hit, orientation_hashes=tuple(oris))
+
+
 def _prepare_jobs(
     files: Iterable[MediaFile],
     hashers: Mapping[MediaType, PerceptualHasher],
+    *,
+    include_orientations: bool = False,
 ) -> tuple[list[_Job], list[Path], dict[int, HashFailure]]:
     """Pair each file with a hasher and cache key.
 
     Args:
         files: Media files to hash.
         hashers: Hasher to use per media type.
+        include_orientations: Whether to also compute and cache orientations 2..8
+            for hashers that support them.
 
     Returns:
         The jobs to run, the skipped paths, and per-index failures for files
@@ -240,7 +304,8 @@ def _prepare_jobs(
         except CacheError as exc:
             failures[index] = HashFailure(path=media.path, error=exc)
             continue
-        jobs.append(_Job(index=index, media=media, hasher=hasher, key=key))
+        with_ori = include_orientations and isinstance(hasher, _OrientationHasher)
+        jobs.append(_Job(index, media, hasher, key, with_ori))
     return jobs, skipped, failures
 
 
@@ -271,6 +336,7 @@ def hash_media_files(
     cache: HashCache | None = None,
     cache_policy: CachePolicy = CachePolicy.USE,
     workers: int = 1,
+    include_orientations: bool = False,
 ) -> BatchHashResult:
     """Hash media files cache-first, in parallel, preserving input order.
 
@@ -292,6 +358,9 @@ def hash_media_files(
         cache_policy: Whether to use the cache, to hash every file and store the
             results, or to leave the cache alone. Has no effect without a cache.
         workers: Number of threads used to hash cache misses.
+        include_orientations: When ``True``, compute and cache the seven other
+            whole-picture orientations from the same decode for hashers that
+            support them.
 
     Returns:
         Hashed, skipped, and failed files. ``hashed`` follows input order.
@@ -308,16 +377,26 @@ def hash_media_files(
         )
     if cache_policy is CachePolicy.BYPASS:
         cache = None
-    jobs, skipped, failures = _prepare_jobs(files, hashers)
+    jobs, skipped, failures = _prepare_jobs(
+        files,
+        hashers,
+        include_orientations=include_orientations,
+    )
     outcomes: dict[int, HashedMedia | HashFailure] = dict(failures)
 
     cached: dict[CacheKey, str] = {}
     if cache is not None and cache_policy is CachePolicy.USE:
-        cached = cache.get_many(job.key for job in jobs)
+        keys = [job.key for job in jobs]
+        keys.extend(
+            ok
+            for job in jobs
+            if job.include_orientations
+            for _, ok in _orientation_keys(job.key, job.hasher)
+        )
+        cached = cache.get_many(keys)
     misses: list[_Job] = []
     for job in jobs:
-        digest = cached.get(job.key)
-        hit = _from_cache(job, digest) if digest is not None else None
+        hit = _from_cache_with_orientations(job, cached) if cached else None
         if hit is None:
             misses.append(job)
         else:
@@ -328,9 +407,24 @@ def hash_media_files(
         outcomes[job.index] = outcome
     if cache is not None:
         cache.set_many(
-            CacheEntry(key=key, digest=outcome.perceptual_hash.serialize())
-            for key, outcome in fresh
+            entry
+            for job, (key, outcome) in zip(misses, fresh, strict=True)
             if isinstance(outcome, HashedMedia)
+            for entry in (
+                CacheEntry(key=key, digest=outcome.perceptual_hash.serialize()),
+                *(
+                    CacheEntry(key=ori_key, digest=ori_hash.serialize())
+                    for (_, ori_key), (_, ori_hash) in zip(
+                        (
+                            _orientation_keys(key, job.hasher)
+                            if outcome.orientation_hashes
+                            else ()
+                        ),
+                        outcome.orientation_hashes,
+                        strict=True,
+                    )
+                ),
+            )
         )
 
     ordered = [outcomes[index] for index in sorted(outcomes)]

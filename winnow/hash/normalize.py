@@ -13,8 +13,10 @@ before the change are never compared with hashes made after it.
 from __future__ import annotations
 
 import reprlib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Final
 
 from loguru import logger
@@ -60,6 +62,16 @@ _DISPLAY_TRANSPOSE: Final[dict[int, Image.Transpose]] = {
     7: Image.Transpose.TRANSVERSE,
     8: Image.Transpose.ROTATE_90,
 }
+
+ORIENTATION_TRANSFORMS: Final[Mapping[int, Image.Transpose]] = MappingProxyType(
+    _DISPLAY_TRANSPOSE,
+)
+"""Pillow transpose turning an upright image into EXIF orientation 2..8."""
+
+INVERSE_ORIENTATION: Final[Mapping[int, int]] = MappingProxyType(
+    {1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 8, 7: 7, 8: 6},
+)
+"""EXIF orientation that undoes each orientation 1..8."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,6 +186,8 @@ def _pending_exif(image: Image.Image) -> Image.Exif:
 __all__ = [
     "HASH_PROFILE_ID",
     "HASH_PROFILE_VERSION",
+    "INVERSE_ORIENTATION",
+    "ORIENTATION_TRANSFORMS",
     "NormalizedImage",
     "OrientationStatus",
     "normalize_orientation",
