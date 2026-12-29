@@ -21,6 +21,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+## [0.44.1] - 2026-12-29
+
+### Fixed
+
+- **pipeline**: keep newer files when undoing a move, copy or delete (#627) (72a3c12)
+
 ## [0.44.0] - 2026-12-29
 
 ### Added
