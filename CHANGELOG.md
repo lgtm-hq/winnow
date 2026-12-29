@@ -21,6 +21,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+## [0.44.2] - 2026-12-29
+
+### Fixed
+
+- **pipeline**: refuse to delete or overwrite without a backup (#631) (6c1d87a)
+
 ## [0.44.1] - 2026-12-29
 
 ### Fixed
