@@ -114,6 +114,8 @@ def _steps(
             held = target.with_name(f".{token}.held.tmp")
             steps.append(_Step(UndoStep.COPY_HELD, target, held, content))
         else:
+            if evidence.spelling is None:  # Recorded before the field existed.
+                evidence.spelling = _is_other_spelling(source, target)
             if evidence.spelling and not evidence.overwritten:
                 stage = target.with_name(f".{token}.original.tmp")
                 steps.append(_Step(UndoStep.ORIGINAL_STAGED, target, stage, content))
@@ -151,21 +153,6 @@ def _expected(
     return expected
 
 
-def _metadata(src: Path, dst: Path) -> None:
-    """copy2 sets permissions and timestamps after writing the last byte."""
-    before, after = src.lstat(), dst.lstat()
-    if (before.st_mode, before.st_mtime_ns) != (after.st_mode, after.st_mtime_ns):
-        raise OSError(f"metadata changed at {dst}")
-
-
-def _location(path: Path | None, steps: list[_Step]) -> Path | None:
-    """Follow a copy or its reference through later renames and removal."""
-    for step in steps:
-        if not step.copy and step.src == path:
-            path = step.dst
-    return path
-
-
 def _preflight(
     log: OperationLog, source: Path, steps: list[_Step], count: int
 ) -> dict[Path, Version]:
@@ -182,13 +169,6 @@ def _preflight(
             ):
                 continue
             raise OSError(f"restore target occupied at {path}")
-    for i, step in enumerate(steps[:count]):
-        if step.copy and isinstance(step.content, FileEvidence):
-            later = steps[i + 1 : count]
-            reference = _location(step.src, later)
-            restored = _location(step.dst, later)
-            if reference and restored:
-                _metadata(reference, restored)
     checked = _read_all({p: c for p, c in expected.items() if c is not None})
     target = log.destination
     if count and target and log.backups and source in checked and target in checked:
@@ -223,8 +203,6 @@ def _apply(step: _Step, source: Path, stamps: dict[Path, Version]) -> None:
         sync_path(dst)
         stamps[dst] = _check(dst, content)
         _check(src, content, stamps[src])
-        if isinstance(content, FileEvidence):
-            _metadata(src, dst)
     else:
         stamps[dst] = _rename(src, dst, stamps[src], content)
 
@@ -268,7 +246,7 @@ def _start(
 
 def _copy(log: OperationLog, step: _Step, before: UndoProgress) -> None:
     """Leave pending in place if even cleaning up the partial copy is interrupted."""
-    if step.copy and step.dst:
+    if step.dst:
         try:
             _path_ops.copy_path(source=step.src, destination=step.dst)
         except _path_ops.NameTakenError:
@@ -281,14 +259,11 @@ def _copy(log: OperationLog, step: _Step, before: UndoProgress) -> None:
             raise
 
 
-def _reverse(
-    log: OperationLog, source: Path, target: Path | None, paths: list[Path]
-) -> None:
+def _reverse(log: OperationLog, source: Path, target: Path | None) -> None:
     """Publish intent before every effect, including cleanup during recovery."""
     progress = log.progress or UndoProgress()
     steps = _steps(log, source, target, progress)
     names = tuple(step.name for step in steps)
-    paths.extend(step.dst for step in steps if step.dst and step.dst not in paths)
     log.progress = replace(progress, complete=False)
     count, stamps = _start(log, source, steps, progress)
     log.progress = replace(
@@ -300,7 +275,10 @@ def _reverse(
         before = log.progress
         after = replace(before, done=names[: i + 1], complete=i + 1 == len(steps))
         log.progress = replace(before, pending=step.name)
-        _copy(log, step, before)
+        if step.copy:
+            _copy(log, step, before)
+            # The copy returned. From here on a different content is an edit.
+            log.progress = after
         try:
             _apply(step, source, stamps)
         except (OSError, KeyboardInterrupt) as error:
@@ -308,17 +286,16 @@ def _reverse(
                 _preflight(log, source, steps, i + 1)
                 log.progress = after
             if i and steps[i - 1].copy and isinstance(error, FileExistsError):
-                prior = steps[i - 1]
+                # The name was taken. Give up our copy only if both still match.
+                staged = steps[i - 1]
                 with contextlib.suppress(OSError):
-                    if (
-                        _stamp(step.src) == stamps[step.src]
-                        and _stamp(prior.src) == stamps[prior.src]
-                    ):
-                        log.progress = replace(
-                            before, done=names[: i - 1], pending=prior.name
-                        )
-                        step.src.unlink()
-                        log.progress = replace(log.progress, pending=None)
+                    _read_all({staged.src: staged.content, step.src: step.content})
+                    log.progress = replace(
+                        before, done=names[: i - 1], pending=staged.name
+                    )
+                    step.src.unlink()
+                    sync_directory(step.src.parent)
+                    log.progress = replace(log.progress, pending=None)
             raise
         log.progress = after
 
@@ -345,19 +322,24 @@ def undo_file(
         if operation == FileOperation.MOVE and log.undo and not log.created_paths:
             log.progress = UndoProgress(complete=True)
             return  # Execution recorded a move onto itself.
-        _reverse(log, source, target, paths)
+        _reverse(log, source, target)
     except (OSError, KeyboardInterrupt) as error:
         log.progress = log.progress or UndoProgress()
+        # Every private name follows from the token, however early this stopped.
+        token = log.progress.token.hex
+        private = [
+            folder / f".{token}.{kind}.tmp"
+            for folder in dict.fromkeys(
+                path.parent for path in (source, target or source)
+            )
+            for kind in ("original", "held", "backup")
+        ]
         reason = error.strerror if isinstance(error, OSError) else "interrupted"
         failure = FileSystemRecoveryError(
             f"undo conflict: {reason or error}",
             operation="fs.undo",
             file_path=source,
-            retained_paths=[
-                p
-                for p in paths
-                if p in (source, target, *log.backups) or entry_present(p)
-            ],
+            retained_paths=[*paths, *filter(entry_present, private)],
             details={"progress": log.progress.as_dict()},
         )
         if isinstance(error, KeyboardInterrupt):

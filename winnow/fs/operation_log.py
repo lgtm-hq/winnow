@@ -34,7 +34,7 @@ class UndoEvidence:
     backup: Content | None = None
     overwritten: bool = False
     copied: bool = False
-    spelling: bool = False
+    spelling: bool | None = None
 
 
 class UndoStep(StrEnum):

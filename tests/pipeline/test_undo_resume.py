@@ -154,8 +154,10 @@ def test_resume(
         pytest.fail("missing progress")
     if rebuild == "twice":
         assert_that(str(error)).contains("again")
-        assert_that(progress["pending"]).is_equal_to(_STEPS[op][count - 1])
-        count -= 1
+        # A copy that returned is done, whatever happens to its check.
+        if not _STEPS[op][count - 1].endswith("_staged"):
+            assert_that(progress["pending"]).is_equal_to(_STEPS[op][count - 1])
+            count -= 1
     assert_that(progress["done"]).is_equal_to(list(_STEPS[op][:count]))
     assert_that(progress["complete"]).is_equal_to(count == len(_STEPS[op]))
     assert_that(report.context.details["progress"]).is_equal_to(stopped["progress"])
@@ -169,7 +171,7 @@ def test_resume(
 
 
 @pytest.mark.parametrize(
-    "change", ["source", "arrival", "held", "stage", "backup", "lost", "mode", "date"]
+    "change", ["source", "arrival", "held", "stage", "backup", "lost"]
 )
 def test_changed_between_attempts(
     tmp_path: Path,
@@ -193,11 +195,7 @@ def test_changed_between_attempts(
         "held": next(tmp_path.glob("*.held.tmp")),
         "stage": next(tmp_path.glob("*.backup.tmp")),
     }
-    if change == "mode":
-        paths["stage"].chmod(0o751)
-    elif change == "date":
-        os.utime(paths["stage"], (1234567890, 1234567890))
-    elif change == "lost":
+    if change == "lost":
         log.backups[0].unlink()
     else:
         paths[change].write_bytes(b"MODIFIED")
@@ -211,6 +209,117 @@ def test_changed_between_attempts(
     )
     for path in paths.values():
         assert_that(str(caught.value)).contains(str(path))
+
+
+@pytest.mark.parametrize("edited", ["stage", "backup"])
+def test_late_arrival_keeps_an_edited_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, edited: str
+) -> None:
+    """An edit within one clock tick shows in the content, not in the times."""
+    a = tmp_path / "a"
+    a.write_bytes(b"ORIGINAL")
+    command = DeleteFile(a)
+    log = command.execute()
+    monkeypatch.setattr(_undo, "file_version", lambda info: (info.st_ino, info.st_size))
+
+    def arrive(staged: Path, _: Path) -> None:
+        (staged if edited == "stage" else log.backups[0]).write_bytes(b"MODIFIED")
+        a.write_bytes(b"ARRIVAL")
+        raise FileExistsError(17, "taken")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_exclusive_rename, "rename_exclusive", arrive)
+        with pytest.raises(PipelineError):
+            command.undo()
+    before = _inventory(tmp_path)
+    assert_that(before).is_length(3)
+    a.unlink()
+    with pytest.raises(PipelineError):
+        command.undo()
+    assert_that(next(tmp_path.glob("*.tmp")).read_bytes()).is_equal_to(
+        b"MODIFIED" if edited == "stage" else b"ORIGINAL"
+    )
+
+
+def test_edited_stage_survives_a_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A different content after the copy returned is an edit, not our leftover."""
+    a = tmp_path / "a"
+    a.write_bytes(b"ORIGINAL")
+    command = DeleteFile(a)
+    command.execute()
+    copy = _path_ops.copy_path
+
+    def edit(*, source: Path, destination: Path) -> None:
+        copy(source=source, destination=destination)
+        destination.write_bytes(b"SOMETHING ELSE")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_path_ops, "copy_path", edit)
+        with pytest.raises(PipelineError):
+            command.undo()
+    before = _inventory(tmp_path)
+    with pytest.raises(PipelineError):
+        command.undo()
+    assert_that(_inventory(tmp_path)).is_equal_to(before)
+
+
+def test_whole_second_dates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A disk that keeps whole seconds must not make an undo impossible."""
+    split_devices(monkeypatch)
+    a, b = tmp_path / "a", tmp_path / "disk" / "b"
+    b.parent.mkdir()
+    a.write_bytes(b"ORIGINAL")
+    command = MoveFile(a, b)
+    command.execute()
+    os.utime(b, ns=(1234567890_987654321,) * 2)
+    copy = _path_ops.copy_path
+
+    def coarse(*, source: Path, destination: Path) -> None:
+        copy(source=source, destination=destination)
+        os.utime(destination, (1234567890, 1234567890))
+
+    monkeypatch.setattr(_path_ops, "copy_path", coarse)
+    assert_that(command.undo().complete).is_true()
+    assert_that(a.read_bytes()).is_equal_to(b"ORIGINAL")
+    assert_that(b.exists()).is_false()
+
+
+def test_record_without_the_spelling_field(tmp_path: Path) -> None:
+    """A record from an earlier version still reverses a case-only move."""
+    a, b = tmp_path / "a", tmp_path / "A"
+    a.write_bytes(b"ORIGINAL")
+    if not b.exists():
+        pytest.skip("needs a case-insensitive disk")
+    command = MoveFile(a, b)
+    record = command.execute().as_dict()
+    undo = record["undo"]
+    if not isinstance(undo, dict):
+        pytest.fail("missing evidence")
+    del undo["spelling"]
+    assert_that(_rebuild(command, record).undo().complete).is_true()
+    assert_that([p.name for p in tmp_path.iterdir()]).is_equal_to(["a"])
+
+
+def test_early_interrupt_names_the_private_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A retry that stops before its first step still names what is left."""
+    a = tmp_path / "a"
+    a.write_bytes(b"ORIGINAL")
+    command = DeleteFile(a)
+    command.execute()
+    with monkeypatch.context() as patch:
+        _stop_after(patch, 1, KeyboardInterrupt)
+        with pytest.raises(KeyboardInterrupt):
+            command.undo()
+    with monkeypatch.context() as patch:
+        patch.setattr(_undo, "_steps", _interrupt)
+        with pytest.raises(KeyboardInterrupt) as caught:
+            command.undo()
+    assert_that(str(caught.value.__cause__)).contains(str(next(tmp_path.glob("*.tmp"))))
+    assert_that(command.undo().complete).is_true()
 
 
 def test_restore_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
