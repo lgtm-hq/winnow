@@ -38,6 +38,7 @@ from winnow.models.relations import ContentDigest, RelationTier
 def _p3() -> bytes:
     """Give Pillow's sRGB profile the D50-adapted Display P3 primaries."""
     data = bytearray(ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes())
+    data[24:36] = bytes(12)  # The time in seconds. Two calls must give equal files.
     for name, xyz in (
         (b"rXYZ", (33759, 15807, -69)),
         (b"gXYZ", (19135, 45367, 2745)),
