@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Final
 
 from loguru import logger
-from PIL import Image, ImageFile, TiffImagePlugin, TiffTags
+from PIL import Image, ImageFile, PngImagePlugin, TiffImagePlugin, TiffTags
 
 from winnow.exceptions import WinnowError
 
@@ -100,6 +100,41 @@ def _load_heif_decoder() -> str | None:
     return None
 
 
+def png_cicp(image: Image.Image) -> bytes | None:
+    """Recover the PNG colour declaration Pillow discards before closing the file.
+
+    Inspect only chunk headers before the palette or pixels, with a fixed bound.
+    Pillow already checked the CRCs. Never reopen the file.
+    """
+    value = image.info.get("cICP")
+    if isinstance(value, bytes):
+        return value
+    if not isinstance(image, PngImagePlugin.PngImageFile) or image.fp is None:
+        return None
+    fp = image.fp
+    position = fp.tell()
+    try:
+        fp.seek(33)  # signature and IHDR
+        for _ in range(128):
+            header = fp.read(8)
+            if len(header) != 8 or header[4:] in (b"PLTE", b"IDAT", b"IEND"):
+                return None
+            size = int.from_bytes(header[:4], "big")
+            if header[4:] == b"cICP":
+                # Keep the declaration on the decoded image for later consumers.
+                value = fp.read(4) if size == 4 else b""
+                image.info["cICP"] = value
+                return value
+            fp.seek(size + 4, 1)
+        # Too many chunks to tell. A whole profile is known, so it decides then.
+        if "icc_profile" in image.info:
+            return None
+        image.info["cICP"] = b""
+        return b""
+    finally:
+        fp.seek(position)
+
+
 @contextmanager
 def open_image_file(
     path: Path,
@@ -131,6 +166,7 @@ def open_image_file(
             image = stack.enter_context(Image.open(path))
             if load:
                 _settle_tiff_metadata(image)
+                png_cicp(image)
                 image.load()
         except (OSError, ValueError, MemoryError):
             raise

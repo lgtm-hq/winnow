@@ -28,7 +28,7 @@ def test_non_hasher_does_not_satisfy_protocol() -> None:
 
 def test_default_image_hasher_cache_algorithm() -> None:
     """The default hasher identity encodes algorithm, hash size and hash profile."""
-    assert_that(ImageHasher().cache_algorithm).is_equal_to("phash:8:orientation-v1")
+    assert_that(ImageHasher().cache_algorithm).is_equal_to("phash:8:orientation-v2")
 
 
 def test_image_hasher_declares_the_shared_hash_profile() -> None:

@@ -52,7 +52,7 @@ class PerceptualHasher(Protocol):
         Two hashers whose outputs are not comparable bit-for-bit must return
         different strings; the value encodes the algorithm and every
         parameter that changes the digest, preprocessing included (for
-        example ``"phash:8:orientation-v1"``). It is compared as a whole and
+        example ``"phash:8:orientation-v2"``). It is compared as a whole and
         never taken apart, so any text will do. A hasher that declares a hash
         profile has to name it here: this is what keeps a hash made with
         another profile from being served.

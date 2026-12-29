@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Final, Protocol, runtime_checkable
 from loguru import logger
 
 from winnow.exceptions import CacheError, HashError
+from winnow.hash._colour import COLOUR_FALLBACK
 from winnow.hash.cache_entry import CacheEntry
 from winnow.hash.cache_key import CacheKey
 from winnow.hash.cache_policy import CachePolicy
@@ -379,6 +380,25 @@ def _from_cache(job: _Job, digest: str) -> HashedMedia | None:
     )
 
 
+def _upright_row(perceptual_hash: PerceptualHash) -> str:
+    """Keep a colour warning beside the hash, so that a later hit repeats it."""
+    warning = perceptual_hash.colour_warning
+    digest = perceptual_hash.serialize()
+    return f"{digest}|{warning}" if warning else digest
+
+
+def _from_upright_row(job: _Job, raw: str) -> HashedMedia | None:
+    """Read back what :func:`_upright_row` wrote, or miss on an unknown warning."""
+    digest, separator, warning = raw.partition("|")
+    if separator and warning != COLOUR_FALLBACK:
+        return None
+    hit = _from_cache(job, digest)
+    if hit is None or not separator:
+        return hit
+    marked = replace(hit.perceptual_hash, colour_warning=warning)
+    return replace(hit, perceptual_hash=marked)
+
+
 def _attach_content(
     job: _Job, hit: HashedMedia, cached: Mapping[CacheKey, str]
 ) -> HashedMedia | None:
@@ -448,9 +468,10 @@ def _from_cache_with_orientations(
 ) -> HashedMedia | None:
     """Rebuild a cached result including orientations, region and tiles if asked."""
     raw = cached.get(job.key)
-    hit = _from_cache(job, raw) if raw is not None else None
+    hit = _from_upright_row(job, raw) if raw is not None else None
     if hit is None:
         return None
+    warning = hit.perceptual_hash.colour_warning
     if job.include_orientations:
         oris: list[tuple[int, PerceptualHash]] = []
         for ori, ori_key in _orientation_keys(job.key, job.hasher):
@@ -458,7 +479,8 @@ def _from_cache_with_orientations(
             ori_hit = _from_cache(job, ori_raw) if ori_raw is not None else None
             if ori_hit is None:
                 return None
-            oris.append((ori, ori_hit.perceptual_hash))
+            turned = replace(ori_hit.perceptual_hash, colour_warning=warning)
+            oris.append((ori, turned))
         hit = replace(hit, orientation_hashes=tuple(oris))
     if (
         job.include_content_region
@@ -707,7 +729,7 @@ def hash_candidate_files(
             for job, (key, outcome) in zip(misses, fresh, strict=True)
             if isinstance(outcome, HashedMedia)
             for entry in (
-                CacheEntry(key=key, digest=outcome.perceptual_hash.serialize()),
+                CacheEntry(key=key, digest=_upright_row(outcome.perceptual_hash)),
                 *(
                     CacheEntry(key=ori_key, digest=ori_hash.serialize())
                     for (_, ori_key), (_, ori_hash) in zip(

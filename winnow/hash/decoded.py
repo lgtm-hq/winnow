@@ -24,7 +24,7 @@ from winnow.fs._compare import file_version
 from winnow.hash._heic import inspect_heic
 from winnow.hash._parts import BLOCK, Parts, Unsupported, require
 from winnow.hash.normalize import (
-    HASH_PROFILE_VERSION,
+    ORIENTATION_VERSION,
     OrientationStatus,
     normalize_orientation,
 )
@@ -220,7 +220,7 @@ def _digest(image: Image.Image, colour: dict[str, str | None]) -> ContentDigest:
     """Hash a u32be length, sorted compact JSON and tightly packed displayed rows."""
     fields = {
         "profile": "still-v1",
-        "orientation_version": str(HASH_PROFILE_VERSION),
+        "orientation_version": str(ORIENTATION_VERSION),
         "width": str(image.width),
         "height": str(image.height),
         "mode": image.mode,
@@ -277,6 +277,8 @@ def hash_open_image(
         position = fp.tell()
         try:
             declarations = _inspect(image, fp, info.st_size)
+            if "cICP" in declarations.fields:
+                image.info["cICP"] = bytes.fromhex(declarations.fields["cICP"])
         finally:
             fp.seek(position)
         # Pillow closes its file on load. Keep the handle for the final stat.
@@ -288,7 +290,7 @@ def hash_open_image(
             require(image.size == original)
             samples: Image.Image = image
             if image.info.get("exif") or image.info.get("Raw profile type exif"):
-                upright = normalize_orientation(image)
+                upright = normalize_orientation(image, convert_colour=False)
                 if upright.orientation is OrientationStatus.INVALID:
                     return RelationReason.INCOMPLETE
                 samples = upright.image
