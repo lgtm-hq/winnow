@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import os
 from pathlib import Path
+from typing import Any
 
 import pytest
 from assertpy import assert_that
@@ -14,7 +15,9 @@ from winnow.exceptions import PipelineError
 from winnow.fs import (
     BackupOptions,
     FileSystemOperationError,
+    FileSystemTransaction,
     _exclusive_rename,
+    _guard,
     atomic_copy,
     atomic_delete,
     atomic_move,
@@ -249,6 +252,106 @@ def test_save_at_exchange(
         expected[str(held[0].relative_to(tmp_path))] = b"arrival"
         assert_that(str(caught.value)).contains(str(held[0]))
     assert_that(describe_tree(tmp_path)).is_equal_to(expected)
+
+
+@pytest.mark.parametrize("op", ["move", "cross", "copy"])
+def test_second_save_in_place(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, op: str
+) -> None:
+    """A save into the published file is named, and never handed to the source."""
+    a, b = tmp_path / "source", tmp_path / "disk" / "target"
+    b.parent.mkdir()
+    a.write_bytes(b"source")
+    os.utime(a, ns=(10**18, 10**18))
+    b.write_bytes(b"prev")
+    if op == "cross":
+        split_devices(monkeypatch)
+    matches = _guard._matches
+    held: list[Path] = []
+
+    def save_again(entry: Path, *rest: Any) -> bool:
+        """Save twice: before the swap was noticed, and during the comparison."""
+        held.append(entry)
+        entry.write_bytes(b"late")
+        b.write_bytes(b"second")
+        return matches(entry, *rest)
+
+    monkeypatch.setattr(_guard, "_matches", save_again)
+    with pytest.raises(PipelineError, match="changed") as caught:
+        (CopyFile if op == "copy" else MoveFile)(a, b).execute()
+    tree = describe_tree(tmp_path)
+    assert_that(tree["disk/target"]).is_equal_to(b"late")
+    assert_that(tree[str(held[0].relative_to(tmp_path))]).is_equal_to(b"second")
+    assert_that(str(caught.value)).contains(str(held[0]), str(b))
+    assert_that(tree.get("source", b"source")).is_equal_to(b"source")
+
+
+def test_interrupted_delete_puts_the_file_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ctrl-C while the file is compared must not leave it under a hidden name."""
+    target = tmp_path / "a"
+    target.write_bytes(b"source")
+
+    def interrupt(*_: Any) -> bool:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(_guard, "_matches", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        atomic_delete(target)
+    assert_that(describe_tree(tmp_path)).is_equal_to({"a": b"source"})
+
+
+@pytest.mark.parametrize("backup", [True, False], ids=["backed", "unbacked"])
+@pytest.mark.parametrize("prior", [b"prev", b"source", None], ids=["old", "same", "-"])
+def test_failure_after_publishing_a_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prior: bytes | None, backup: bool
+) -> None:
+    """A copy that fails after the swap puts the old file back."""
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.write_bytes(b"source")
+    if prior is not None:
+        b.write_bytes(prior)
+    before = describe_tree(tmp_path)
+
+    def fail(_: Path) -> None:
+        raise OSError(errno.EIO, "disk error")
+
+    monkeypatch.setattr("winnow.fs._copy.sync_directory", fail)
+    with pytest.raises(FileSystemOperationError, match="disk error"):
+        atomic_copy(a, b, backup=backup)
+    assert_that(describe_tree(tmp_path)).is_equal_to(before)
+    assert_that(list(tmp_path.rglob("*.bak"))).is_empty()
+
+
+@pytest.mark.parametrize("op", ["copy", "delete"])
+def test_failed_step_lets_earlier_steps_roll_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, op: str
+) -> None:
+    """What an earlier step set aside in a folder is no difference to its backup."""
+    folder, target = tmp_path / "folder", tmp_path / "target"
+    folder.mkdir()
+    (folder / "f").write_bytes(b"one")
+    (tmp_path / "other").write_bytes(b"other")
+    before = describe_tree(tmp_path)
+    rename = _exclusive_rename.rename_exclusive
+
+    def fail(source: Path, destination: Path) -> None:
+        if source == target:
+            raise OSError(errno.EIO, "disk error")
+        rename(source, destination)
+
+    with pytest.raises(FileSystemOperationError, match="disk error"):
+        with FileSystemTransaction() as transaction:
+            transaction.copy(folder, target)
+            transaction.delete(target / "f")
+            monkeypatch.setattr(_exclusive_rename, "rename_exclusive", fail)
+            if op == "delete":
+                transaction.delete(target)
+            else:
+                transaction.copy(tmp_path / "other", target)
+    assert_that(transaction.rollback_errors).is_empty()
+    assert_that(describe_tree(tmp_path)).is_equal_to(before)
 
 
 @pytest.mark.parametrize("op", ["copy", "delete"])

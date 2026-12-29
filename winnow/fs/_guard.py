@@ -80,7 +80,7 @@ def take_backed(
             raise BackupConflict(path, held, backup)
         if staged is not None:
             _rename_to_free(staged, path)
-    except OSError:
+    except BaseException:  # An interrupt during a long comparison counts too.
         try:
             _rename_to_free(held, path)
         except OSError as error:
@@ -119,6 +119,8 @@ def replace_backed(
             entry_identity(path) != record.identity
             or not _exclusive_rename.exchange(staged, path)
             or entry_identity(staged) != record.identity
+            # The published file can be the source itself, saved to by its new name.
+            or take_snapshot(staged) != record.snapshot
             or (original is not None and not same_content(staged, original))
         ):
             raise OSError("the published entry changed during recovery")
@@ -133,10 +135,16 @@ def replace_backed(
 
 
 def failed_backup(
-    path: Path, backup: Path, error: OSError, *, operation: str
+    path: Path,
+    backup: Path,
+    error: OSError,
+    *,
+    operation: str,
+    ledger: RecoveryLedger,
 ) -> FileSystemRecoveryError | None:
     """On a failed rename, the backup may already be the last copy."""
-    report = RecoveryReport()
+    # The backup leaves out what earlier steps set aside inside the entry.
+    report = RecoveryReport(ledger=RecoveryLedger(set_aside=ledger.set_aside))
     if isinstance(error, BackupConflict):
         report.add(str(error), *error.paths)
     elif discard_duplicate(backup, of=path, report=report):

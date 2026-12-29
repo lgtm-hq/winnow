@@ -94,7 +94,10 @@ def apply_delete(
         )
         if backups:
             failure = (
-                failed_backup(path, backups[0], error, operation="fs.delete") or failure
+                failed_backup(
+                    path, backups[0], error, operation="fs.delete", ledger=ledger
+                )
+                or failure
             )
         drop_empty_directories(backup_directories)
         raise failure from error
