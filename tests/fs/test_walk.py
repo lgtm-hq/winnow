@@ -1133,3 +1133,32 @@ def test_walk_files_follow_skips_stricter_state_after_an_unrestricted_one(
     yielded, _ = _walk(tmp_path, _follow(exclude_patterns=("b/x/*",)))
 
     assert_that((yielded, hits[0])).is_equal_to((["a/x/photo.jpg"], 3))
+
+
+def test_walk_files_follow_refused_link_does_not_hide_a_later_read_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A link refused along one path and unreadable along another reports both."""
+    root = tmp_path / "root"
+    outside = _touch(tmp_path / "outside" / "x.jpg").parent
+    (root / ".d").mkdir(parents=True)
+    (root / ".d" / "s").symlink_to(outside)
+    for name in "ab":
+        (root / name).symlink_to(root / ".d")
+    locate = WalkScope.locate
+
+    def failing(self: WalkScope, path: Path) -> Any:
+        if path == root / "b" / "s":
+            raise PermissionError(errno.EACCES, "denied")
+        return locate(self, path)
+
+    monkeypatch.setattr(WalkScope, "locate", failing)
+    _, events = _walk(root, _follow(exclude_patterns=("a/s/x.jpg",)))
+
+    issues = [(e.kind, e.path) for e in events if e.is_issue]
+    assert_that(issues).is_length(2)
+    assert_that(issues[0][1]).is_equal_to(root / "a" / "s")
+    assert_that(issues[1]).is_equal_to(
+        (WalkEventKind.UNREADABLE_ENTRY, root / "b" / "s"),
+    )

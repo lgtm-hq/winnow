@@ -619,8 +619,9 @@ class _Walker:
         self._unreadable: set[Path] = set()
         # Names already passed on, by location (path patterns under FOLLOW only).
         self._passed: dict[Path, set[str]] = {}
-        # Entries with a reported issue, by location and name.
-        self._failed: set[tuple[Path, str]] = set()
+        # Reported issues, by location, name and kind: a refused link must not
+        # hide a later read error, which alone makes the coverage incomplete.
+        self._failed: set[tuple[Path, str, WalkEventKind]] = set()
         # Excludes another path may still lift; reported when the walk ends.
         self._pending_excluded: dict[tuple[Path, str], WalkEvent] = {}
         # Under FOLLOW, a heap of the links found and not visited yet.
@@ -926,7 +927,7 @@ class _Walker:
             The entry, when it is admitted.
         """
         if isinstance(judged, WalkEvent) and judged.is_issue:
-            key = (location, entry.name)
+            key = (location, entry.name, judged.kind)
             if key not in self._failed:
                 self._failed.add(key)
                 self._on_event(judged)
