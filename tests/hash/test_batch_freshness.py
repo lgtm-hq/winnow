@@ -451,3 +451,29 @@ def test_failed_refresh_keeps_the_stored_hash(gradient: MediaFile) -> None:
 
     assert_that(result.failures).is_length(1)
     assert_that(stored).is_equal_to(f"dhash:8:{_RISING}")
+
+
+@pytest.mark.parametrize("during", [False, True])
+def test_batch_refuses_pipe(
+    gradient: MediaFile, during: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pipe supplied directly or substituted after keying never reaches a reader."""
+
+    def substitute(keys: object = None) -> dict[CacheKey, str]:
+        gradient.path.unlink()
+        os.mkfifo(gradient.path)
+        return {}
+
+    def guard(self: ImageHasher, path: Path) -> PerceptualHash:
+        raise AssertionError("would block waiting for a writer")
+
+    monkeypatch.setattr(ImageHasher, "hash_file", guard)
+    with HashCache(db_path=":memory:") as cache:
+        if during:
+            monkeypatch.setattr(cache, "get_many", substitute)
+        else:
+            substitute()
+        result = hash_media_files(
+            [gradient], hashers={MediaType.IMAGE: _DHASH}, cache=cache
+        )
+    assert_that([f.path for f in result.failures]).is_equal_to([gradient.path])

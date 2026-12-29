@@ -16,6 +16,8 @@ can use it.
 from __future__ import annotations
 
 import errno
+import os
+import stat
 import struct
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
@@ -178,10 +180,19 @@ def open_image_file(
     register_heif_decoder()
     with ExitStack() as stack:
         try:
-            image = stack.enter_context(Image.open(path))
             if load:
+                # A FIFO can replace a file even after the batch precheck.
+                flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+                fd = os.open(path, flags | getattr(os, "O_BINARY", 0))
+                stream = stack.enter_context(os.fdopen(fd, "rb"))
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raise OSError("not a regular file")
+                image = stack.enter_context(Image.open(stream))
                 keep_metadata(image)
                 image.load()
+                image.filename = str(path)
+            else:
+                image = stack.enter_context(Image.open(path))
         except (OSError, ValueError, MemoryError):
             raise
         except Exception as error:
