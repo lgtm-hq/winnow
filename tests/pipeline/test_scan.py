@@ -87,6 +87,23 @@ def test_a_link_is_another_name(tmp_path: Path) -> None:
     assert_that(result.exact_clusters).is_empty()
 
 
+def test_a_turned_link_costs_the_file_its_claim(tmp_path: Path) -> None:
+    """Every name is looked at again, not only the first."""
+    a, e, other, link = [tmp_path / name for name in ("a", "e", "other", "link")]
+    for path in (a, e):
+        path.write_bytes(b"same")
+    other.write_bytes(b"another")
+    link.symlink_to(a)
+    inventory = scan_inventory(
+        tmp_path, [(_snapshot(p), MediaType.IMAGE) for p in (a, e, link)]
+    )
+    link.unlink()
+    link.symlink_to(other)
+    result = find_exact(inventory)
+    assert_that(result.files[0].read_failure).is_equal_to("file changed")
+    assert_that(result.exact_clusters).is_empty()
+
+
 def test_one_inode_for_two_files_is_flagged(tmp_path: Path) -> None:
     """Some network drives give the same number to different files."""
     a, b = [tmp_path / name for name in "ab"]
@@ -135,7 +152,7 @@ def test_pipe_before_the_read_is_refused(tmp_path: Path) -> None:
 
     with patch.object(os, "open", swap):
         result = find_exact(inventory)
-    assert_that(result.files[0].read_failure).contains("not a regular file")
+    assert_that(result.files[0].read_failure).is_equal_to("not a regular file")
     assert_that(result.exact_clusters).is_empty()
 
 

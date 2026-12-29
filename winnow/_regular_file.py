@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import stat
 from io import BufferedReader
@@ -19,7 +20,13 @@ def open_regular(path: Path) -> BufferedReader:
         OSError: If the file cannot be opened or is not a regular file.
     """
     stream = open(path, "rb", opener=lambda name, flags: os.open(name, flags | _FLAGS))
-    if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+    try:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", str(path))
+        if hasattr(os, "O_NONBLOCK"):
+            # Only the open must not wait. A network drive may need time to read.
+            os.set_blocking(stream.fileno(), True)
+    except OSError:
         stream.close()
-        raise OSError(f"not a regular file: {path}")
+        raise
     return stream

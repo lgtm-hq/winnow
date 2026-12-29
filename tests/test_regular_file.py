@@ -20,6 +20,7 @@ def test_stream_is_named_after_its_file(tmp_path: Path) -> None:
     path.write_bytes(b"text")
     with open_regular(path) as stream:
         assert_that(stream.name).is_equal_to(str(path))
+        assert_that(os.get_blocking(stream.fileno())).is_true()
         assert_that(stream.read()).is_equal_to(b"text")
 
 
