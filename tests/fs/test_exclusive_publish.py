@@ -310,16 +310,19 @@ def test_failed_copy_is_removed_although_its_number_changed(
 
 
 @pytest.mark.parametrize("answer", [FileExistsError, ExclusiveRenameUnsupportedError])
-@pytest.mark.parametrize("kind", ["file", "dir"])
+@pytest.mark.parametrize("kind", ["file", "linked", "dir"])
 def test_other_spelling_works_where_the_exclusive_rename_refuses(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, answer: type[OSError]
 ) -> None:
     """Linux calls "Alpha" taken by "alpha", and exFAT on macOS cannot tell."""
     src, dest = tmp_path / "alpha", tmp_path / "Alpha"
-    _make(src, kind, b"CASE")
+    _make(src, "file" if kind == "linked" else kind, b"CASE")
     if not os.path.lexists(dest):
         pytest.skip("this folder tells upper and lower case apart")
 
+    if kind == "linked":
+        (tmp_path / "elsewhere").mkdir()
+        os.link(src, tmp_path / "elsewhere" / "other")
     real_rename = _exclusive_rename.rename_exclusive
 
     def refuse(source: Path, destination: Path) -> None:
@@ -331,7 +334,7 @@ def test_other_spelling_works_where_the_exclusive_rename_refuses(
 
     monkeypatch.setattr(_exclusive_rename, "rename_exclusive", refuse)
     atomic_move(src, dest, backup=False)
-    assert_that(os.listdir(tmp_path)).is_equal_to(["Alpha"])
+    assert_that(os.listdir(tmp_path)).contains("Alpha").does_not_contain("alpha")
 
 
 @pytest.mark.parametrize("name", ["n" * 240 + ".jpg", "\u00e9" * 120 + ".jpg"])
