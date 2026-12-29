@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from winnow.config._update import with_changes
 from winnow.config.defaults import (
     CONFIG_FILE_NAME,
     ENVVAR_PREFIX,
@@ -48,4 +49,5 @@ __all__ = [
     "user_data_dir",
     "validate_config",
     "validate_config_data",
+    "with_changes",
 ]

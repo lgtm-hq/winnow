@@ -58,7 +58,7 @@ def test_init_makes_no_dry_run_promise(tmp_path: Path) -> None:
     assert_that(result.output).does_not_contain("only preview changes")
     config_model = load_config(config_path=config_path)
     assert_that(config_model.hash_algorithm).is_equal_to(HashAlgorithm.SHA256)
-    assert_that(config_model.source_dirs).is_equal_to([])
+    assert_that(config_model.source_dirs).is_equal_to(())
 
 
 def test_init_aborts_when_overwrite_declined(tmp_path: Path) -> None:
@@ -78,7 +78,7 @@ def test_init_aborts_when_overwrite_declined(tmp_path: Path) -> None:
     assert_that(result.exit_code).is_equal_to(ExitCode.FAILURE)
     assert_that(config_path.read_text(encoding="utf-8")).is_equal_to(original)
     config_model = load_config(config_path=config_path)
-    assert_that(config_model.source_dirs).is_equal_to([Path("/data/media")])
+    assert_that(config_model.source_dirs).is_equal_to((Path("/data/media"),))
     assert_that(config_model.sort_order).is_equal_to(SortOrder.BY_SIZE)
     assert_that(config_model.workers).is_equal_to(7)
     assert_that(config_model.dry_run).is_false()

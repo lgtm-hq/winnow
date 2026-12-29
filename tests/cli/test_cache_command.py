@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from assertpy import assert_that
@@ -322,3 +323,73 @@ def test_cache_invalid_config_exits_with_failure(tmp_path: Path) -> None:
     result = _invoke(config_path, "show")
 
     assert_that(result.exit_code).is_equal_to(1)
+
+
+@pytest.fixture
+def offline(seeded: SeededCache, tmp_path: Path) -> Path:
+    """Simulate a removed volume with two rows for one file."""
+    volume = tmp_path / "volume"
+    volume.mkdir()
+    path = _add_second_stale_path(seeded=seeded, tmp_path=volume)
+    with HashCache(db_path=seeded.db_path) as cache:
+        key = CacheKey(path=path, algorithm=HashAlgorithm.DHASH, mtime=0, size=0)
+        cache.set(key=key, digest="test")
+    volume.rmdir()
+    return path
+
+
+def test_cache_prune_keeps_unavailable(seeded: SeededCache, offline: Path) -> None:
+    """Only the deleted file in a readable directory is pruned."""
+    result = _invoke(seeded.config_path, "prune", "--yes")
+    assert_that(result.exit_code).is_equal_to(0)
+    assert_that(result.output).contains(
+        "2 entries under 1 unavailable location were kept",
+        str(offline.parent),
+    )
+    assert_that(_entry_count(seeded.db_path)).is_equal_to(3)
+
+
+def test_cache_prune_include_unavailable_removes_them(
+    seeded: SeededCache, offline: Path
+) -> None:
+    """Preview and confirm both groups with distinct path and row counts."""
+    args = ("prune", "--include-unavailable")
+    preview = _invoke(seeded.config_path, *args, "--dry-run")
+    missing, _, unavailable = preview.output.partition("Unavailable (prune)")
+    assert_that(missing).contains("Missing files", str(seeded.stale_path))
+    assert_that(unavailable).contains("2 rows", str(offline))
+    assert_that(_entry_count(seeded.db_path)).is_equal_to(4)
+    result = _invoke(seeded.config_path, *args, input="y\n")
+    assert_that(result.output).contains(
+        "Prune 1 stale path and 1 unavailable path?",
+        "Pruned 3 entries.",
+    ).does_not_contain("kept")
+    assert_that(_entry_count(seeded.db_path)).is_equal_to(1)
+
+
+def test_cache_prune_keeps_rows_that_went_missing_after_confirm(
+    seeded: SeededCache,
+) -> None:
+    """Another writer removes the planned row as a live file disappears."""
+
+    def confirm(prompt: str) -> bool:
+        (seeded.stale_path.parent / "kept.jpg").unlink()
+        with HashCache(db_path=seeded.db_path) as cache:
+            cache.prune_stale(paths=[str(seeded.stale_path)])
+        return True
+
+    with patch("click.confirm", side_effect=confirm):
+        result = _invoke(seeded.config_path, "prune")
+    assert_that(result.output).contains("Pruned 0 entries.")
+    assert_that(_entry_count(seeded.db_path)).is_equal_to(1)
+
+
+def test_interrupted_prune_keeps_rows(seeded: SeededCache) -> None:
+    """Closing input or interrupting the prompt preserves every row."""
+    closed = _invoke(seeded.config_path, "prune", input="")
+    assert_that(closed.output).contains("Aborted")
+    assert_that(_entry_count(seeded.db_path)).is_equal_to(2)
+    with patch("click.confirm", side_effect=KeyboardInterrupt):
+        interrupted = _invoke(seeded.config_path, "prune")
+    assert_that(interrupted.output).contains("Interrupted.")
+    assert_that(_entry_count(seeded.db_path)).is_equal_to(2)

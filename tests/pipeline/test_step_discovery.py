@@ -263,7 +263,7 @@ def test_discovery_honours_max_depth(
 
 def test_discovery_applies_exclude_patterns(media_tree: Path) -> None:
     """A pattern excludes matching directories (with descendants) and files."""
-    config = WinnowConfig(paths=PathSettings(exclude_patterns=["skip*"]))
+    config = WinnowConfig(paths=PathSettings(exclude_patterns=("skip*",)))
 
     state = _run(media_tree, config=config)
 
@@ -274,7 +274,7 @@ def test_discovery_applies_exclude_patterns(media_tree: Path) -> None:
 
 def test_discovery_exclude_matches_relative_path(media_tree: Path) -> None:
     """Patterns are also matched against the root-relative POSIX path."""
-    config = WinnowConfig(paths=PathSettings(exclude_patterns=["a/deep"]))
+    config = WinnowConfig(paths=PathSettings(exclude_patterns=("a/deep",)))
 
     state = _run(media_tree, config=config)
 

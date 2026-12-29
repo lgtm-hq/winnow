@@ -99,7 +99,7 @@ def _yaml_safe(value: object) -> object:
     """
     if isinstance(value, Mapping):
         return {str(key): _yaml_safe(nested) for key, nested in value.items()}
-    if isinstance(value, list):
+    if isinstance(value, list | tuple):
         return [_yaml_safe(item) for item in value]
     if isinstance(value, Enum):
         return value.value

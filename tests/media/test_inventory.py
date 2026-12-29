@@ -776,7 +776,7 @@ def test_stats_walk_matches_discovery(
     _write_jpeg(locked / "inside.jpg")
     gone = _write_jpeg(root / "gone.jpg")
     _deny_scandir(monkeypatch, locked, vanish=gone)
-    config = WinnowConfig(paths=PathSettings(exclude_patterns=["skip_*"]))
+    config = WinnowConfig(paths=PathSettings(exclude_patterns=("skip_*",)))
 
     state = _discover(root, config=config)
     _write_jpeg(gone)
@@ -1990,7 +1990,7 @@ def test_follow_links_do_not_count_excluded_files(tmp_path: Path) -> None:
         _write_jpeg(tmp_path / folder / "x.jpg")
         (tmp_path / f"link{number}").symlink_to(tmp_path / folder)
         (tmp_path / f"link{number}.jpg").symlink_to(tmp_path / folder / "x.jpg")
-    config = _follow_config(paths=PathSettings(exclude_patterns=["private"]))
+    config = _follow_config(paths=PathSettings(exclude_patterns=("private",)))
 
     stats, discovered = _both(tmp_path, config)
 
@@ -2259,7 +2259,7 @@ def test_follow_counts_a_real_folder_whatever_an_excluded_link_is_called(
     """A link whose content is excluded does not hide the folder it leads to."""
     _write_jpeg(tmp_path / "originals" / "photo.jpg")
     (tmp_path / link).symlink_to(tmp_path / "originals")
-    config = _follow_config(paths=PathSettings(exclude_patterns=[f"{link}/*"]))
+    config = _follow_config(paths=PathSettings(exclude_patterns=(f"{link}/*",)))
 
     stats, discovered = _both(tmp_path, config)
 
@@ -2471,7 +2471,7 @@ def test_follow_visits_links_in_path_order(
     (tmp_path / "a" / "open").symlink_to(photo.parent)
     (tmp_path / "z").symlink_to(photo.parent.parent)
     config = _follow_config(
-        paths=PathSettings(exclude_patterns=[excluded]),
+        paths=PathSettings(exclude_patterns=(excluded,)),
         organize=OrganizeSettings(max_depth=max_depth),
     )
 
@@ -2623,7 +2623,7 @@ def test_follow_counts_excluded_linked_folder_in_stats_discovery_and_live_photos
     (tmp_path / outer).symlink_to(tmp_path / base)
     (tmp_path / base / inner).symlink_to(tmp_path / base / "z")
     config = _follow_config(
-        paths=PathSettings(exclude_patterns=[f"{outer}/z/*"]),
+        paths=PathSettings(exclude_patterns=(f"{outer}/z/*",)),
         organize=OrganizeSettings(max_depth=max_depth),
     )
     _assert_one_photo(tmp_path, config, photo, f"{base}/z/x.jpg")
@@ -2638,7 +2638,7 @@ def test_follow_finds_photo_past_excluded_and_deeper_links_with_depth_limit(
     for link in ("a", "b/l", "c"):
         (tmp_path / link).symlink_to(tmp_path / ".d")
     config = _follow_config(
-        paths=PathSettings(exclude_patterns=["a/z"]),
+        paths=PathSettings(exclude_patterns=("a/z",)),
         organize=OrganizeSettings(max_depth=3),
     )
     _assert_one_photo(tmp_path, config, photo, ".d/z/sub/x.jpg")
@@ -2654,5 +2654,5 @@ def test_follow_counts_chained_folder_links_with_unrelated_file_link_excluded(
     (tmp_path / "docs" / "link.jpg").symlink_to(photo)
     (tmp_path / "album" / "s").symlink_to(tmp_path / "photos")
     (tmp_path / "b").symlink_to(tmp_path / "album")
-    config = _follow_config(paths=PathSettings(exclude_patterns=["docs/link.jpg"]))
+    config = _follow_config(paths=PathSettings(exclude_patterns=("docs/link.jpg",)))
     _assert_one_photo(tmp_path, config, photo, "photos/x.jpg")

@@ -46,7 +46,8 @@ query plumbing lives in the private sibling module :mod:`winnow.hash._db`.
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
 from typing import Self
@@ -57,6 +58,18 @@ from winnow.hash.cache_entry import CacheEntry
 from winnow.hash.cache_key import CacheKey
 from winnow.hash.cache_stats import CacheStats
 from winnow.models.config import CacheSettings
+from winnow.storage.paths import PathState, UnavailableLocation, classify_entries
+
+
+@dataclass(frozen=True, slots=True)
+class PrunePlan:
+    """Distinct paths and affected cache rows from one scan."""
+
+    missing_paths: tuple[str, ...]
+    unavailable_paths: tuple[str, ...]
+    unavailable_locations: tuple[UnavailableLocation, ...]
+    missing_rows: int
+    unavailable_rows: int
 
 
 class HashCache:
@@ -232,31 +245,49 @@ class HashCache:
             ) from exc
 
     def stale_paths(self) -> list[str]:
-        """Return cached paths whose source files no longer exist.
+        """List distinct missing files in readable directories."""
+        return list(self.prune_plan().missing_paths)
 
-        Nothing is deleted; this is the preview half of :meth:`prune_stale`.
+    def unavailable_roots(self) -> list[UnavailableLocation]:
+        """List unavailable locations and their row counts."""
+        return list(self.prune_plan().unavailable_locations)
+
+    def prune_plan(self) -> PrunePlan:
+        """Classify the cache without changing it.
 
         Returns:
-            Distinct cached paths, in database order, whose files are missing.
+            Paths and row counts for preview and confirmation.
 
         Raises:
             CacheError: If the scan query fails.
         """
         try:
             cursor = self._connection.execute(
-                "SELECT DISTINCT path FROM hash_cache",
+                "SELECT path, COUNT(*) FROM hash_cache GROUP BY path",
             )
-            paths = [row[0] for row in cursor.fetchall()]
+            counts: dict[str, int] = dict(cursor)
         except sqlite3.Error as exc:
             raise CacheError(
                 "Hash cache stale scan failed",
                 operation="cache.stale_paths",
                 file_path=self._db_path,
             ) from exc
-        return [path for path in paths if not Path(path).exists()]
+        states, locations = classify_entries(row_counts=counts)
+        missing = tuple(p for p in counts if states[p] is PathState.MISSING)
+        unavailable = tuple(p for p in counts if states[p] is PathState.UNAVAILABLE)
+        return PrunePlan(
+            missing_paths=missing,
+            unavailable_paths=unavailable,
+            unavailable_locations=tuple(locations),
+            missing_rows=sum(counts[p] for p in missing),
+            unavailable_rows=sum(location.row_count for location in locations),
+        )
 
-    def prune_stale(self) -> int:
-        """Delete cached entries whose source files no longer exist.
+    def prune_stale(self, paths: Sequence[str] | None = None) -> int:
+        """Delete all algorithms for the selected paths in one transaction.
+
+        Args:
+            paths: Confirmed paths, or None to scan for missing files.
 
         Returns:
             The number of rows removed.
@@ -265,7 +296,7 @@ class HashCache:
             CacheError: If the scan or deletion fails.
         """
         try:
-            missing = self.stale_paths()
+            missing = self.stale_paths() if paths is None else paths
         except CacheError as exc:
             raise CacheError(
                 "Hash cache prune failed",
@@ -398,5 +429,7 @@ def open_hash_cache(
     if not settings.enabled:
         return None
     if directory is not None:
-        settings = settings.model_copy(update={"directory": directory})
+        settings = CacheSettings.model_validate(
+            {**settings.model_dump(), "directory": directory},
+        )
     return HashCache(db_path=_db.default_db_path(settings))

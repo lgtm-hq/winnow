@@ -19,6 +19,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- A rejected setting can no longer change the active configuration. Settings models are
+  now frozen and expose tuples for list fields. Python callers that assigned fields
+  directly should use `winnow.config.with_changes(config, changes)` instead.
+- `cache prune` keeps entries under missing or inaccessible directories by default. Use
+  `--include-unavailable` to remove them too. Only confirmed paths are pruned.
+
 ### Security
 
 ## [0.51.0] - 2026-12-29

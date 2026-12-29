@@ -239,5 +239,5 @@ def test_existing_config_round_trips_through_load(tmp_path: Path) -> None:
 
     assert_that(config.dry_run).is_false()
     assert_that(config.workers).is_equal_to(4)
-    assert_that(config.source_dirs).is_equal_to([Path("/srv/winnow-src")])
+    assert_that(config.source_dirs).is_equal_to((Path("/srv/winnow-src"),))
     assert_that(config.routing.min_confidence).is_equal_to(0.5)
