@@ -19,10 +19,10 @@ from winnow.models.evidence import (
     observation_id,
 )
 from winnow.models.relations import PairEvidence, RelationReason
-from winnow.models.scan import ExactCluster, ScanFile
+from winnow.models.scan import DecodedCluster, ExactCluster, ScanFile
 
 _T = TypeVar("_T")
-_Group = ExactCluster | str
+_Group = ExactCluster | DecodedCluster | str
 _NOT_METADATA = {Claim.SCREEN_CAPTURE, Claim.MEDIA_TYPE, Claim.CONTAINER}
 """What winnow found out about a file, not what somebody stored in it."""
 
@@ -93,7 +93,10 @@ def _members(group: _Group, good: Mapping[str, ScanFile]) -> list[_Member]:
                     and o.raw is not None
                 }
         members.append(_Member(key, s, markers, metadata))
-    if len({m.snapshots.before.size for m in members}) > 1:
+    if (
+        isinstance(group, ExactCluster)
+        and len({m.snapshots.before.size for m in members}) > 1
+    ):
         raise ValueError("byte copies must have the same size")
     return members
 
@@ -109,14 +112,21 @@ def _differences(a: _Member, b: _Member) -> tuple[rel.MetadataDifference, ...]:
     )
 
 
-def _endpoints(a: _Member, b: _Member) -> dict[str, object]:
-    return dict(
+def _endpoints(
+    a: _Member, b: _Member, rows: Mapping[str, ScanFile] | None = None
+) -> dict[str, object]:
+    fields: dict[str, object] = dict(
         a=a.id,
         b=b.id,
         snapshots_a=a.snapshots,
         snapshots_b=b.snapshots,
         metadata_differences=_differences(a, b),
     )
+    if rows is not None:
+        fields.update(
+            byte_digest_a=rows[a.id].byte_digest, byte_digest_b=rows[b.id].byte_digest
+        )
+    return fields
 
 
 def within(
@@ -159,6 +169,17 @@ def within(
     return CopyPairs(len(files) * (len(files) - 1) // 2, generate)
 
 
+def within_decoded(
+    group: DecodedCluster, good: Mapping[str, ScanFile]
+) -> Iterator[PairEvidence]:
+    """The byte pass already covers the pairs inside each subgroup."""
+    files = {m.id: m for m in _members(group, good)}
+    for left, right in combinations(group.groups, 2):
+        for x, y in product(left, right):
+            a, b = sorted((x, y))
+            yield group.match.model_copy(update=_endpoints(files[a], files[b], good))
+
+
 _Direction = tuple[dict[str, object], rel.PassOutcome | None]
 
 
@@ -191,12 +212,16 @@ def _changes(p: PairEvidence, *, reverse: bool) -> _Direction | None:
 
 
 def _derive(
-    p: PairEvidence, a: _Member, b: _Member, direction: _Direction | None
+    p: PairEvidence,
+    a: _Member,
+    b: _Member,
+    direction: _Direction | None,
+    rows: Mapping[str, ScanFile] | None,
 ) -> PairEvidence | Remeasure:
     if direction is None:
         return Remeasure(a.id, b.id)
     fields, visual = direction
-    update = fields | _endpoints(a, b)
+    update = fields | _endpoints(a, b, rows)
     if visual and (a.markers or b.markers):
         outcome = cap_screen_capture(
             visual, capture_a=bool(a.markers), capture_b=bool(b.markers)
@@ -211,7 +236,13 @@ def _derive(
     return pair
 
 
-def _unfinished(pair: PairEvidence) -> bool:
+def needs_reverse(pair: PairEvidence) -> bool:
+    """Would changing the measurement direction lose information?"""
+    return _changes(pair, reverse=True) is None
+
+
+def unfinished(pair: PairEvidence) -> bool:
+    """Did the read fail before a reusable measurement was available?"""
     return pair.reason is RelationReason.INCOMPLETE and pair.measurements is None
 
 
@@ -220,9 +251,11 @@ def _confirmed(
     again: PairEvidence | None,
     groups: tuple[_Group, _Group],
     good: Mapping[str, ScanFile],
+    *,
+    ordered: bool = False,
 ) -> bool:
     """Tell whether other files of both groups did not finish either."""
-    if again is None or not _unfinished(again):
+    if again is None or not unfinished(again):
         return False
     usable = {i for i, row in good.items() if row.snapshot and not row.read_failure}
     for group in groups:
@@ -230,9 +263,12 @@ def _confirmed(
         (used,) = {measured.a, measured.b}.intersection(ids)
         other = {again.a, again.b}.intersection(ids)
         # Another good file, or the same one when the group has no other.
-        if len(other) != 1 or not other <= (
-            usable.intersection(ids) - {used} or {used}
-        ):
+        spare = usable.intersection(ids) - {used}
+        if ordered:
+            spare = {
+                i for i in spare if (i < again.b if used == measured.a else i > again.a)
+            }
+        if len(other) != 1 or not other <= (spare or {used}):
             return False
     return True
 
@@ -244,6 +280,7 @@ def between(
     good: Mapping[str, ScanFile],
     *,
     again: PairEvidence | None = None,
+    opposite: PairEvidence | None = None,
 ) -> CopyPairs[PairEvidence | Remeasure]:
     """Expand a compare_images result. A singleton is given by its snapshot ID.
 
@@ -252,6 +289,9 @@ def between(
     each group that has one. When that finishes, expand it instead. When it does
     not, pass it as ``again``, and the result counts for all. Two files that fail
     for reasons of their own, one in each group, can still speak for the rest.
+
+    Supply a fresh ``opposite`` measurement when reversing the first would
+    lose changed areas. Its retry must preserve that endpoint order.
 
     Raises:
         ValueError: If the pair does not join the two groups, or its result says
@@ -266,12 +306,21 @@ def between(
     ):
         raise ValueError("measurement must join two disjoint groups")
     if (
-        _unfinished(measured) and not _confirmed(measured, again, (first, second), good)
+        unfinished(measured) and not _confirmed(measured, again, (first, second), good)
     ) or measured.reason in (
         RelationReason.FILE_CHANGED,
         RelationReason.CANDIDATE_CAP,
     ):
         raise ValueError("no reusable comparison")
+    if opposite and (
+        opposite.a not in _ids(second)
+        or opposite.b not in _ids(first)
+        or (
+            unfinished(opposite)
+            and not _confirmed(opposite, again, (second, first), good, ordered=True)
+        )
+    ):
+        raise ValueError("no reusable reverse comparison")
     for group, digest in (
         (first, measured.byte_digest_a),
         (second, measured.byte_digest_b),
@@ -280,13 +329,19 @@ def between(
             raise ValueError("measurement belongs to different bytes")
     left, right = _members(first, good), _members(second, good)
 
+    rows = (
+        good
+        if isinstance(first, DecodedCluster) or isinstance(second, DecodedCluster)
+        else None
+    )
+
     def generate() -> Iterator[PairEvidence | Remeasure]:
         forward = _changes(measured, reverse=False)
-        reverse = _changes(measured, reverse=True)
+        reverse = _changes(opposite or measured, reverse=opposite is None)
         for a, b in product(left, right):
             if a.id < b.id:
-                yield _derive(measured, a, b, forward)
+                yield _derive(measured, a, b, forward, rows)
             else:
-                yield _derive(measured, b, a, reverse)
+                yield _derive(opposite or measured, b, a, reverse, rows)
 
     return CopyPairs(len(left) * len(right), generate)

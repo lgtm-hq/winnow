@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
-from collections.abc import Sequence
+from collections import Counter, defaultdict
+from collections.abc import Mapping, Sequence
 
 from winnow.dedup._union_find import UnionFind
 from winnow.models.relations import (
@@ -12,11 +12,12 @@ from winnow.models.relations import (
     RelationReason,
     RelationTier,
 )
-from winnow.models.scan import ExactCluster, Family
+from winnow.models.scan import DecodedCluster, ExactCluster, Family
 
 
 def build_families(
-    pairs: Sequence[PairEvidence], exact_clusters: Sequence[ExactCluster]
+    pairs: Sequence[PairEvidence],
+    exact_clusters: Sequence[ExactCluster | DecodedCluster],
 ) -> tuple[Family, ...]:
     """Join positive pairs, keeping similar-only bridges out of copy sets."""
     positive = [p for p in pairs if p.status == ComparisonStatus.MATCH]
@@ -58,19 +59,31 @@ def build_families(
 
 
 def retain_pairs(
-    pairs: Sequence[PairEvidence], families: Sequence[Family]
+    pairs: Sequence[PairEvidence],
+    families: Sequence[Family],
+    members: Mapping[str, tuple[str, ...]] | None = None,
 ) -> tuple[tuple[PairEvidence, ...], int]:
     """Count unrelated negatives. Overflow is already counted per file."""
     group = {i: k for k, family in enumerate(families) for i in family.member_ids}
+    owner = members or {}
+
+    # Keep both directions if they were measured separately. Dropping only
+    # one direction would make the other appear to speak for the whole group.
+    def key(p: PairEvidence) -> frozenset[str]:
+        return frozenset((owner.get(p.a, (p.a,))[0], owner.get(p.b, (p.b,))[0]))
+
+    counts = Counter(key(p) for p in pairs if p.a in owner or p.b in owner)
     kept = []
     other = 0
     for p in pairs:
         if p.reason == RelationReason.CANDIDATE_CAP:
             continue
-        if p.status == ComparisonStatus.NO_MATCH and (
-            p.a not in group or group[p.a] != group.get(p.b)
+        if (
+            p.status == ComparisonStatus.NO_MATCH
+            and (p.a not in group or group[p.a] != group.get(p.b))
+            and counts[key(p)] <= 1
         ):
-            other += 1
+            other += len(owner.get(p.a, (p.a,))) * len(owner.get(p.b, (p.b,)))
         else:
             kept.append(p)
     return tuple(sorted(kept, key=lambda p: (p.a, p.b))), other

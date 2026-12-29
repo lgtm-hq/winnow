@@ -10,6 +10,7 @@ adapters subscribe to.
 
 from __future__ import annotations
 
+from winnow.pipeline._scan_pairs import iter_pairs
 from winnow.pipeline.bus import EventBus, HandlerError
 from winnow.pipeline.commands import (
     Command,
@@ -30,6 +31,7 @@ from winnow.pipeline.events import (
     StepProgress,
     StepStarted,
 )
+from winnow.pipeline.relationships import scan_relationships
 from winnow.pipeline.saga_log import SagaLog
 from winnow.pipeline.saga_records import (
     CommandRecord,
@@ -69,4 +71,6 @@ __all__ = [
     "StepProgress",
     "StepStarted",
     "UndoReport",
+    "iter_pairs",
+    "scan_relationships",
 ]

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from graphlib import CycleError, TopologicalSorter
 from typing import Literal, NamedTuple
 
@@ -13,6 +13,7 @@ from winnow.models import relations as rel
 from winnow.models.evidence import Claim, Observation, ParseStatus, SourceKind
 from winnow.models.relations import ComparisonStatus, PairEvidence, RelationReason
 from winnow.models.relations import RelationTier as Tier
+from winnow.models.scan import DecodedCluster, ExactCluster
 from winnow.models.suggestion import BestCopyDecision, CopyEvidence, Rule, RuleResult
 from winnow.models.suggestion import SuggestionStatus as Status
 
@@ -224,7 +225,7 @@ def _priority(r: _Result) -> tuple[int, bool, bool, str]:
 
 
 def _decide(
-    edges: _Graph, losses: dict[str, set[str]], rows: list[RuleResult]
+    edges: _ClusterEdges, losses: dict[str, set[str]], rows: list[RuleResult]
 ) -> tuple[Status, tuple[str, ...]]:
     """Every leader must tie all other leaders and directly beat everyone else."""
     if len(losses) < 2:
@@ -256,10 +257,76 @@ def _decide(
     return (Status.UNIQUE if len(top) == 1 else _TIE), top
 
 
+class _ClusterEdges:
+    """Keep external evidence and produce internal facts one leader at a time."""
+
+    def __init__(
+        self,
+        groups: tuple[ExactCluster | DecodedCluster, ...],
+        facts: dict[str, _Facts],
+        edges: _Graph,
+        losses: dict[str, set[str]],
+    ) -> None:
+        self.facts, self.edges = facts, edges
+        self.group = {i: g for g in groups for i in g.member_ids}
+        self.byte = {
+            i: ids[0]
+            for g in groups
+            if isinstance(g, DecodedCluster)
+            for ids in g.groups
+            for i in ids
+        }
+        self.common: dict[str, _Result] = {}
+        for g in groups:
+            if isinstance(g, DecodedCluster):
+                first = facts[g.match.a]
+                relevant = replace(first, ids=set())
+                if all(replace(facts[i], ids=set()) == relevant for i in g.member_ids):
+                    self.common.update(
+                        dict.fromkeys(g.member_ids, _compare(g.match, first, first))
+                    )
+                else:
+                    self._losses(g, losses)
+
+    def _losses(self, g: DecodedCluster, losses: dict[str, set[str]]) -> None:
+        # Only a camera and time can beat a copy with neither. Inside one
+        # decoded group there are no cycles, so a single witness suffices.
+        ids = sorted(g.member_ids)
+        cameras = [i for i in ids if self.facts[i].acquisition == _CAPTURE]
+        for b in ids:
+            if not self.facts[b].acquisition:
+                for a in cameras:
+                    if self.edge(a, b).winner == a:
+                        losses[b].add(a)
+                        if len(ids) == len(losses):
+                            break
+
+    def edge(self, a: str, b: str) -> _Result:
+        if b in self.edges[a]:
+            return self.edges[a][b]
+        g = self.group[a]
+        if isinstance(g, ExactCluster) or self.byte[a] == self.byte[b]:
+            return _BYTES
+        if a in self.common:
+            return self.common[a]
+        r = _compare(g.match, self.facts[a], self.facts[b])
+        if r.winner:
+            r = r._replace(winner=a if r.winner == g.match.a else b)
+        return r
+
+    def __getitem__(self, a: str) -> dict[str, _Result]:
+        if a not in self.group:
+            return self.edges[a]
+        return self.edges[a] | {
+            b: self.edge(a, b) for b in self.group[a].member_ids if a != b
+        }
+
+
 def suggest_best(
     candidates: Iterable[str],
     *,
     relations: Iterable[PairEvidence],
+    clusters: tuple[ExactCluster | DecodedCluster, ...] = (),
     observations: Iterable[CopyEvidence],
     policy: Literal[1] = 1,
 ) -> BestCopyDecision:
@@ -267,12 +334,29 @@ def suggest_best(
 
     Pass one set of files joined by ``same_picture`` or stronger pairs. Crops and
     other pictures do not belong in it: a pair without such a match, or without
-    any comparison, leaves the choice open.
+    any comparison, leaves the choice open. Give disjoint clusters in place
+    of their internal pairs. The remaining relations join distinct clusters
+    or single files.
     """
     ids = tuple(sorted(candidates))
     facts = {k: _Facts() for k in ids} | _inspect(ids, observations)
+    refs = {i for f in facts.values() for i in f.ids | f.screens}
+    if (
+        len(clusters) == 1
+        and isinstance(clusters[0], ExactCluster)
+        and tuple(sorted(clusters[0].member_ids)) == ids
+    ):
+        return BestCopyDecision(
+            policy_version=policy,
+            candidate_ids=ids,
+            preferred_ids=ids,
+            status=_TIE,
+            rule_results=(_BYTES.explain((ids[0], ids[1])),),
+            observation_ids=tuple(sorted(refs)),
+        )
     edges: _Graph = {k: {} for k in ids}
     losses: dict[str, set[str]] = {k: set() for k in ids}
+
     for pair in relations:
         a, b = pair.a, pair.b
         if a not in edges or b not in edges or b in edges[a]:
@@ -282,15 +366,15 @@ def suggest_best(
         if r.winner:
             losses[b if r.winner == a else a].add(r.winner)
     rows: list[RuleResult] = []
-    status, top = _decide(edges, losses, rows)
+    graph = _ClusterEdges(clusters, facts, edges, losses)
+    status, top = _decide(graph, losses, rows)
     for loser, wins in losses.items():
         if wins:
             winner = top[0] if top else min(wins)
             edge = min(winner, loser), max(winner, loser)
-            rows.append(edges[loser][winner].explain(edge))
+            rows.append(graph.edge(loser, winner).explain(edge))
     if status == Status.INSUFFICIENT_EVIDENCE:
         rows.append(_NEED_TWO if len(losses) < 2 else _INCOMPLETE)
-    refs = {i for f in facts.values() for i in f.ids | f.screens}
     return BestCopyDecision(
         policy_version=policy,
         candidate_ids=ids,
