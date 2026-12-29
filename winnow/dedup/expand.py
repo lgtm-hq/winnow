@@ -11,12 +11,20 @@ from winnow.dedup.compare import _Result
 from winnow.dedup.tiers import TIER_RULE_ID, TIER_RULE_VERSION, cap_screen_capture
 from winnow.dedup.verify import DEFAULT_COMPARISON_PROFILE
 from winnow.models import relations as rel
-from winnow.models.evidence import Claim, EvidenceSet, ParseStatus, observation_id
+from winnow.models.evidence import (
+    Claim,
+    EvidenceSet,
+    ParseStatus,
+    SourceKind,
+    observation_id,
+)
 from winnow.models.relations import PairEvidence, RelationReason
 from winnow.models.scan import ExactCluster, ScanFile
 
 _T = TypeVar("_T")
 _Group = ExactCluster | str
+_NOT_METADATA = {Claim.SCREEN_CAPTURE, Claim.MEDIA_TYPE, Claim.CONTAINER}
+"""What winnow found out about a file, not what somebody stored in it."""
 
 
 class Remeasure(NamedTuple):
@@ -80,7 +88,9 @@ def _members(group: _Group, good: Mapping[str, ScanFile]) -> list[_Member]:
                 metadata = {
                     o.locator: o.raw
                     for o in facts.observations
-                    if o.claim is not Claim.SCREEN_CAPTURE and o.raw is not None
+                    if o.claim not in _NOT_METADATA
+                    and o.source is not SourceKind.FILENAME
+                    and o.raw is not None
                 }
         members.append(_Member(key, s, markers, metadata))
     if len({m.snapshots.before.size for m in members}) > 1:
@@ -171,7 +181,10 @@ def _changes(p: PairEvidence, *, reverse: bool) -> _Direction | None:
             measurements=m,
             warnings=result.warnings,
         )
-    outcome = rel.judge_picture(m, bounds=p.bounds) if m and p.bounds else None
+    visual = p.method is rel.ComparisonMethod.ALIGNED_PICTURE
+    outcome = (
+        rel.judge_picture(m, bounds=p.bounds) if visual and m and p.bounds else None
+    )
     if outcome:
         fields.update(outcome.model_dump())
     return fields, outcome
@@ -199,9 +212,23 @@ def _derive(
 
 
 def between(
-    measured: PairEvidence, first: _Group, second: _Group, good: Mapping[str, ScanFile]
+    measured: PairEvidence,
+    first: _Group,
+    second: _Group,
+    good: Mapping[str, ScanFile],
+    *,
+    settled: bool = False,
 ) -> CopyPairs[PairEvidence | Remeasure]:
-    """Expand a compare_images result. A singleton is given by its snapshot ID."""
+    """Expand a compare_images result. A singleton is given by its snapshot ID.
+
+    A comparison that did not finish can be the fault of one file on the disk, so
+    it says nothing about the copies. Compare another member first, and set
+    ``settled`` when that did not finish either.
+
+    Raises:
+        ValueError: If the pair does not join the two groups, or its result says
+            nothing about other members.
+    """
     if measured.a in _ids(second):
         first, second = second, first
     if (
@@ -210,7 +237,15 @@ def between(
         or set(_ids(first)).intersection(_ids(second))
     ):
         raise ValueError("measurement must join two disjoint groups")
-    if measured.reason in (RelationReason.FILE_CHANGED, RelationReason.CANDIDATE_CAP):
+    unfinished = (
+        measured.reason is RelationReason.INCOMPLETE
+        and measured.measurements is None
+        and not settled
+    )
+    if unfinished or measured.reason in (
+        RelationReason.FILE_CHANGED,
+        RelationReason.CANDIDATE_CAP,
+    ):
         raise ValueError("no reusable comparison")
     for group, digest in (
         (first, measured.byte_digest_a),

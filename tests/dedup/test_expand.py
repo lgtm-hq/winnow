@@ -16,9 +16,16 @@ from tests.relation_support import CONTENT
 from winnow.dedup.compare import compare_images
 from winnow.dedup.expand import Remeasure, between, within
 from winnow.dedup.finder import CandidateBatch, CandidatePair
+from winnow.media.evidence import collect_evidence
+from winnow.media.readers import ExifReader
 from winnow.models import evidence as ev
 from winnow.models.media import MediaType
-from winnow.models.relations import MetadataDifference, PairEvidence, RelationTier
+from winnow.models.relations import (
+    MetadataDifference,
+    PairEvidence,
+    RelationReason,
+    RelationTier,
+)
 from winnow.models.scan import FileInspection
 from winnow.pipeline.scan import find_exact, scan_inventory
 
@@ -39,6 +46,7 @@ def _pictures(a: Path, b: Path, case: str) -> None:
         _export(photo).save(b)
     elif case == "map":
         extra = Image.new("RGB", (64, 48), "grey")
+        photo.save(a, icc_profile=b"other")
         photo.save(b, "MPO", save_all=True, append_images=[extra], icc_profile=b"bad")
     elif case in ("unsupported", "both"):
         if case == "both":
@@ -91,6 +99,11 @@ def test_every_representative(tmp_path: Path, case: str) -> None:
             _observation(claim=ev.Claim.SCREEN_CAPTURE, origin=path, id=i)
             for i in markers.get(path, ())
         )
+        # A marker that cannot be read is no marker.
+        damaged = _observation(
+            claim=ev.Claim.SCREEN_CAPTURE, origin=path, status=ev.ParseStatus.MALFORMED
+        )
+        observations += (damaged,)
         facts = ev.EvidenceSet(
             snapshot=row.snapshot, observations=observations, issues=()
         )
@@ -104,7 +117,7 @@ def test_every_representative(tmp_path: Path, case: str) -> None:
         expected[pair.a, pair.b] = pair
     for measured in expected.values():
         for one, two in ((x, y), (y, x)):
-            pairs = between(measured, one, two, good)
+            pairs = between(measured, one, two, good, settled=True)
             assert_that(len(pairs)).is_equal_to(4)
             assert_that({(p.a, p.b) for p in pairs}).is_equal_to(set(expected))
             assert_that(list(pairs)).is_equal_to(list(pairs))
@@ -115,11 +128,13 @@ def test_every_representative(tmp_path: Path, case: str) -> None:
                 else:
                     assert_that(p).is_equal_to(expected[p.a, p.b])
         single = measured.a if measured.a in y.member_ids else measured.b
-        singles = list(between(measured, x, single, good))
+        singles = list(between(measured, x, single, good, settled=True))
         assert_that(singles).is_equal_to([p for p in pairs if single in (p.a, p.b)])
         remaining = {i: f for i, f in good.items() if i != measured.a}
-        assert_that(len(between(measured, x, y, remaining))).is_equal_to(2)
-        for p in between(measured, x, y, remaining):
+        assert_that(len(between(measured, x, y, remaining, settled=True))).is_equal_to(
+            2
+        )
+        for p in between(measured, x, y, remaining, settled=True):
             assert_that((p.a, p.b)).does_not_contain(measured.a)
 
 
@@ -157,3 +172,81 @@ def test_inside(tmp_path: Path) -> None:
     tagged = ab.model_copy(update={"streams_a": (CONTENT,)})
     _, turned = between(tagged, side, ab.b, good)
     assert_that(turned).is_equal_to(bc.model_copy(update={"streams_b": (CONTENT,)}))
+
+
+def test_unfit_results_and_files(tmp_path: Path) -> None:
+    """A result about one file only is never passed on, nor is a failed file used."""
+    entries = []
+    for name in "abcd":
+        path = tmp_path / name
+        path.write_bytes(b"same")
+        entries.append((ev.FileSnapshot.from_stat(path, path.stat()), MediaType.IMAGE))
+    inventory = find_exact(scan_inventory(tmp_path, entries))
+    (cluster,) = inventory.exact_clusters
+    good = {}
+    for number, row in enumerate(inventory.files):
+        tag = _observation(claim=ev.Claim.DEVICE, raw=row.path.name, locator="camera")
+        problem = ev.ReadIssue(reader="exif", status="failed", message="cut")
+        facts = ev.EvidenceSet(
+            snapshot=row.snapshot,
+            observations=(tag,),
+            issues=(problem,) if number == 1 else (),
+        )
+        read = FileInspection(evidence=facts, capture=None, metadata_read=number != 2)
+        good[row.id or ""] = row.inspected(read)
+    # The first and last were read in full, the second with a problem, the third not.
+    differences = [p.metadata_differences for p in within(cluster, good)]
+    assert_that([d for d in differences if d]).is_length(1)
+    broken = cluster.member_ids[0]
+    failed = good[broken].model_copy(update={"read_failure": "gone"})
+    left = within(cluster, good | {broken: failed})
+    assert_that(len(left)).is_equal_to(3)
+    assert_that([p for p in left if broken in (p.a, p.b)]).is_empty()
+    pair = next(iter(left))
+    side = cluster.model_copy(
+        update={"member_ids": tuple(i for i in cluster.member_ids if i != pair.a)}
+    )
+    for reason in ("file_changed", "candidate_cap", "incomplete"):
+        update = {"reason": RelationReason(reason), "tier": None}
+        unfit = pair.model_copy(update=update)
+        with pytest.raises(ValueError, match="no reusable"):
+            between(unfit, pair.a, side, good)
+    assert_that(len(between(unfit, pair.a, side, good, settled=True))).is_equal_to(3)
+
+
+def test_only_stored_metadata_can_differ(tmp_path: Path) -> None:
+    """The name and the detected type of a file are no metadata of the picture."""
+    tags = Image.Exif()
+    tags[271] = "Camera"
+    first, second, other = [tmp_path / n for n in ("a.jpg", "b.jpeg", "c.png")]
+    _family_picture(1).resize((256, 192)).save(first, exif=tags)
+    second.write_bytes(first.read_bytes())
+    _family_picture(1).resize((256, 192)).save(other)
+    good = {}
+    entries = [
+        (ev.FileSnapshot.from_stat(p, p.stat()), MediaType.IMAGE)
+        for p in (first, second, other)
+    ]
+    inventory = find_exact(scan_inventory(tmp_path, entries))
+    for row in inventory.files:
+        facts = collect_evidence(tmp_path / row.path, readers=[ExifReader()])
+        facts = facts.model_copy(update={"snapshot": row.snapshot})
+        result = FileInspection(evidence=facts, capture=None, metadata_read=True)
+        good[row.id or ""] = row.inspected(result)
+    (cluster,) = inventory.exact_clusters
+    (pair,) = within(cluster, good)
+    assert_that(pair.metadata_differences).is_empty()
+    (measured,) = [
+        p
+        for p in compare_images(
+            {tmp_path / f.path: f.snapshot for f in inventory.files if f.snapshot},
+            [CandidateBatch((CandidatePair(first, other, MediaType.IMAGE, 0, 64),))],
+        )
+    ]
+    last = inventory.files[-1].id or ""
+    for derived in between(measured, cluster, last, good):
+        if not isinstance(derived, PairEvidence):
+            raise AssertionError(derived)
+        names = [d.name for d in derived.metadata_differences]
+        assert_that(names).is_length(1)
+        assert_that(names[0]).contains("Make")
