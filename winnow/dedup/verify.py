@@ -28,7 +28,7 @@ from winnow.models.relations import (
 # resizes was family-1/upscaled-2x-stripped.
 DEFAULT_COMPARISON_PROFILE: Final = ComparisonProfile(
     id="strictest",
-    version=1,
+    version=2,
     hash_profile_id="orientation",
     hash_profile_version=1,
     min_coverage=0.9520833333333334,
@@ -94,7 +94,7 @@ def _judge(
     for paper in ("white", "black") if transparent else ("white",):
         a, b = _on_paper(first, paper), _on_paper(second, paper)
         measured = measure_picture_pair(
-            a, b, tone_curve_points=profile.tone_curve_points
+            a, b, tone_curve_points=profile.tone_curve_points, bounds=profile
         )
         outcome = judge_picture(measured, bounds=profile)
         flat = outcome.status == ComparisonStatus.INCONCLUSIVE and _alike(a, b)
@@ -104,6 +104,7 @@ def _judge(
         key=lambda r: (
             r[1].tier != RelationTier.SAME_PICTURE,
             r[0].changed_area_unmapped or 0.0,
+            r[0].frame_match is None,
         ),
     )
 

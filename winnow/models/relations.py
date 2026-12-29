@@ -75,6 +75,11 @@ FULL_COVERAGE: Final[float] = 0.985
 640x480, which is how exactly an alignment is known."""
 
 
+MAX_CORNER_ERROR_PX: Final = 0.6
+"""Direct corner agreement on 340 generated copies reached 0.508 pixels.
+Larger drift on sparse skies needs a full-frame comparison."""
+
+
 class RelationTier(StrEnum):
     """What was established about a pair, declared strongest first."""
 
@@ -423,6 +428,8 @@ class PictureMeasurements(BaseModel):
         complete: Whether the verification ran to its end.
         shared_region: Whether a region both pictures share was verified.
         transform: The fitted mapping, or ``None`` when no allowed one was found.
+        frame_match: Frame established by fitted corners or a full-frame check.
+        corner_error_px: Largest edge displacement in smaller-picture pixels.
         coverage_a: Share of picture ``a`` that lies in the shared region.
         coverage_b: Share of picture ``b`` that lies in the shared region.
         tone_map: The fitted global colour mapping.
@@ -439,6 +446,8 @@ class PictureMeasurements(BaseModel):
     complete: StrictBool
     shared_region: StrictBool
     transform: PictureTransform | None = None
+    frame_match: Literal["corners", "full_frame"] | None = None
+    corner_error_px: Annotated[float, Field(ge=0)] | None = None
     coverage_a: Fraction01 | None = None
     coverage_b: Fraction01 | None = None
     tone_map: ToneMap | None = None
@@ -447,6 +456,14 @@ class PictureMeasurements(BaseModel):
     changed_boxes: tuple[PixelBox, ...] = ()
     structure_retained: Fraction01 | None = None
     axis_scale_ratio: Stretch | None = None
+
+    @property
+    def covered_without_changes(self) -> bool:
+        """Both pictures covered with no residual, before and after mapping."""
+        return (
+            min(self.coverage_a or 0, self.coverage_b or 0) >= FULL_COVERAGE
+            and self.changed_area == self.changed_area_unmapped == 0
+        )
 
     @field_validator("changed_boxes")
     @classmethod
@@ -805,14 +822,17 @@ class PairEvidence(PassOutcome):
         "nothing changed". It is never proof that two files are interchangeable:
         that takes an exact tier. A resized, re-encoded, turned or mirrored copy is
         unchanged. So is what the measurement cannot see: a change of brightness of
-        about 3 percent, another range of 16-bit greyscale, a rim of up to about
-        1 percent of the picture, an edit that a small copy no longer shows, and
-        the limits of :func:`winnow.dedup.measure.measure_picture_pair`.
+        about 3 percent, another range of 16-bit greyscale, an edge shift measured
+        at most 0.6 pixels at the smaller scale, or an edit lost on resizing.
+        Even a larger shift can pass if the full-frame comparison misses the
+        lost strip and the displacement of the remaining detail. See the limits
+        of :func:`winnow.dedup.measure.measure_picture_pair`.
 
         Returns:
             True for an exact tier, or for ``same_picture`` with both pictures
-            covered and no changed area, with and without the tone map. False also
-            when it is unknown.
+            covered, the same frame established and no changed area, with and
+            without the tone map. False also when it is unknown, as in older
+            results without these numbers.
         """
         if self.tier in (RelationTier.IDENTICAL_BYTES, RelationTier.IDENTICAL_CONTENT):
             return True
@@ -820,10 +840,9 @@ class PairEvidence(PassOutcome):
         return (
             self.tier == RelationTier.SAME_PICTURE
             and measured is not None
-            and min(measured.coverage_a or 0.0, measured.coverage_b or 0.0)
-            >= FULL_COVERAGE
-            and measured.changed_area == 0
-            and self.colours_changed is False
+            and measured.frame_match is not None
+            and measured.corner_error_px is not None
+            and measured.covered_without_changes
         )
 
     @model_validator(mode="after")

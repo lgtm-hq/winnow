@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from io import BytesIO
 from itertools import combinations
 from pathlib import Path
 from typing import Any
@@ -284,7 +285,7 @@ def test_an_opaque_picture_with_an_alpha_channel_is_measured_once(
     assert_that(calls).is_length(1)
 
 
-@pytest.mark.parametrize("rows", [18, 10])
+@pytest.mark.parametrize("rows", [18, 10, 4, 1])
 def test_a_strip_cut_off_or_added_is_a_change(rows: int) -> None:
     """The strip may hold the only date or price, though the rest is the same."""
     whole = _family_picture(1)
@@ -292,6 +293,12 @@ def test_a_strip_cut_off_or_added_is_a_change(rows: int) -> None:
     pair = _verify(whole, cut)
     assert_that(pair.tier).is_equal_to(RelationTier.SAME_PICTURE)
     assert_that(pair.unchanged).is_false()
+    if pair.measurements is None:
+        raise AssertionError("missing geometry")
+    assert_that(pair.measurements.frame_match).is_none()
+    assert_that(pair.measurements.corner_error_px).is_close_to(rows, 0.1)
+    if rows == 1:
+        assert_that(_verify(cut, whole).unchanged).is_false()
 
 
 def test_a_changed_file_says_nothing_about_colours() -> None:
@@ -463,3 +470,55 @@ def test_strictest_profile_from_generated_controls(
     assert_that(profile.min_structure).is_close_to(
         (max(flat) + min(positives)) / 2, 1e-6
     )
+
+
+def test_preserving_shape_cannot_hide_a_cut() -> None:
+    """A missing rim or a strip stretched back to size moves the corners."""
+    whole = _family_picture(1)
+    rim = whole.crop((1, 1, 639, 479))
+    stretched = whole.crop((0, 0, 640, 478)).resize(whole.size)
+    for cut in (rim, stretched):
+        assert_that(_verify(whole, cut).unchanged).is_false()
+    turned = whole.resize((305, 229)).transpose(Image.Transpose.ROTATE_90)
+    assert_that(_verify(whole, turned).unchanged).is_true()
+
+
+def test_sky_jpeg_keeps_the_frame() -> None:
+    """The fit can drift in a clear sky even when the frame is unchanged."""
+    rng = np.random.default_rng(6)
+    g = np.linspace(0, 1, 480)[:, None, None]
+    sky = (1 - g) * [90, 140, 220] + g * [225, 215, 205]
+    image = Image.fromarray(np.broadcast_to(sky, (480, 640, 3)).astype("u1"))
+    draw = ImageDraw.Draw(image)
+    hills = [(x * 640 / 12, 480 * (0.75 + 0.15 * rng.random())) for x in range(13)]
+    draw.polygon([(0, 480), *hills, (640, 480)], fill=(40, 60, 40))
+    for _ in range(12):
+        x, y = rng.random() * 640, 480 * (0.8 + 0.2 * rng.random())
+        colour = tuple(rng.integers(256, size=3).tolist())
+        draw.rectangle((x, y, x + 9.6, y + 19.2), fill=colour)
+    buf = BytesIO()
+    image.save(buf, "JPEG", quality=40)
+    with Image.open(buf) as saved:
+        pair = _verify(image, saved.convert("RGB"))
+    assert_that(pair.unchanged).is_true()
+    assert_that(pair.measurements).has_frame_match("full_frame")
+
+
+def test_rounded_export_keeps_the_frame() -> None:
+    """Rounding the height to a multiple of eight need not lose any rows."""
+    source = _family_picture(1).resize((1279, 853), Image.Resampling.LANCZOS)
+    copy = source.resize((640, 424), Image.Resampling.LANCZOS)
+    assert_that(_verify(source, copy).unchanged).is_true()
+    tiny = _verify(source, source.resize((120, 80)))
+    assert_that(tiny.measurements).has_frame_match("corners")
+
+
+def test_missing_text_in_a_plain_margin() -> None:
+    """A date in the top margin can fall entirely outside the fitted overlap."""
+    sheet = Image.new("RGB", (1280, 960), "white")
+    sheet.paste(_family_picture(1), (320, 240))
+    ImageDraw.Draw(sheet).text((50, 0), "12 Dec 2025", fill="black")
+    pair = _verify(sheet, sheet.crop((0, 13, 1280, 960)))
+    assert_that(pair.tier).is_equal_to(RelationTier.SAME_PICTURE)
+    assert_that(pair.measurements).has_covered_without_changes(True)
+    assert_that(pair.unchanged).is_false()

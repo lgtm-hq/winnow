@@ -153,13 +153,19 @@ def test_cold_warm_cache_single_decode_and_corrupt_row_recovery(
         # Corrupt, empty, duplicate, unknown-name, and wrong-algorithm rows recover.
         tile_key = CacheKey.from_file(photo_path, hasher.tile_cache_algorithm())
         good_digest = cold.hashed[0].tile_hashes[0][1].serialize()
-        bad_rows = (
+        bad_rows: tuple[str, ...] = (
             "",
             "malformed",
             f"1:unknown={good_digest}",
             f"2:c90={good_digest},c90={good_digest}",
             f"1:c90={HashAlgorithm.DHASH.value}:8:0000000000000000",
             f"2:c90={good_digest}",
+        )
+        header = (cache.get(tile_key) or "").rsplit("|", 1)[0] + "|"
+        bad_rows += tuple(header + row for row in bad_rows) + (
+            "640x480||none",
+            f"480x480|{good_digest}|none",
+            "bad||none",
         )
         for expected_decodes, broken in enumerate(bad_rows, start=5):
             cache.set(tile_key, broken)
@@ -223,3 +229,73 @@ def test_hash_candidate_files_rejects_invalid_workers() -> None:
     """``hash_candidate_files`` raises ``HashError`` when ``workers < 1``."""
     with pytest.raises(HashError):
         hash_candidate_files([], hashers={}, keys=CandidateKeyOptions(), workers=0)
+
+
+def test_square_ignores_detail_gate_and_uses_displayed_pixels() -> None:
+    """The extra pHash matches a direct full-size crop, including odd offsets."""
+    hasher = ImageHasher()
+    for image in (_family_picture(5).resize((645, 480)), _stripes(horizontal=True)):
+        displayed = image.transpose(Image.Transpose.ROTATE_270)
+        exif = Image.Exif()
+        exif[274] = 6
+        image.info["exif"] = exif.tobytes()
+        side = displayed.width
+        y = (displayed.height - side) // 2
+        box = (0, y, side, y + side)
+        square = hasher.hash_candidate_keys(image, include_tiles=True).square
+        if square is None:
+            raise AssertionError("missing square")
+        assert_that(square.box).is_equal_to(box)
+        assert_that(square.digest).is_equal_to(
+            hasher.hash_candidate_keys(displayed.crop(box)).upright
+        )
+    for height in (1078, 1079, 1080):
+        plain = Image.new("L", (1080, height))
+        key = hasher.hash_candidate_keys(plain, include_tiles=True).square
+        if key is None:
+            raise AssertionError("missing square size")
+        assert_that(key.digest is None).is_equal_to(height >= 1079)
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_complete_old_tiles_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retry: bool
+) -> None:
+    """Reuse a valid v1 snapshot without repeating upright or fixed tile work."""
+    path = tmp_path / "source.png"
+    photo = _family_picture(1)
+    photo.save(path)
+    hasher = ImageHasher()
+    expected = hasher.hash_candidate_keys(photo, include_tiles=True)
+    newer = _family_picture(2)
+    result = (
+        hasher.hash_candidate_keys(newer, include_tiles=True) if retry else expected
+    )
+    old = CacheKey.from_file(path, f"{hasher.cache_algorithm}:tiles-v1")
+    calls: list[tuple[int, int]] = []
+    original = ImageHasher._hash_gray
+
+    def counted(self: ImageHasher, image: Image.Image) -> Any:
+        if retry and not calls:
+            newer.save(path)
+        calls.append(image.size)
+        return original(self, image)
+
+    monkeypatch.setattr(ImageHasher, "_hash_gray", counted)
+    with HashCache(tmp_path / "cache.db") as cache:
+        upright = replace(old, algorithm=hasher.cache_algorithm)
+        cache.set(upright, expected.upright.serialize())
+        tiles = ",".join(f"{n}={h.serialize()}" for n, h in expected.tiles)
+        cache.set(old, f"{len(expected.tiles)}:{tiles}")
+        for warm in (False, True):
+            got = hash_candidate_files(
+                [_media(path)],
+                hashers={MediaType.IMAGE: hasher},
+                keys=CandidateKeyOptions(tiles=True),
+                cache=cache,
+            ).hashed[0]
+            assert_that(got.from_cache).is_equal_to(warm)
+            assert_that(got.perceptual_hash).is_equal_to(result.upright)
+            assert_that(got.tile_hashes).is_equal_to(result.tiles)
+            assert_that(got.square).is_equal_to(result.square)
+            assert_that(calls).is_length(3 + len(result.tiles) if retry else 1)

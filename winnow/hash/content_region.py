@@ -12,7 +12,7 @@ if TYPE_CHECKING:
     from winnow.hash.image_hasher import PerceptualHash
 
 CONTENT_REGION_KEY_VERSION: Final[int] = 1
-TILE_KEY_VERSION: Final[int] = 1
+TILE_KEY_VERSION: Final[int] = 2
 
 TILE_BOXES: Final[tuple[tuple[str, tuple[float, float, float, float]], ...]] = (
     ("c90", (0.05, 0.05, 0.95, 0.95)),
@@ -38,6 +38,24 @@ TILE_INDEX: Final[dict[str, int]] = {name: i for i, name in enumerate(TILE_NAMES
 
 
 @dataclass(frozen=True, slots=True)
+class SquareKey:
+    """Displayed size and centred pHash. Square exports use their upright hash."""
+
+    size: tuple[int, int]
+    digest: PerceptualHash | None = None
+
+    @property
+    def box(self) -> tuple[int, int, int, int] | None:
+        """Allow one rounding pixel (1080 by 1079), independent of resolution."""
+        w, h = self.size
+        if abs(w - h) <= 1:
+            return None
+        side = min(w, h)
+        x, y = (w - side) // 2, (h - side) // 2
+        return x, y, x + side, y + side
+
+
+@dataclass(frozen=True, slots=True)
 class CandidateHashes:
     """Candidate perceptual hashes computed from one decoded image."""
 
@@ -45,6 +63,7 @@ class CandidateHashes:
     orientations: tuple[tuple[int, PerceptualHash], ...] = ()
     content_region: PerceptualHash | None = None
     tiles: tuple[tuple[str, PerceptualHash], ...] = ()
+    square: SquareKey | None = None
 
 
 def _shrink_gray(image: Image.Image) -> Image.Image:

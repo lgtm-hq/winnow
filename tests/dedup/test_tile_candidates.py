@@ -13,12 +13,12 @@ import pytest
 from assertpy import assert_that
 
 import winnow.hash as wh
-from scripts.relationship_cases import PINNED, _numbers
+from scripts.relationship_cases import PINNED, _family_picture, _numbers
 from tests.relationship_support import GeneratedCases
 from winnow.dedup import DuplicateFinder, HashedFile, hashed_files_from_batch
 from winnow.dedup._band_index import BandIndex, tile_pairs
 from winnow.exceptions import DuplicateError
-from winnow.hash.content_region import TILE_INDEX
+from winnow.hash.content_region import TILE_INDEX, SquareKey
 from winnow.models.enums import HashAlgorithm
 from winnow.models.media import MediaFile, MediaType
 
@@ -41,6 +41,19 @@ def _f(n: str, up: int, **kw: Any) -> HashedFile:
     ts = tuple((k, f"phash:{s}:{v:0{w}x}") for k, v in (kw.get("t") or {}).items())
     c = None if cr is None else f"phash:{s}:{cr:0{w}x}"
     return HashedFile(Path(n), f"phash:{s}:{up:0{w}x}", _MT, None, None, os_, c, ts)
+
+
+def _square_proposals(
+    xs: list[HashedFile], up: list[int], a: int, b: int
+) -> list[tuple[int, int, int, str, str, None]]:
+    """Check both directions directly, outside the band index."""
+    for src, dst, side in ((a, b, "a"), (b, a, "b")):
+        crop, target = xs[src].square, xs[dst].square
+        if crop and crop.digest and target and target.digest is None:
+            distance = (int(crop.digest.digest, 16) ^ up[dst]).bit_count()
+            if distance <= 4:
+                return [(distance, 20 + 2 * len(TILE_INDEX), 0, "square", side, None)]
+    return []
 
 
 def _exhaustive(files: list[HashedFile], threshold: int) -> dict[Any, Any]:
@@ -80,6 +93,7 @@ def _exhaustive(files: list[HashedFile], threshold: int) -> dict[Any, Any]:
                 if oc is not None:
                     rank = 20 + len(TILE_INDEX) + i
                     cs.append(((v ^ oc).bit_count(), rank, sd, "tile", nm, n))
+        cs.extend(_square_proposals(xs, up, a, b))
         d, code, _, key, side, tile = min(cs, key=lambda x: x[:3])
         if d <= threshold:
             row = (d, code if code < 16 else 1, key, side, tile)
@@ -135,6 +149,16 @@ def _dataset(kind: str) -> list[HashedFile]:
         data = bytes(next(stream) for _ in range((width + 7) // 8))
         return int.from_bytes(data, "big") & ((1 << width) - 1)
 
+    if kind == "squares":
+        files = _dataset("many")
+        for i, item in enumerate(files):
+            if i % 3:
+                probe = wh.PerceptualHash.deserialize(files[-1 - i].perceptual_hash)
+                square = SquareKey((600, 400), probe)
+            else:
+                square = SquareKey((400, 400))
+            files[i] = replace(item, square=square)
+        return files
     if kind == "equal":
         return [
             _f("/e0", 0, o={2: 0xFF}, cr=0xF0F, t={"c90": 0xAAAA, "tl70": 0}),
@@ -154,7 +178,7 @@ def _dataset(kind: str) -> list[HashedFile]:
     return out
 
 
-@pytest.mark.parametrize("kind", ["equal", "spread", "wide", "many"])
+@pytest.mark.parametrize("kind", ["equal", "spread", "wide", "many", "squares"])
 @pytest.mark.parametrize("threshold", [0, 1, 4, 8])
 @pytest.mark.parametrize("cap", [None, 2])
 def test_tile_candidates_match_exhaustive(
@@ -277,3 +301,61 @@ def test_untiled_order_and_cap() -> None:
     assert_that([str(p.path_a) + str(p.path_b) for p in overflow]).is_equal_to(
         ["01", "13", "23", "34"]
     )
+
+
+def test_centred_square_candidate(tmp_path: Path) -> None:
+    """A full-resolution square proposes its precise source box even on cache hits."""
+    source = _family_picture(2).resize((641, 480))
+    box = (80, 0, 560, 480)
+    paths = (tmp_path / "wide.png", tmp_path / "square.png")
+    source.save(paths[0])
+    source.crop(box).save(paths[1])
+    kw: dict[str, Any] = {"media_type": _MT, "creation_date": _NOW}
+    files = [
+        MediaFile(path=p, size_bytes=p.stat().st_size, extension="png", **kw)
+        for p in paths
+    ]
+    keys = wh.CandidateKeyOptions(orientations=True, tiles=True)
+    hs = {_MT: wh.ImageHasher()}
+    with wh.HashCache(tmp_path / "cache.db") as cache:
+        for warm in (False, True):
+            batch = wh.hash_candidate_files(files, hashers=hs, cache=cache, keys=keys)
+            assert_that([x.from_cache for x in batch.hashed]).is_equal_to([warm, warm])
+            kept, _ = _run(DuplicateFinder(threshold=0), hashed_files_from_batch(batch))
+            assert_that(kept).is_length(1)
+            pair = kept[0]
+            assert_that((pair.key, pair.key_side, pair.crop_box)).is_equal_to(
+                ("square", "b", box)
+            )
+
+
+def test_square_limits_targets_and_overflow(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Compare only upright square targets and retain the closest eligible reason."""
+    probe = wh.PerceptualHash(HashAlgorithm.PHASH, 8, "0" * 16)
+    wide = replace(_f("a", 2**64 - 1, s=8), square=SquareKey((501, 300), probe))
+    target = replace(_f("b", 15, s=8), square=SquareKey((1079, 1080)))
+    far = replace(_f("c", 31, s=8), square=SquareKey((100, 100)))
+    exact = replace(_f("d", 0, s=8), square=SquareKey((200, 200)))
+    finder = DuplicateFinder(threshold=8)
+    for limit in (0, 3, 4, 8):
+        f = DuplicateFinder(threshold=limit)
+        assert_that(len(_run(f, [wide, target])[0])).is_equal_to(int(limit >= 4))
+        assert_that(_run(f, [wide, far])[0]).is_empty()
+    kept, overflow = _run(finder, [target, wide, exact], max_candidates_per_file=1)
+    assert_that([(p.key, p.distance) for p in kept]).is_equal_to([("square", 0)])
+    assert_that(sorted(p.key for p in overflow)).is_equal_to(["square", "upright"])
+    assert_that(overflow[-1].distance).is_equal_to(4)
+    other = replace(_f("e", 2**32 - 1, s=8, cr=0, o={2: 0}), square=exact.square)
+    assert_that(_run(finder, [wide, other])[0]).is_empty()
+    for bits, want in ((4, "upright"), (6, "square")):
+        close = replace(_f("a", 15 ^ (2**bits - 1), s=8), square=wide.square)
+        (pair,) = _run(finder, [close, target])[0]
+        assert_that(pair.key).is_equal_to(want)
+    fallback = replace(_f("a", 31 ^ 255, s=8), square=wide.square)
+    assert_that(_run(finder, [fallback, far])[0][0].key).is_equal_to("upright")
+
+    def unexpected(*args: Any) -> None:
+        raise AssertionError("no square targets")
+
+    monkeypatch.setattr("winnow.dedup._orientation_candidates.tile_pairs", unexpected)
+    assert_that(_run(finder, [wide, replace(exact, square=wide.square)])[0]).is_empty()
