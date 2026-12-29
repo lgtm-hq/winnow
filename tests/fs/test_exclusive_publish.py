@@ -319,8 +319,13 @@ def test_other_spelling_works_where_the_exclusive_rename_refuses(
     if not os.path.lexists(dest):
         pytest.skip("this folder tells upper and lower case apart")
 
+    real_rename = _exclusive_rename.rename_exclusive
+
     def refuse(source: Path, destination: Path) -> None:
-        """Answer as that system does."""
+        """Answer as that system does, which looks for the target's name first."""
+        if answer is FileExistsError and not os.path.lexists(destination):
+            real_rename(source, destination)
+            return
         raise answer(errno.EEXIST, "refused", str(destination))
 
     monkeypatch.setattr(_exclusive_rename, "rename_exclusive", refuse)

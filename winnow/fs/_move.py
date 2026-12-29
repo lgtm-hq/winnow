@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import platform
 import os
 import shutil
 import stat
@@ -682,12 +683,50 @@ def _is_other_spelling(source: Path, destination: Path) -> bool:
     """Return whether both names are the only name of one entry.
 
     Linux calls the target taken when only upper and lower case change, and macOS
-    when only the Unicode form does. Nothing else can be there then, so an
-    ordinary rename is safe, also where no exclusive one exists.
+    when only the Unicode form does. Nothing else can be there then.
     """
     status = source.lstat()
     only_name = stat.S_ISDIR(status.st_mode) or status.st_nlink < 2
     return only_name and same_entry(source, destination)
+
+
+def _rename_to_vacant(
+    *,
+    source: Path,
+    destination: Path,
+    staging: _MoveStaging,
+) -> None:
+    """Rename the source straight to a vacant target, or to another spelling.
+
+    Args:
+        source: Source path to move.
+        destination: Target that was vacant when checked.
+        staging: Staging state to record the outcome in.
+
+    Raises:
+        OSError: When the rename fails, or the target is taken by now.
+    """
+    staging.moved = record_entry(source, folder=staging.destination_folder)
+    try:
+        _exclusive_rename.rename_exclusive(source, destination)
+    except _exclusive_rename.ExclusiveRenameUnsupportedError:
+        # Linux answers an ordinary rename with success here and does nothing.
+        if platform.system() == "Linux" or not _is_other_spelling(source, destination):
+            raise
+        source.replace(destination)
+    except FileExistsError:
+        if not _is_other_spelling(source, destination):
+            raise
+        staging.temp_path = temporary_path(destination)
+        source.replace(staging.temp_path)
+        staging.source_moved_to_temp = True
+        return
+    staging.source_moved_to_temp = True
+    staging.destination_replaced = True
+    staging.moved = staging.moved.published_at(destination)
+    sync_directory(destination.parent)
+    if source.parent != destination.parent:
+        sync_directory(source.parent)
 
 
 def _stage_source_into_temp(
@@ -714,19 +753,7 @@ def _stage_source_into_temp(
     staging.source_touched = True
     try:
         if vacant:
-            staging.moved = record_entry(source, folder=staging.destination_folder)
-            try:
-                _exclusive_rename.rename_exclusive(source, destination)
-            except (FileExistsError, _exclusive_rename.ExclusiveRenameUnsupportedError):
-                if not _is_other_spelling(source, destination):
-                    raise
-                source.replace(destination)
-            staging.source_moved_to_temp = True
-            staging.destination_replaced = True
-            staging.moved = staging.moved.published_at(destination)
-            sync_directory(destination.parent)
-            if source.parent != destination.parent:
-                sync_directory(source.parent)
+            _rename_to_vacant(source=source, destination=destination, staging=staging)
         else:
             staging.temp_path = temporary_path(destination)
             source.replace(staging.temp_path)
