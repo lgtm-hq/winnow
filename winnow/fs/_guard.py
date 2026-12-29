@@ -37,7 +37,7 @@ class BackupConflict(OSError):
         self.paths = (path, held, backup)
 
 
-def _rename_to_free(source: Path, target: Path) -> None:
+def rename_to_free(source: Path, target: Path) -> None:
     """Rename exclusively, or right after a look where the volume cannot do that."""
     try:
         _exclusive_rename.rename_exclusive(source, target)
@@ -74,15 +74,15 @@ def take_backed(
 ) -> Path:
     """Take an entry for deletion or replacement without occupying another name."""
     held = temporary_path(path)
-    _rename_to_free(path, held)
+    rename_to_free(path, held)
     try:
         if not _matches(held, backup, undo, ledger):
             raise BackupConflict(path, held, backup)
         if staged is not None:
-            _rename_to_free(staged, path)
+            rename_to_free(staged, path)
     except BaseException:  # An interrupt during a long comparison counts too.
         try:
-            _rename_to_free(held, path)
+            rename_to_free(held, path)
         except OSError as error:
             raise BackupConflict(path, held, backup) from error
         raise
@@ -115,8 +115,13 @@ def replace_backed(
         or not _exclusive_rename.exchange(staged, path)
     ):
         return take_backed(path, backup=backup, undo=undo, ledger=ledger, staged=staged)
-    if _matches(staged, backup, undo, ledger):
-        return staged
+    interrupted = None
+    try:
+        if _matches(staged, backup, undo, ledger):
+            return staged
+    except KeyboardInterrupt as stop:
+        # The caller takes the private name for the new entry: swap back first.
+        interrupted = stop
 
     try:
         if (
@@ -136,6 +141,8 @@ def replace_backed(
             retained_paths=(path, staged, backup),
             details={"error": str(error)},
         ) from error
+    if interrupted is not None:
+        raise interrupted
     raise BackupConflict(path, path, backup)
 
 

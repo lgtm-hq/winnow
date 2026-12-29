@@ -231,6 +231,13 @@ class FileSystemTransaction:
         nothing (rollback restores it by renaming back), so backing up the
         source would double I/O for every move.
 
+        Between devices the system copy is flushed and verified before
+        publication. Winnow reads both files for SHA-256, then reads them
+        again under their new names to catch late saves. Folders use tree
+        and byte comparisons, links use raw link text. Unsupported entries
+        are refused. A writer that keeps a file open can still change it
+        after the final check.
+
         Args:
             source: Existing file, directory, or symlink to move.
             destination: Destination path to create or replace.
@@ -351,10 +358,13 @@ class FileSystemTransaction:
         """
         try:
             applied = operation()
-        except FileSystemRecoveryError as error:
-            self._steps.append(error)
-            for path in error.retained_paths:
-                self._ledger.set_aside.follow(path)
+        except (FileSystemRecoveryError, KeyboardInterrupt) as error:
+            # An interrupted step names what it left behind in its cause.
+            left = error.__cause__ if isinstance(error, KeyboardInterrupt) else error
+            if isinstance(left, FileSystemRecoveryError):
+                self._steps.append(left)
+                for path in left.retained_paths:
+                    self._ledger.set_aside.follow(path)
             raise
         self._logs.append(applied.log)
         self._steps.append(applied)
