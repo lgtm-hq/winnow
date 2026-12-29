@@ -316,12 +316,33 @@ def test_noise_of_any_shape_hashes_like_each_turned_picture(
         )
 
 
-def test_a_strip_one_pixel_high_hashes_like_its_mirror_image() -> None:
-    """Rounding shows in such a picture, so it is turned at full size."""
-    strip = Image.new("L", (1511, 1))
-    strip.putpixel((297, 0), 222)
-    strip.putpixel((288, 0), 110)
-    hasher = ImageHasher(hash_size=86)
+@pytest.mark.parametrize(
+    ("size", "hash_size", "marks"),
+    [
+        pytest.param(
+            (1511, 1),
+            86,
+            [(222, (297, 0, 298, 1)), (110, (288, 0, 289, 1))],
+            id="one-pixel-high",
+        ),
+        pytest.param(
+            (2088534, 40),
+            8,
+            [(255, (1011634, 0, 1011762, 20)), (131, (1020082, 0, 1020083, 20))],
+            id="two-million-wide",
+        ),
+    ],
+)
+def test_a_strip_hashes_like_its_mirror_image(
+    size: tuple[int, int],
+    hash_size: int,
+    marks: list[tuple[int, tuple[int, int, int, int]]],
+) -> None:
+    """Rounding shows in such pictures, so they are turned at full size."""
+    strip = Image.new("L", size)
+    for level, box in marks:
+        strip.paste(level, box)
+    hasher = ImageHasher(hash_size=hash_size)
 
     mirrored = hasher.hash(strip.transpose(Image.Transpose.FLIP_LEFT_RIGHT))
 

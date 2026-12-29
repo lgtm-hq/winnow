@@ -54,6 +54,9 @@ PERCEPTUAL_ALGORITHMS: frozenset[HashAlgorithm] = frozenset(
 _PHASH_FACTOR = 4
 """How much larger than the hash the picture is that ``imagehash.phash`` works on."""
 
+_LONGEST_SHRUNK = 2**15
+"""Longest side of a picture that is shrunk before it is mirrored."""
+
 _UPRIGHT = (
     (1, None),
     (2, Image.Transpose.FLIP_LEFT_RIGHT),
@@ -406,8 +409,9 @@ class ImageHasher:
         its side needs its own.
 
         The filter's weights are rounded, so a mirrored picture could in theory differ
-        by a level. That only showed in pictures a few pixels wide or high, which are
-        turned at full size instead. These hashes only propose pairs.
+        by a level. The error grows with the length of a side and shows most in a
+        picture a few pixels wide or high. Both kinds are turned at full size instead.
+        These hashes only propose pairs.
 
         Args:
             gray: The displayed picture.
@@ -416,7 +420,8 @@ class ImageHasher:
             Each orientation with the picture, for pHash already in its small size.
         """
         side = self.hash_size * _PHASH_FACTOR
-        if self.algorithm is not HashAlgorithm.PHASH or min(gray.size) < side:
+        ordinary = side <= min(gray.size) and max(gray.size) <= _LONGEST_SHRUNK
+        if self.algorithm is not HashAlgorithm.PHASH or not ordinary:
             yield 1, gray
             for orientation, transform in ORIENTATION_TRANSFORMS.items():
                 yield orientation, gray.transpose(transform)
