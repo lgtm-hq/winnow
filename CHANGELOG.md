@@ -21,6 +21,19 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+## [0.52.0] - 2026-12-29
+
+### Added
+
+- **dedup**: suggest best copies using ordered preservation rules (#669) (27fe417)
+
+### Changed
+
+- count skipped image pairs and save hash progress in chunks (#673) (a8ee14c)
+- **dedup**: check simulated phone exports, messages, screenshots and edits (#674)
+  (1ce9422)
+- **storage**: count only the lookups the classifier makes (#672) (c169ddc)
+
 ## [0.51.1] - 2026-12-29
 
 ### Changed
