@@ -11,7 +11,7 @@ from PIL import Image, ImageFilter
 from winnow.models.relations import PictureTransform
 
 _COARSE: Final = 48
-_FAST_STOP: Final = 0.78
+_FAST_STOP: Final = 0.92
 _MIN_COARSE: Final = 0.25
 _LADDER: Final = (
     *(0.36, 0.45, 0.56, 0.69, 0.76, 0.83, 0.91),

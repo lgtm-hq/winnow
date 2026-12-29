@@ -17,7 +17,7 @@ ALIGNMENT_TOLERANCE_PX: Final[float] = 2.0
 _WORK_SIDE: Final = 640
 _MIN_OVERLAP_PX: Final = 16
 _MAX_ELONGATION: Final = 16
-"""A longer strip keeps too few pixels across on the small search copies."""
+"""A strip this long keeps too few pixels across on the small search copies."""
 _BIL: Final = Image.Resampling.BILINEAR
 _Size = tuple[int, int]
 
@@ -137,6 +137,9 @@ def _align_ordered(first: Image.Image, second: Image.Image) -> AlignmentResult:
 def align_picture_pair(first: Image.Image, second: Image.Image) -> AlignmentResult:
     """Align two decoded, orientation-normalized pictures deterministically.
 
+    An alignment is not a verdict: pages of one layout with other words, and other
+    photos inside equal borders, align too. What changed has to be measured next.
+
     Args:
         first: First decoded, orientation-normalized picture.
         second: Second decoded, orientation-normalized picture.
@@ -150,7 +153,7 @@ def align_picture_pair(first: Image.Image, second: Image.Image) -> AlignmentResu
     if first.width < 1 or first.height < 1 or second.width < 1 or second.height < 1:
         raise ValueError("images must have positive width and height")
     first, second = _search.opaque_8bit(first), _search.opaque_8bit(second)
-    if any(max(p.size) > _MAX_ELONGATION * min(p.size) for p in (first, second)):
+    if any(max(p.size) >= _MAX_ELONGATION * min(p.size) for p in (first, second)):
         return AlignmentResult(False, False)
     if not _canonical_swap(first, second):
         return _align_ordered(first, second)

@@ -143,20 +143,25 @@ def test_invert_transform_round_trips_all_orientations(orientation: int) -> None
         assert_that(ok).is_true()
 
 
-def test_a_resized_crop_is_not_mistaken_for_a_small_other_part() -> None:
-    """The issue's picture against its enlarged middle gives the true geometry."""
+@pytest.mark.parametrize(
+    ("box", "size"),
+    [((64, 48, 576, 432), (640, 480)), ((80, 60, 560, 420), (320, 240))],
+)
+def test_a_resized_crop_is_not_mistaken_for_a_small_other_part(
+    box: tuple[int, int, int, int], size: tuple[int, int]
+) -> None:
+    """The issue's picture against its resized middle gives the true geometry."""
     picture = _pinned_picture()
-    result = al.align_picture_pair(
-        picture, picture.crop((64, 48, 576, 432)).resize((640, 480))
-    )
+    result = al.align_picture_pair(picture, picture.crop(box).resize(size))
     transform = result.transform
     if transform is None:
         raise AssertionError("no match")
+    scale = size[0] / (box[2] - box[0])
     assert_that(transform.orientation).is_equal_to(1)
-    assert_that(transform.scale_x).is_close_to(1.25, 0.01)
-    assert_that(transform.translate_x).is_close_to(-80, 2)
-    assert_that(transform.translate_y).is_close_to(-60, 2)
-    assert_that(result.coverage_a).is_close_to(0.64, 0.02)
+    assert_that(transform.scale_x).is_close_to(scale, 0.01)
+    assert_that(transform.translate_x).is_close_to(-box[0] * scale, 2)
+    assert_that(transform.translate_y).is_close_to(-box[1] * scale, 2)
+    assert_that(result.coverage_a).is_close_to((box[2] - box[0]) ** 2 / 640**2, 0.02)
 
 
 @pytest.mark.parametrize("side", [384, 320])
