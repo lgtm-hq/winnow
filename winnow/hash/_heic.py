@@ -55,7 +55,10 @@ def _items(data: bytes) -> dict[int, bytes]:
         item, lock, kind = struct.unpack_from(">HH4s", info, 4)
         require(tag == b"infe" and info[0] == 2 and not lock and item not in items)
         if kind == b"mime":
-            kind += info[12:].split(b"\0", 2)[1]
+            # A packed text has its encoding as a third string and stays opaque.
+            kind += b"".join(info[12:].split(b"\0")[1:3])
+        elif kind == b"uri ":
+            kind += info[12:]
         items[item] = kind
     require(len(items) == count)
     return items
@@ -155,7 +158,9 @@ def _references(
             require(not tiles and items[primary] == b"grid")
             require(len(set(targets)) == count)
             tiles = targets
-        elif targets == (primary,) and items[source] in descriptions.get(role, ()):
+        elif items[source] in descriptions.get(role, ()) and (
+            targets == (primary,) or (role == b"cdsc" and primary in targets)
+        ):
             ignored.add(source)
         else:
             retained.update((source, *targets))
@@ -174,6 +179,9 @@ def _main(
 ) -> None:
     """Check all tile depths and retain interpretations lost by the decoder."""
     main = dict(props[primary])
+    single = b"clli pasp clap irot imir ispe pixi hvcC".split()
+    tags = [tag for tag, _ in props[primary] if tag in single]
+    require(len(set(tags)) == len(tags))
     # Common colour declarations already enter through the decoder fields.
     colours = [d for t, d in props[primary] if t == b"colr"]
     keys = {b"nclx": "nclx_profile", b"prof": "icc_profile", b"rICC": "icc_profile"}

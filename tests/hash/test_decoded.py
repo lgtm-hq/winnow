@@ -228,14 +228,23 @@ def test_limits(path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     j = _save(im, "JPEG", icc_profile=b"test")
     path.write_bytes(j.replace(b"ICC_PROFILE\0\1\1", b"ICC_PROFILE\0\1\2"))
     assert_that(hash_decoded_image(path)).is_equal_to(RelationReason.UNSUPPORTED)
+    twice = _box(b"pasp", struct.pack(">II", 2, 1))
+    twice += _box(b"pasp", struct.pack(">II", 1, 1))
+    path.write_bytes(_heif(im, twice))
+    assert_that(hash_decoded_image(path)).is_equal_to(RelationReason.UNSUPPORTED)
     monkeypatch.setattr(_heic, "_BUDGET", 1)
     path.write_bytes(_heif(im, text=b"<x/>"))
     assert_that(hash_decoded_image(path)).is_equal_to(RelationReason.UNSUPPORTED)
     im.save(path)
     monkeypatch.setattr(ImageFile, "LOAD_TRUNCATED_IMAGES", True)
     assert_that(hash_decoded_image(path)).is_equal_to(RelationReason.UNSUPPORTED)
+    monkeypatch.setattr(ImageFile, "LOAD_TRUNCATED_IMAGES", False)
     monkeypatch.setattr(decoded, "_SECONDS", 0)
     assert_that(hash_decoded_image(path)).is_equal_to(RelationReason.INCOMPLETE)
+    with open_image_file(path) as image:
+        assert_that(hash_open_image(image, before=path.lstat())).is_equal_to(
+            RelationReason.INCOMPLETE
+        )
     with path.open("ab") as stream:
         stream.truncate((128 << 20) + 1)
     assert_that(hash_decoded_image(path)).is_equal_to(RelationReason.UNSUPPORTED)
@@ -311,10 +320,10 @@ def _heif(
 Pairs = Iterator[tuple[str, bytes, bytes, bool]]
 
 
-def _apple(strength: int, *, filler: bytes = b"") -> bytes:
+def _apple(strength: int, *, tag: int = 0x21, filler: bytes = b"") -> bytes:
     """Apple's note: a header, one HDR entry and its value behind other data."""
     pos = 32 + len(filler)
-    entry = struct.pack(">HHHIII", 1, 0x21, 10, 1, pos, 0)
+    entry = struct.pack(">HHHIII", 1, tag, 10, 1, pos, 0)
     return b"Apple iOS\0\0\1MM" + entry + filler + struct.pack(">ii", strength, 2)
 
 
@@ -332,6 +341,13 @@ def _jpeg_pairs(im: Image.Image) -> Pairs:
             mpo = _save(im, "MPO", save_all=True, append_images=[extra], xmp=xmp)
             yield "MPF", base, mpo, False
             base = mpo
+    note = Image.Exif()
+    note[270] = "description"
+    first = _save(im, "JPEG", exif=note, progressive=True)
+    data = note.tobytes()
+    second = struct.pack(">HH", 0xFFE1, len(data) + 2) + data
+    yield "EXIF", j, first, True
+    yield "second EXIF", first, first[:2] + second + first[2:], False
     yield "grey", _save(im.convert("L"), "JPEG"), j, False
     yield "SEFT", j, j + b"dataSEFT", False
     yield "padding", j, j + bytes(6), True
@@ -348,9 +364,12 @@ def _jpeg_pairs(im: Image.Image) -> Pairs:
         (13, b"Photoshop 3.0\0" + _photoshop(0x07D0, b"abc"), False),
         (13, b"Photoshop 3.0\0" + _photoshop(0x0404, b"cap") + b"?", False),
         (13, b"Photoshop 3.0\0?", False),
+        (13, b"Photoshop 3.0\0?" + _photoshop(0x0404, b"cap"), False),
         (14, b"Adobe\0\x64\0\0\0\0\1", True),
         (1, xmp + b"<plain/>", True),
         (1, xmp + b"<GDepth:data/>", False),
+        (1, xmp + b'<x GPano:ProjectionType="equirectangular"/>', False),
+        (1, xmp + b"<title>A container at depth</title>", True),
         (1, b"http://ns.adobe.com/xmp/extension/\0", False),
     ]:
         segment = struct.pack(">HH", 0xFFE0 + m, len(data) + 2) + data
@@ -358,22 +377,31 @@ def _jpeg_pairs(im: Image.Image) -> Pairs:
     for pos in (j.index(b"\xff\xda", j.index(b"\xff\xda") + 2), len(j) - 2):
         for marker in (0xFFE4, 0xFFFE):
             seg = struct.pack(">HHB", marker, 3, 7)
-            yield "late data", j, j[:pos] + seg + j[pos:], False
+            yield "late data", j, j[:pos] + seg + j[pos:], marker == 0xFFFE
 
 
 def _png_pairs(im: Image.Image) -> Pairs:
     p = _save(im, "PNG")
     for tag in b"gmAP gdAT sTER zzZz iDOT tEXt sBIT".split():
-        data = bytes([8]) * 3 if tag == b"sBIT" else b"test\0a"
+        data = bytes([8]) * 3 if tag == b"sBIT" else b"Title\0a"
         same = tag in (b"iDOT", b"tEXt", b"sBIT")
         yield repr(tag), p, p[:33] + _chunk(tag, data) + p[33:], same
     for tag, value in [
         (b"pHYs", struct.pack(">IIB", 1, 2, 0)),
         (b"gAMA", bytes(4)),
         (b"cICP", b"\1\x0d\0\1"),
-        (b"iTXt", b"XML:com.adobe.xmp" + bytes(5) + b"<GDepth/>"),
+        (b"tEXt", b"mxfile\0<diagram/>"),
+        (b"zTXt", b"Raw profile type icc\0\0x"),
+        (b"iTXt", b"XML:com.adobe.xmp\0\1" + bytes(3) + b"packed"),
+        (b"iTXt", b"XML:com.adobe.xmp" + bytes(5) + b"<GDepth:x/>"),
     ]:
         yield repr(tag), p, p[:33] + _chunk(tag, value) + p[33:], False
+    plain = _chunk(b"iTXt", b"XML:com.adobe.xmp" + bytes(5) + b"<x>plain</x>")
+    depth = _chunk(b"iTXt", b"XML:com.adobe.xmp" + bytes(5) + b"<GDepth:x/>")
+    yield "plain XMP", p, p[:33] + plain + p[33:], True
+    dated = _chunk(b"tEXt", b"create-date\x002001-02-03T04:05:06")
+    yield "text date", p, p[:33] + dated + p[33:], True
+    yield "two XMP", p, p[:33] + depth + plain + p[33:], False
     ex = Image.Exif()
     ex[270] = "description"
     yield "late EXIF", p, p[:-12] + _chunk(b"eXIf", ex.tobytes()[6:]) + p[-12:], True
@@ -401,6 +429,25 @@ def _hdr_pairs(im: Image.Image) -> Pairs:
         ex = Image.Exif()
         ex.get_ifd(ExifTags.IFD.Exif)[37500] = note
         hdr.append(_heif(im, grid=grid, text=ex.tobytes()))
+    notes = []
+    for strength in (1, 3):
+        ex = Image.Exif()
+        ex.get_ifd(ExifTags.IFD.Exif)[37500] = _apple(strength, tag=0x30)
+        notes.append(ex.tobytes())
+    a, b = (_heif(im, grid=grid, text=note) for note in notes)
+    yield "gain value", a, b, False
+    # The note counts only beside an HDR layer, in every format.
+    a, b = (_save(im, "JPEG", exif=note) for note in notes)
+    yield "JPEG without a layer", a, b, True
+    segment = b"\xff\xe2\0\x0a21496:-1"
+    yield "JPEG with a layer", a[:2] + segment + a[2:], b[:2] + segment + b[2:], False
+    more: dict[str, Any] = {"save_all": True, "append_images": [im]}
+    a, b = (_save(im, "MPO", exif=note, **more) for note in notes)
+    yield "JPEG with a second picture", a, b, False
+    a, b = (_save(im, "PNG", exif=note) for note in notes)
+    yield "PNG without a layer", a, b, True
+    layer = _chunk(b"gmAP", b"map")
+    yield "PNG with a layer", a[:33] + layer + a[33:], b[:33] + layer + b[33:], False
     yield "headroom", g, hdr[0], False
     yield "rearranged note", hdr[0], hdr[1], True
     yield "other headroom", hdr[0], hdr[2], False
@@ -420,6 +467,7 @@ def _heic_pairs(im: Image.Image) -> Pairs:
     yield "unknown", h, _heif(im, _box(b"zzzz", b"a")), False
     yield "pasp", h, _heif(im, _box(b"pasp", struct.pack(">II", 1, 2))), False
     yield "plain XMP", h, _heif(im, text=b"<x>spring again</x>"), True
+    yield "spatial XMP", h, _heif(im, text=b"<x GPano:Type='sphere'/>"), False
     yield "zero padding", h, h + bytes(16), True
     grid = bytes(4) + struct.pack(">HH", 64, 64)
     crop = _box(b"clap", struct.pack(">8I", 32, 1, 32, 1, 0, 1, 0, 1))
@@ -467,9 +515,6 @@ def test_pairs(path: Path) -> None:
             second = _digest(path, b)
             if label == "thumbnail":
                 path.write_bytes(b.replace(b"thmb", b"unkn"))
-                assert_that(hash_decoded_image(path)).is_instance_of(RelationReason)
-            if label == "MPF":
-                path.write_bytes(b[:-2])
                 assert_that(hash_decoded_image(path)).is_instance_of(RelationReason)
             if label == "plane":
                 fields = {e.name: e.value for e in second.descriptor}

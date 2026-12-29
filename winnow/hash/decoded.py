@@ -34,6 +34,15 @@ _MAX_FILE = 128 << 20
 # Ten seconds per file, checked between phases. A blocking OS or native codec
 # call must return before its result can be discarded.
 _SECONDS = 10
+# Text that describes a picture. Anything else can be a source or a layer.
+_PNG_TEXT = re.compile(
+    rb"(?:title|author|artist|creator|description|comment|copyright|disclaimer"
+    rb"|warning|source|software|keywords|label|make|model|rating|url"
+    rb"|[\w:. -]*(?:date|time)[\w:. -]*|exif:\w+"
+    rb"|raw profile type (?:exif|iptc|xmp))\0",
+    re.I,
+)
+_XMP = b"XML:com.adobe.xmp\0\0\0"
 _PNG_COLOUR = {b"gAMA": 4, b"cHRM": 32, b"sRGB": 1, b"cICP": 4, b"mDCV": 24, b"cLLI": 8}
 
 
@@ -54,7 +63,14 @@ def _png(fp: IO[bytes], channels: int, size: int, parts: Parts) -> None:
         require(length + 4 <= size - fp.tell())
         parts.gain |= tag in (b"gmAP", b"gdAT")
         keep = tag not in known and tag not in _PNG_COLOUR
+        if tag in (b"tEXt", b"iTXt", b"zTXt"):
+            head = fp.read(min(length, 80))
+            fp.seek(-len(head), 1)
+            packet = head.startswith(_XMP) and length <= BLOCK
+            keep = not packet and _PNG_TEXT.match(head) is None
         data = parts.extent(fp, tag if keep else b"", length, png=tag)
+        if data.startswith(_XMP) and not keep:
+            parts.xmp(data)
         if tag in _PNG_COLOUR:
             require(length == _PNG_COLOUR[tag])
             parts.fields[tag.decode()] = data.hex()
@@ -82,7 +98,10 @@ def _jpeg(
         "APP2": (b"ICC_PROFILE\0", b"MPF\0"),
         "APP14": (b"Adobe",),  # Names the colour transform the decoder applied.
     }
+    exif = 0
     for name, data in image.applist:
+        # The decoder reads the first EXIF block only.
+        exif += name == "APP1" and data.startswith(b"Exif\0\0")
         if name == "APP0" and data.startswith(b"JFIF\0"):
             x, y = struct.unpack_from(">HH", data, 8)
             parts.aspect(y, x)
@@ -90,21 +109,15 @@ def _jpeg(
             parts.xmp(data)
         elif name == "APP13" and data.startswith(b"Photoshop 3.0\0"):
             parts.photoshop(data)
-        elif name != "COM" and not data.startswith(ignored.get(name, ())):
+        elif name != "COM" and (
+            not data.startswith(ignored.get(name, ())) or (exif > 1 and name == "APP1")
+        ):
             parts.gain |= b"21496" in data or b"gainmap" in data.lower()
             parts.add(name.encode(), data)
 
     _end_of_scan(fp, size, parts)
-    if "mp" in image.info:
-        parts.gain = True
-        index = getattr(image, "mpinfo", None) or image._getmp()
-        entries = index[0xB002] if index else []
-        require(1 < len(entries) <= 32 and entries[0]["Size"] == fp.tell())
-        # Keep the whole sequence, independent of how the MP index addresses it.
-        for entry in entries[1:]:
-            length = entry["Size"]
-            require(4 <= length <= size - fp.tell())
-            parts.extent(fp, b"jpeg", length)
+    # Further pictures follow and are kept as they are. The index only says where.
+    parts.gain |= "mp" in image.info
 
 
 def _end_of_scan(fp: IO[bytes], end: int, parts: Parts) -> None:
@@ -124,7 +137,7 @@ def _end_of_scan(fp: IO[bytes], end: int, parts: Parts) -> None:
             return
         length = int.from_bytes(fp.read(2), "big") - 2
         require(0 <= length <= end - fp.tell())
-        if marker[0][1] >= 224:
+        if 0xE0 <= marker[0][1] < 0xFE:  # A comment is descriptive here too.
             parts.add(marker[0], fp.read(length))
         else:
             fp.seek(length, 1)
@@ -181,8 +194,6 @@ def _colour(image: Image.Image, parts: Parts) -> dict[str, str | None]:
     exif = image.getexif()
     tags = exif.get_ifd(ExifTags.IFD.Exif)
     interop = exif.get_ifd(ExifTags.IFD.Interop).get(1)
-    if image.format == "PNG" and "xmp" in image.info:
-        parts.xmp(image.info["xmp"])
     if parts.gain and ExifTags.Base.MakerNote in tags:
         parts.maker(tags[ExifTags.Base.MakerNote])
     space = tags.get(ExifTags.Base.ColorSpace, exif.get(ExifTags.Base.ColorSpace))
@@ -242,6 +253,12 @@ def _digest(image: Image.Image, colour: dict[str, str | None]) -> ContentDigest:
     return ContentDigest(digest=digest.hexdigest(), descriptor=values)
 
 
+def _in_time(deadline: float) -> None:
+    """A slow read says nothing about the file, unlike an unsupported one."""
+    if monotonic() >= deadline:
+        raise TimeoutError
+
+
 def hash_open_image(
     image: ImageFile.ImageFile, *, before: os.stat_result
 ) -> ContentDigest | RelationReason:
@@ -264,10 +281,11 @@ def hash_open_image(
             fp.seek(position)
         # Pillow closes its file on load. Keep the handle for the final stat.
         with os.fdopen(os.dup(fp.fileno()), "rb") as held:
-            require(monotonic() < deadline)
+            _in_time(deadline)
             original = image.size
             image.load()  # PNG can carry EXIF after the last pixel.
-            require(image.size == original and monotonic() < deadline)
+            _in_time(deadline)
+            require(image.size == original)
             samples: Image.Image = image
             if image.info.get("exif") or image.info.get("Raw profile type exif"):
                 upright = normalize_orientation(image)
@@ -275,7 +293,7 @@ def hash_open_image(
                     return RelationReason.INCOMPLETE
                 samples = upright.image
             result = _digest(samples, _colour(image, declarations))
-            require(monotonic() < deadline)
+            _in_time(deadline)
             after = file_version(os.fstat(held.fileno()))
             if version != after or version != file_version(path.lstat()):
                 return RelationReason.FILE_CHANGED
