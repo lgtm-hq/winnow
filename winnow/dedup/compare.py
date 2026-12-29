@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
 import stat
 from collections import Counter, OrderedDict
 from collections.abc import Iterable, Iterator, Mapping, Set
@@ -24,9 +26,8 @@ from winnow.dedup.align import invert_transform
 from winnow.dedup.finder import CandidateBatch, CandidatePair
 from winnow.dedup.tiers import TIER_RULE_ID, TIER_RULE_VERSION, cap_screen_capture
 from winnow.dedup.verify import DEFAULT_COMPARISON_PROFILE, verify_image_pair
-from winnow.exceptions import HashError
+from winnow.fs._compare import file_version
 from winnow.hash import (
-    ContentHasher,
     OrientationStatus,
     hash_open_image,
     normalize_orientation,
@@ -59,7 +60,7 @@ class _File:
 
     def snapshots(self) -> rel.EndpointSnapshots:
         try:
-            after = FileSnapshot.from_stat(self.path, self.path.lstat())
+            after = FileSnapshot.from_stat(self.path, self.path.stat())
         except OSError:
             after = None
         return rel.EndpointSnapshots(before=self.before, after=after)
@@ -67,16 +68,26 @@ class _File:
     def prepare(self, repeated: bool) -> None:
         """Only files of a repeated length could have byte copies."""
         try:
-            info = self.path.lstat()
+            info = self.path.stat()
             if self.before.differences(FileSnapshot.from_stat(self.path, info)):
                 self.failure = Reason.FILE_CHANGED
             elif not stat.S_ISREG(info.st_mode):
                 self.failure = Reason.UNSUPPORTED
             elif repeated:
-                self.digest = ContentHasher().hash_file(self.path).digest
-                if not self.snapshots().unchanged():
+                version = file_version(info)
+                with self.path.open("rb") as stream:
+                    if file_version(os.fstat(stream.fileno())) != version:
+                        self.failure = Reason.FILE_CHANGED
+                        return
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                    if file_version(os.fstat(stream.fileno())) != version:
+                        self.failure = Reason.FILE_CHANGED
+                        return
+                if self.snapshots().unchanged():
+                    self.digest = digest
+                else:
                     self.failure = Reason.FILE_CHANGED
-        except (OSError, HashError):
+        except OSError:
             self.failure = Reason.INCOMPLETE
 
 
@@ -94,10 +105,13 @@ def _decode(
 ) -> _Picture | Reason:
     """Inspect native samples before loading, then reuse the loaded pixels."""
     try:
-        info = file.path.lstat()
-        if file.before.differences(FileSnapshot.from_stat(file.path, info)):
-            return Reason.FILE_CHANGED
         with open_image_file(file.path) as im:
+            # Even a reload with an already known digest needs the opened identity.
+            if im.fp is None:
+                raise ValueError("missing image descriptor")
+            info = os.fstat(im.fp.fileno())
+            if file.before.differences(FileSnapshot.from_stat(file.path, info)):
+                return Reason.FILE_CHANGED
             others = holds_other_pictures(im)
             # In a multi-picture JPEG the first one is the photo that is shown.
             several = getattr(im, "n_frames", 1) != 1
@@ -158,7 +172,12 @@ class _Pictures:
                 if key in self.items:
                     self.items.move_to_end(key)
                     return self.items[key]
-            loaded = _decode(file, self.known)
+            # Look before opening: a pipe put in its place would block for ever.
+            loaded = (
+                _decode(file, self.known)
+                if file.snapshots().unchanged()
+                else Reason.FILE_CHANGED
+            )
             if isinstance(loaded, Reason):
                 file.decode_failure = loaded
             else:
@@ -416,7 +435,8 @@ def compare_images(
 
     Args:
         files: Discovery snapshots by path.
-        batches: The finder's bounded stream for images.
+        batches: The finder's bounded stream for images. Pass a counter to
+            the finder's ``untested_by_file`` to collect skipped neighbours.
         workers: Maximum threads, or one for synchronous execution.
         profile: Profile bound by the caller for this scan.
         cache_bytes: Maximum retained pixel bytes across all workers.
@@ -425,7 +445,8 @@ def compare_images(
         threshold: Optional pHash distance limit used by the finder.
 
     Yields:
-        One record per candidate, then the untested records of that batch.
+        One record per candidate, then any explicitly listed untested pairs.
+        Counted overflow never creates evidence or triggers a file read.
 
     Raises:
         ValueError: If workers or the memory budget are invalid.

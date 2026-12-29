@@ -3,14 +3,29 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Generic, Protocol, TypeVar
 
 from winnow.hash.content_region import SquareKey
 from winnow.hash.image_hasher import PerceptualHash
-from winnow.models.media import MediaFile
+from winnow.models.media import MediaType
+
+
+class HashableMedia(Protocol):
+    """Only a path and media type are needed to select and run a hasher."""
+
+    @property
+    def path(self) -> Path: ...
+
+    @property
+    def media_type(self) -> MediaType: ...
+
+
+_Media = TypeVar("_Media", bound=HashableMedia, covariant=True)
 
 
 @dataclass(frozen=True, slots=True)
-class HashedMedia:
+class HashedMedia(Generic[_Media]):
     """A media file together with the perceptual hash computed for it.
 
     Args:
@@ -31,7 +46,7 @@ class HashedMedia:
             sub-region tiles, under the same hash profile.
     """
 
-    media: MediaFile
+    media: _Media
     perceptual_hash: PerceptualHash
     from_cache: bool
     hash_profile_id: str | None = None

@@ -50,7 +50,7 @@ from winnow.hash.digest import (
     parse_digest,
 )
 from winnow.hash.hash_failure import HashFailure
-from winnow.hash.hashed_media import HashedMedia
+from winnow.hash.hashed_media import HashableMedia, HashedMedia
 from winnow.hash.image_hasher import (
     DEFAULT_HASH_SIZE,
     PERCEPTUAL_ALGORITHMS,
@@ -106,6 +106,7 @@ __all__ = [
     "trim_uniform_borders",
     "BatchHashResult",
     "HashFailure",
+    "HashableMedia",
     "HashedMedia",
     "hash_media_files",
     "CONTENT_ALGORITHMS",

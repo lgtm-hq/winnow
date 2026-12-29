@@ -4,11 +4,14 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Event, Thread, current_thread
+from typing import NamedTuple, assert_type
 
 import pytest
 from assertpy import assert_that
 from PIL import Image
 
+from winnow.dedup.finder import hashed_files_from_batch
 from winnow.exceptions import CacheError, HashError
 from winnow.hash import (
     HASH_PROFILE_ID,
@@ -384,3 +387,63 @@ def test_result_of_a_hasher_without_a_profile_declares_none(
 
     assert_that(result.hashed[0].hash_profile_id).is_none()
     assert_that(result.hashed[0].hash_profile_version).is_none()
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+def test_interrupt_keeps_completed_chunks(tmp_path: Path, workers: int) -> None:
+    """An interrupted chunk leaves the previous transaction available on retry."""
+    files = []
+    for i in range(300):
+        path = tmp_path / f"{i}.jpg"
+        path.touch()
+        files.append(_media(path))
+
+    started: list[Thread] = []
+    pause = Event()
+
+    class Interrupt(_CountingHasher):
+        def hash_file(self, path: Path) -> PerceptualHash:
+            if int(path.stem) >= 256:
+                started.append(current_thread())
+                if path.name == "256.jpg":
+                    raise KeyboardInterrupt
+                pause.wait(timeout=0.1)
+            return super().hash_file(path)
+
+    with HashCache(db_path=tmp_path / "cache.db") as cache:
+        with pytest.raises(KeyboardInterrupt):
+            hash_media_files(
+                files,
+                hashers={MediaType.IMAGE: Interrupt()},
+                cache=cache,
+                workers=workers,
+            )
+        assert_that(len(started)).is_less_than(44)
+        if workers > 1:
+            assert_that(any(t.is_alive() for t in started)).is_false()
+        result = hash_media_files(
+            files, hashers={MediaType.IMAGE: _CountingHasher()}, cache=cache, workers=4
+        )
+    assert_that([h.media for h in result.hashed]).is_equal_to(files)
+    assert_that([h.from_cache for h in result.hashed]).is_equal_to(
+        [True] * 256 + [False] * 44
+    )
+
+
+def test_undated_hash_keeps_input_type(image_files: list[MediaFile]) -> None:
+    """No synthetic date is needed, and dated callers retain their fields."""
+
+    class Undated(NamedTuple):
+        path: Path
+        media_type: MediaType
+
+    file = Undated(image_files[0].path, MediaType.IMAGE)
+    hashers = {MediaType.IMAGE: _CountingHasher()}
+    result = hash_media_files([file], hashers=hashers)
+    assert_type(result.hashed[0].media, Undated)
+    assert_that(result.hashed[0].media).is_same_as(file)
+    dated = hash_media_files(image_files, hashers=hashers)
+    assert_type(dated.hashed[0].media, MediaFile)
+    assert_that(hashed_files_from_batch(result)).is_equal_to(
+        hashed_files_from_batch(dated)[:1]
+    )

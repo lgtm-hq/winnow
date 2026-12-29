@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+from collections import Counter
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from itertools import combinations, permutations
@@ -11,6 +12,8 @@ from typing import Any
 
 import pytest
 from assertpy import assert_that
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from tests.media.detect_support import cpu_seconds
 from winnow.dedup._band_index import candidate_pairs
@@ -806,3 +809,47 @@ def test_a_hash_of_a_thousand_bits_is_compared() -> None:
     groups = DuplicateFinder(threshold=1).find(files)
 
     assert_that(_grouped_names(groups)).is_equal_to([["0.jpg", "1.jpg"]])
+
+
+def test_large_bucket_counts_instead_of_building_skipped_pairs() -> None:
+    """A thousand equal hashes leave nearly half a million pairs over the cap."""
+    files = [_image(str(i), _ONES) for i in range(1000)]
+    batches = list(
+        DuplicateFinder().iter_candidate_batches(files, max_candidates_per_file=50)
+    )
+    assert_that(sum(len(b.candidates) for b in batches)).is_equal_to(24690)
+    assert_that(sum(b.untested_count for b in batches)).is_equal_to(474810)
+    assert_that(any(b.untested for b in batches)).is_false()
+    assert_that(batches[-1].untested_by_file).is_length(len(files))
+
+
+@settings(max_examples=12, derandomize=True)
+@given(rng=st.randoms(use_true_random=True))
+def test_counted_overflow_is_complete_in_any_order(rng: random.Random) -> None:
+    """Compare shuffled, capped streams with all pairs and explicit overflow."""
+    files = [_image(str(i), f"{rng.randrange(64):04x}") for i in range(48)]
+    finder = DuplicateFinder(threshold=rng.randrange(5))
+    cap = rng.randint(1, 5)
+    all_pairs, _ = _collect(list(finder.iter_candidate_batches(files)))
+    explicit = list(
+        finder.iter_candidate_batches(
+            files, max_candidates_per_file=cap, include_untested=True
+        )
+    )
+    kept, skipped = _collect(explicit)
+    assert_that(set(kept + skipped)).is_equal_to(set(all_pairs))
+    rng.shuffle(files)
+    batches = list(
+        finder.iter_candidate_batches(
+            files, max_candidates_per_file=cap, include_untested=False, batch_size=3
+        )
+    )
+    assert_that(_collect(batches)).is_equal_to((kept, []))
+    assert_that(len(kept) + sum(b.untested_count for b in batches)).is_equal_to(
+        len(all_pairs)
+    )
+    expected = Counter(p for pair in skipped for p in (pair.path_a, pair.path_b))
+    actual: Counter[Path] = Counter()
+    for batch in batches:
+        actual.update(batch.untested_by_file)
+    assert_that(actual).is_equal_to(expected)

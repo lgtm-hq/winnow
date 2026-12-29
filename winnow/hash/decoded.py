@@ -297,7 +297,7 @@ def hash_open_image(
             result = _digest(samples, _colour(image, declarations))
             _in_time(deadline)
             after = file_version(os.fstat(held.fileno()))
-            if version != after or version != file_version(path.lstat()):
+            if version != after or version != file_version(path.stat()):
                 return RelationReason.FILE_CHANGED
             return result
     except Unsupported:
@@ -313,7 +313,7 @@ def hash_decoded_image(path: Path) -> ContentDigest | RelationReason:
     """Read one still for the exact-content pass, returning a reason on failure."""
     try:
         deadline = monotonic() + _SECONDS
-        before = path.lstat()
+        before = path.stat()
         if not stat.S_ISREG(before.st_mode) or before.st_size > _MAX_FILE:
             return RelationReason.UNSUPPORTED
         with open_image_file(path) as image:
