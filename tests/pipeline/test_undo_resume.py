@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 from collections.abc import Callable
 from pathlib import Path
 
@@ -11,7 +13,8 @@ from assertpy import assert_that
 
 from tests.fs.rollback_helpers import split_devices
 from winnow.exceptions import PipelineError, WinnowError
-from winnow.fs import OperationLog, _exclusive_rename, _path_ops
+from winnow.fs import OperationLog, _exclusive_rename, _path_ops, _undo
+from winnow.fs.operation_log import UndoProgress, UndoStep
 from winnow.pipeline import Command, CopyFile, DeleteFile, MoveFile
 
 _RESTORE = ("backup_staged", "backup_restored")
@@ -28,9 +31,14 @@ _STEPS = {
 }
 
 
-def _inventory(root: Path) -> dict[Path, bytes]:
+def _file(path: Path) -> tuple[bytes, int, int]:
+    info = path.stat()
+    return path.read_bytes(), info.st_mode, info.st_mtime_ns
+
+
+def _inventory(root: Path) -> dict[Path, tuple[bytes, int, int]]:
     """Include the backup and all private files."""
-    return {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    return {p: _file(p) for p in root.rglob("*") if p.is_file()}
 
 
 def test_missing_backup(tmp_path: Path) -> None:
@@ -47,8 +55,15 @@ def test_missing_backup(tmp_path: Path) -> None:
     assert_that(_inventory(tmp_path)).is_equal_to(before)
 
 
+def _interrupt(*args: object, **kwargs: object) -> None:
+    raise KeyboardInterrupt("again")
+
+
 def _stop_after(
-    patch: pytest.MonkeyPatch, count: int, failure: type[BaseException]
+    patch: pytest.MonkeyPatch,
+    count: int,
+    failure: type[BaseException],
+    twice: bool = False,
 ) -> None:
     """Raise after the syscall, before its caller can record success."""
 
@@ -58,11 +73,13 @@ def _stop_after(
             original(*args, **kwargs)
             count -= 1
             if count == 0:
+                if twice:
+                    patch.setattr(_undo, "_preflight", _interrupt)
                 raise failure("stopped")
 
         return effect
 
-    patch.setattr(_path_ops, "copy_path", wrap(_path_ops.copy_path))
+    patch.setattr(_undo, "sync_path", wrap(_path_ops.sync_path))
     patch.setattr(
         _exclusive_rename, "rename_exclusive", wrap(_exclusive_rename.rename_exclusive)
     )
@@ -75,7 +92,7 @@ def _rebuild(command: Command, record: dict[str, object]) -> Command:
     return rebuilt
 
 
-@pytest.mark.parametrize("rebuild", [False, True], ids=["retry", "rebuild"])
+@pytest.mark.parametrize("rebuild", ["retry", "rebuild", "twice"])
 @pytest.mark.parametrize(
     "failure", [OSError, KeyboardInterrupt], ids=["error", "ctrl-c"]
 )
@@ -93,12 +110,14 @@ def test_resume(
     op: str,
     count: int,
     failure: type[BaseException],
-    rebuild: bool,
+    rebuild: str,
 ) -> None:
     """Report exactly the effects on disk and run only the remaining ones."""
     a, b = tmp_path / "a", tmp_path / "disk" / "b"
     b.parent.mkdir()
     a.write_bytes(b"ORIGINAL")
+    a.chmod(0o754)
+    os.utime(a, (1000000000, 1000000000))
     if op.endswith("-over"):
         b.write_bytes(b"OLD-DEST")
     if op.startswith("cross"):
@@ -111,11 +130,12 @@ def test_resume(
     expected = _inventory(tmp_path)
     log = command.execute()
     initial = log.as_dict()
-    expected.update({p: p.read_bytes() for p in log.backups})
+    expected.update({p: _file(p) for p in log.backups})
     with monkeypatch.context() as patch:
-        _stop_after(patch, count, failure)
+        _stop_after(patch, count, failure, rebuild == "twice")
+        interrupted = rebuild == "twice" or failure is KeyboardInterrupt
         with pytest.raises(
-            PipelineError if failure is OSError else KeyboardInterrupt
+            KeyboardInterrupt if interrupted else PipelineError
         ) as caught:
             command.undo()
     error = caught.value
@@ -125,13 +145,17 @@ def test_resume(
     for path in _inventory(tmp_path):
         assert_that(str(report)).contains(str(path))
     stopped = log.as_dict()
-    if rebuild:
+    if rebuild != "retry":
         command = _rebuild(command, stopped)
     result = command.undo()
     assert_that(_inventory(tmp_path)).is_equal_to(expected)
     progress = stopped["progress"]
     if not isinstance(progress, dict):
         pytest.fail("missing progress")
+    if rebuild == "twice":
+        assert_that(str(error)).contains("again")
+        assert_that(progress["pending"]).is_equal_to(_STEPS[op][count - 1])
+        count -= 1
     assert_that(progress["done"]).is_equal_to(list(_STEPS[op][:count]))
     assert_that(progress["complete"]).is_equal_to(count == len(_STEPS[op]))
     assert_that(report.context.details["progress"]).is_equal_to(stopped["progress"])
@@ -145,7 +169,7 @@ def test_resume(
 
 
 @pytest.mark.parametrize(
-    "change", ["source", "arrival", "held", "stage", "backup", "lost"]
+    "change", ["source", "arrival", "held", "stage", "backup", "lost", "mode", "date"]
 )
 def test_changed_between_attempts(
     tmp_path: Path,
@@ -169,7 +193,11 @@ def test_changed_between_attempts(
         "held": next(tmp_path.glob("*.held.tmp")),
         "stage": next(tmp_path.glob("*.backup.tmp")),
     }
-    if change == "lost":
+    if change == "mode":
+        paths["stage"].chmod(0o751)
+    elif change == "date":
+        os.utime(paths["stage"], (1234567890, 1234567890))
+    elif change == "lost":
         log.backups[0].unlink()
     else:
         paths[change].write_bytes(b"MODIFIED")
@@ -191,7 +219,9 @@ def test_restore_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     a.write_bytes(b"ORIGINAL")
     b.write_bytes(b"OLD-DEST")
     command = MoveFile(a, b)
+    expected = _inventory(tmp_path)
     log = command.execute()
+    expected[log.backups[0]] = expected.pop(b)
 
     def fail(**_: object) -> None:
         raise OSError("no space")
@@ -200,9 +230,7 @@ def test_restore_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
         patch.setattr(_path_ops, "copy_path", fail)
         with pytest.raises(PipelineError, match="no space") as caught:
             command.undo()
-    assert_that(_inventory(tmp_path)).is_equal_to(
-        {a: b"ORIGINAL", log.backups[0]: b"OLD-DEST"}
-    )
+    assert_that(_inventory(tmp_path)).is_equal_to(expected)
     assert_that(caught.value.context.details["progress"]).is_equal_to(
         log.as_dict()["progress"]
     )
@@ -211,10 +239,14 @@ def test_restore_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 @pytest.mark.parametrize("failure", [OSError, KeyboardInterrupt])
-def test_unfinished_copy_is_removed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: type[BaseException]
+@pytest.mark.parametrize("stop", ["partial", "cleanup", "changed"])
+def test_unfinished_copy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: type[BaseException],
+    stop: str,
 ) -> None:
-    """A copy stopped halfway must not block the next attempt."""
+    """Remove a partial copy only while its source still holds the content."""
     a = tmp_path / "a"
     a.write_bytes(b"ORIGINAL")
     command = DeleteFile(a)
@@ -223,44 +255,99 @@ def test_unfinished_copy_is_removed(
 
     def partial(*, source: Path, destination: Path) -> None:
         destination.write_bytes(source.read_bytes()[:3])
+        if stop == "changed":
+            source.write_bytes(b"CHANGED")
         raise failure("stopped")
 
     with monkeypatch.context() as patch:
         patch.setattr(_path_ops, "copy_path", partial)
-        with pytest.raises((PipelineError, KeyboardInterrupt)):
+        if stop == "cleanup":
+            patch.setattr(_undo, "sync_directory", _interrupt)
+        interrupted = stop == "cleanup" or failure is KeyboardInterrupt
+        with pytest.raises(
+            KeyboardInterrupt if interrupted else PipelineError
+        ) as caught:
             command.undo()
-    assert_that(_inventory(tmp_path)).is_equal_to(before)
     if log.progress is None:
         pytest.fail("missing progress")
     assert_that(log.progress.done).is_empty()
-    assert_that(log.progress.pending).is_none()
-    assert_that(command.undo().complete).is_true()
-    assert_that(a.read_bytes()).is_equal_to(b"ORIGINAL")
-
-
-def test_unfinished_copy_is_kept_when_its_source_changed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Part of the content is better than none once the backup is gone."""
-    a = tmp_path / "a"
-    a.write_bytes(b"ORIGINAL")
-    command = DeleteFile(a)
-    log = command.execute()
-
-    def partial(*, source: Path, destination: Path) -> None:
-        destination.write_bytes(source.read_bytes()[:3])
-        source.write_bytes(b"CHANGED")
-        raise KeyboardInterrupt
-
-    with monkeypatch.context() as patch:
-        patch.setattr(_path_ops, "copy_path", partial)
-        with pytest.raises(KeyboardInterrupt) as caught:
+    pending = None if stop == "partial" else "backup_staged"
+    assert_that(log.progress.pending).is_equal_to(pending)
+    if stop == "changed":
+        stage = next(tmp_path.glob("*.tmp"))
+        assert_that(str(caught.value.__cause__)).contains(str(stage))
+        before = _inventory(tmp_path)
+        with pytest.raises(PipelineError):
             command.undo()
-    stage = next(tmp_path.glob("*.tmp"))
-    assert_that(str(caught.value.__cause__)).contains(str(stage))
-    if log.progress is None:
-        pytest.fail("missing progress")
-    assert_that(log.progress.pending).is_equal_to("backup_staged")
+        assert_that(_inventory(tmp_path)).is_equal_to(before)
+    else:
+        assert_that(_inventory(tmp_path)).is_equal_to(before)
+        assert_that(command.undo().complete).is_true()
+        assert_that(a.read_bytes()).is_equal_to(b"ORIGINAL")
+
+
+@pytest.mark.parametrize("op", ["delete", "cross", "same", "case"])
+@pytest.mark.parametrize("again", [False, True])
+def test_restore_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, op: str, again: bool
+) -> None:
+    """Full bytes do not prove copy2 completed or an overwrite was undone."""
+    a, b = tmp_path / "a", tmp_path / "disk" / "b"
+    b.parent.mkdir()
+    a.write_bytes(b"same")
+    a.chmod(0o751)
+    os.utime(a, (1234567890, 1234567890))
+    if op == "case":
+        b = a.with_name("A")
+    if op == "same":
+        b.write_bytes(a.read_bytes())
+        b.chmod(0o640)
+    if op == "cross":
+        split_devices(monkeypatch)
+    command: Command = {"delete": DeleteFile(a), "same": CopyFile(a, b)}.get(
+        op, MoveFile(a, b)
+    )
+    expected = _inventory(tmp_path)
+    log = command.execute()
+    expected.update({p: _file(p) for p in log.backups})
+    if op != "same":
+        with monkeypatch.context() as patch:
+            if op == "case":
+                _stop_after(patch, 1, KeyboardInterrupt, again)
+            else:
+                patch.setattr(shutil, "copystat", _interrupt)
+                if again:
+                    patch.setattr(Path, "unlink", _interrupt)
+            with pytest.raises(KeyboardInterrupt):
+                command.undo()
+    if again:
+        command = _rebuild(command, log.as_dict())
+    command.undo()
+    assert_that(_inventory(tmp_path)).is_equal_to(expected)
+
+
+@pytest.mark.parametrize("bad", ["pending", "done", "move", "copy"])
+def test_invalid_restore(tmp_path: Path, bad: str) -> None:
+    """Reject alien steps and never certify two names for one restored inode."""
+    a, b = tmp_path / "a", tmp_path / "b"
+    for path in (a, b):
+        path.write_bytes(b"same")
+        os.utime(path, (1234567890, 1234567890))
+    command = CopyFile(a, b) if bad == "copy" else MoveFile(a, b)
+    log = command.execute()
+    if bad == "pending":
+        log.progress = UndoProgress(pending=UndoStep.COPY_REMOVED)
+    elif bad == "done":
+        log.progress = UndoProgress(done=(UndoStep.ORIGINAL_STAGED,))
+        b.rename(b.with_name(f".{log.progress.token.hex}.original.tmp"))
+    elif bad == "copy":
+        b.unlink()
+        b.hardlink_to(a)
+        command.undo()
+        assert_that(a.samefile(b)).is_false()
+        return
+    else:
+        a.hardlink_to(b)
     before = _inventory(tmp_path)
     with pytest.raises(PipelineError):
         command.undo()

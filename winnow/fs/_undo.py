@@ -70,18 +70,15 @@ def _validate(log: OperationLog, source: Path, target: Path | None) -> UndoEvide
     return evidence
 
 
-def _check_pair(
-    source: Path,
-    target: Path,
-    content: Content | None,
-    original: Version,
-) -> tuple[Version, Version]:
-    """Check independent large files in parallel."""
-    if isinstance(content, FileEvidence) and content.size >= 1024 * 1024:
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            other = pool.submit(_check, source, content, original)
-            return _check(target, content), other.result()
-    return _check(target, content), _check(source, content, original)
+def _read_all(files: dict[Path, Content]) -> dict[Path, Version]:
+    """Read independent large files in parallel."""
+    if len(files) > 1 and any(
+        isinstance(c, FileEvidence) and c.size >= 1024 * 1024 for c in files.values()
+    ):
+        with ThreadPoolExecutor(max_workers=len(files)) as pool:
+            reads = {p: pool.submit(_check, p, c) for p, c in files.items()}
+            return {p: read.result() for p, read in reads.items()}
+    return {p: _check(p, c) for p, c in files.items()}
 
 
 @dataclass(frozen=True)
@@ -117,9 +114,7 @@ def _steps(
             held = target.with_name(f".{token}.held.tmp")
             steps.append(_Step(UndoStep.COPY_HELD, target, held, content))
         else:
-            if (
-                not evidence.overwritten and _is_other_spelling(source, target)
-            ) or UndoStep.ORIGINAL_STAGED in progress.done:
+            if evidence.spelling and not evidence.overwritten:
                 stage = target.with_name(f".{token}.original.tmp")
                 steps.append(_Step(UndoStep.ORIGINAL_STAGED, target, stage, content))
                 target = stage
@@ -156,6 +151,21 @@ def _expected(
     return expected
 
 
+def _metadata(src: Path, dst: Path) -> None:
+    """copy2 sets permissions and timestamps after writing the last byte."""
+    before, after = src.lstat(), dst.lstat()
+    if (before.st_mode, before.st_mtime_ns) != (after.st_mode, after.st_mtime_ns):
+        raise OSError(f"metadata changed at {dst}")
+
+
+def _location(path: Path | None, steps: list[_Step]) -> Path | None:
+    """Follow a copy or its reference through later renames and removal."""
+    for step in steps:
+        if not step.copy and step.src == path:
+            path = step.dst
+    return path
+
+
 def _preflight(
     log: OperationLog, source: Path, steps: list[_Step], count: int
 ) -> dict[Path, Version]:
@@ -172,53 +182,49 @@ def _preflight(
             ):
                 continue
             raise OSError(f"restore target occupied at {path}")
-    files = [(path, value) for path, value in expected.items() if value is not None]
-    if len(files) > 1 and any(
-        isinstance(c, FileEvidence) and c.size >= 1024 * 1024 for _, c in files
-    ):
-        with ThreadPoolExecutor(max_workers=len(files)) as pool:
-            reads = {path: pool.submit(_check, path, value) for path, value in files}
-            return {path: read.result() for path, read in reads.items()}
-    return {path: _check(path, value) for path, value in files}
+    for i, step in enumerate(steps[:count]):
+        if step.copy and isinstance(step.content, FileEvidence):
+            later = steps[i + 1 : count]
+            reference = _location(step.src, later)
+            restored = _location(step.dst, later)
+            if reference and restored:
+                _metadata(reference, restored)
+    checked = _read_all({p: c for p, c in expected.items() if c is not None})
+    target = log.destination
+    if count and target and log.backups and source in checked and target in checked:
+        if checked[source][0] == checked[target][0]:
+            raise OSError("the restored names still share a file")
+    return checked
 
 
-def _drop_unfinished(src: Path, dst: Path, content: Content, known: Version) -> None:
-    """Remove our half-written copy, which would block the next attempt.
-
-    It stays when it is complete, or when its source no longer holds the content.
-    """
-    with contextlib.suppress(OSError):
-        _check(src, content, known)
-        if file_evidence(dst) != content:
-            dst.unlink()
-            sync_directory(dst.parent)
+def _drop_unfinished(step: _Step) -> None:
+    """Only copy_path returning proves metadata was copied too."""
+    if step.dst and entry_present(step.dst) and not same_entry(step.src, step.dst):
+        _check(step.src, step.content)
+        step.dst.unlink()
+        sync_directory(step.dst.parent)
 
 
 def _apply(step: _Step, source: Path, stamps: dict[Path, Version]) -> None:
     """Publish to free names only. Recheck both copies before retiring one."""
     src, dst, content = step.src, step.dst, step.content
     if dst is None:
-        # A clock tick can hide an edit to the held file from its stamp.
-        checked, verified = _check_pair(source, src, content, stamps[source])
+        # An edit to either copy can fit in one clock tick.
+        checked = _read_all({source: content, src: content})
         if (
             same_entry(source, src)
-            or _stamp(source) != verified
-            or _stamp(src) != checked
+            or _stamp(source) != checked[source]
+            or _stamp(src) != checked[src]
         ):
             raise OSError("copy changed during verification")
         src.unlink()
         sync_directory(src.parent)
     elif step.copy:
-        try:
-            _path_ops.copy_path(source=src, destination=dst)
-        except _path_ops.NameTakenError:
-            raise
-        except (OSError, KeyboardInterrupt):
-            _drop_unfinished(src, dst, content, stamps[src])
-            raise
         sync_path(dst)
         stamps[dst] = _check(dst, content)
         _check(src, content, stamps[src])
+        if isinstance(content, FileEvidence):
+            _metadata(src, dst)
     else:
         stamps[dst] = _rename(src, dst, stamps[src], content)
 
@@ -243,81 +249,78 @@ def _start(
     if not count and steps[0].name == UndoStep.ORIGINAL_STAGED and not steps[0].copy:
         if source.name in os.listdir(source.parent):
             count = len(steps)
-    # Identical old and published bytes already satisfy a copy's final state.
-    if not count and log.operation == FileOperation.COPY and log.undo:
-        if log.undo.published == log.undo.backup:
-            count = len(steps)
+    if progress.pending:
+        if count >= len(steps) or progress.pending != steps[count].name:
+            raise OSError("pending step does not match command")
+        if steps[count].copy:
+            _drop_unfinished(steps[count])
+        else:
+            with contextlib.suppress(OSError):
+                return count + 1, _preflight(log, source, steps, count + 1)
     try:
         return count, _preflight(log, source, steps, count)
     except OSError:
-        if progress.pending and count < len(steps):
-            with contextlib.suppress(OSError):
-                return count + 1, _preflight(log, source, steps, count + 1)
-        if count < len(steps):
+        if not progress.pending and count < len(steps):
             with contextlib.suppress(OSError):
                 return len(steps), _preflight(log, source, steps, len(steps))
         raise
 
 
-def _reconcile(
-    log: OperationLog,
-    source: Path,
-    steps: list[_Step],
-    count: int,
-    stamps: dict[Path, Version],
-    error: BaseException,
-) -> int:
-    """A syscall may have completed even though it never returned to Python."""
-    if count == len(steps) or isinstance(error, _path_ops.NameTakenError):
-        return count
-    with contextlib.suppress(OSError):
-        _preflight(log, source, steps, count + 1)
-        return count + 1
-    # Undo a refused publication only for a stage still matching its source.
-    if count and steps[count - 1].copy and isinstance(error, FileExistsError):
-        prior, staged = steps[count - 1].src, steps[count].src
-        with contextlib.suppress(OSError):
-            if _stamp(staged) == stamps[staged] and _stamp(prior) == stamps[prior]:
-                staged.unlink()
-                return count - 1
-    return count
+def _copy(log: OperationLog, step: _Step, before: UndoProgress) -> None:
+    """Leave pending in place if even cleaning up the partial copy is interrupted."""
+    if step.copy and step.dst:
+        try:
+            _path_ops.copy_path(source=step.src, destination=step.dst)
+        except _path_ops.NameTakenError:
+            log.progress = before
+            raise
+        except (OSError, KeyboardInterrupt):
+            with contextlib.suppress(OSError):
+                _drop_unfinished(step)
+                log.progress = before
+            raise
 
 
 def _reverse(
     log: OperationLog, source: Path, target: Path | None, paths: list[Path]
 ) -> None:
-    """Reconcile the in-flight syscall even if it raised after changing disk."""
+    """Publish intent before every effect, including cleanup during recovery."""
     progress = log.progress or UndoProgress()
     steps = _steps(log, source, target, progress)
     names = tuple(step.name for step in steps)
     paths.extend(step.dst for step in steps if step.dst and step.dst not in paths)
-    if progress.complete:
-        # A previous success is historical until its contents check out again.
-        log.progress = replace(progress, complete=False)
+    log.progress = replace(progress, complete=False)
     count, stamps = _start(log, source, steps, progress)
-    pending = None
-    try:
-        if count and count < len(steps) and steps[count - 1].copy:
-            sync_path(steps[count].src)
-        for index in range(count, len(steps)):
-            _apply(steps[index], source, stamps)
-            count = index + 1
-    except (OSError, KeyboardInterrupt) as error:
-        verified = _reconcile(log, source, steps, count, stamps, error)
-        if (
-            verified == count
-            and count < len(steps)
-            and not isinstance(error, _path_ops.NameTakenError)
-        ):
-            step = steps[count]
-            if not entry_present(step.src) or (step.dst and entry_present(step.dst)):
-                pending = step.name
-        count = verified
-        raise
-    finally:
-        log.progress = replace(
-            progress, done=names[:count], complete=count == len(steps), pending=pending
-        )
+    log.progress = replace(
+        progress, done=names[:count], complete=count == len(steps), pending=None
+    )
+    if count and count < len(steps) and steps[count - 1].copy:
+        sync_path(steps[count].src)
+    for i, step in enumerate(steps[count:], count):
+        before = log.progress
+        after = replace(before, done=names[: i + 1], complete=i + 1 == len(steps))
+        log.progress = replace(before, pending=step.name)
+        _copy(log, step, before)
+        try:
+            _apply(step, source, stamps)
+        except (OSError, KeyboardInterrupt) as error:
+            with contextlib.suppress(OSError):
+                _preflight(log, source, steps, i + 1)
+                log.progress = after
+            if i and steps[i - 1].copy and isinstance(error, FileExistsError):
+                prior = steps[i - 1]
+                with contextlib.suppress(OSError):
+                    if (
+                        _stamp(step.src) == stamps[step.src]
+                        and _stamp(prior.src) == stamps[prior.src]
+                    ):
+                        log.progress = replace(
+                            before, done=names[: i - 1], pending=prior.name
+                        )
+                        step.src.unlink()
+                        log.progress = replace(log.progress, pending=None)
+            raise
+        log.progress = after
 
 
 def undo_file(

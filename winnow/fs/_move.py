@@ -161,7 +161,8 @@ def apply_move(
             rollback=lambda _: None,
             commit=lambda: None,
         )
-    target_vacant = not path_exists(destination) or same_entry(source, destination)
+    occupied = path_exists(destination)
+    target_vacant = not occupied or same_entry(source, destination)
     if not target_vacant and undo is not None and not backup_options.enabled:
         raise BackupRequiredError(FileOperation.MOVE, given_destination)
     staging = _MoveStaging(
@@ -180,6 +181,7 @@ def apply_move(
             )
         if undo is not None:
             undo.overwritten = not target_vacant
+            undo.spelling = occupied and target_vacant
             left, right = staging.source_folder[0][1], staging.destination_folder[0][1]
             if target_vacant and left and right and left[0] == right[0]:
                 undo.published = file_evidence(source)
