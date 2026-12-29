@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from assertpy import assert_that
@@ -315,6 +316,39 @@ def test_stats_hit_rate_zero_without_lookups(cache: HashCache) -> None:
 
     assert_that(stats.lookups).is_equal_to(0)
     assert_that(stats.hit_rate).is_equal_to(0.0)
+
+
+def test_stale_paths_ignores_files_under_missing_directory(
+    cache: HashCache, tmp_path: Path
+) -> None:
+    """Keep the cache while a volume is disconnected."""
+    volume = tmp_path.resolve() / "volume"
+    volume.mkdir()
+    photo = volume / "a.jpg"
+    _write_media(path=photo)
+    key = CacheKey.from_file(path=photo, algorithm=HashAlgorithm.PHASH)
+    cache.set(key=key, digest="photo")
+    photo.unlink()
+    volume.rmdir()
+
+    assert_that(cache.stale_paths()).is_empty()
+    assert_that(cache.unavailable_roots()[0].root).is_equal_to(volume)
+    assert_that(cache.prune_stale()).is_zero()
+    assert_that(cache.get(key=key)).is_equal_to("photo")
+
+
+def test_stale_paths_reports_deleted_file_in_existing_directory(
+    cache: HashCache, tmp_path: Path
+) -> None:
+    """An empty mountpoint looks just like a directory after its last deletion."""
+    volume = tmp_path / "volume"
+    volume.mkdir()
+    photo = volume / "a.jpg"
+    photo.touch()
+    key = CacheKey.from_file(path=photo, algorithm=HashAlgorithm.PHASH)
+    cache.set(key=key, digest="photo")
+    photo.unlink()
+    assert_that(cache.stale_paths()).is_equal_to([str(key.path)])
 
 
 def test_prune_stale_removes_entries_for_deleted_files(
@@ -633,3 +667,32 @@ def test_get_many_batch_failure_raises_cache_error(cache: HashCache) -> None:
 
     with pytest.raises(CacheError):
         cache.get_many(keys=[key])
+
+
+def test_prune_stale_deletes_only_given_paths(cache: HashCache, tmp_path: Path) -> None:
+    """An empty selection deletes nothing and a subset stays a subset."""
+    a, b = tmp_path / "a", tmp_path / "b"
+    for path in (a, b):
+        key = CacheKey(path=path, algorithm="test", mtime=0, size=1)
+        cache.set(key=key, digest="test")
+    assert_that(cache.prune_stale(paths=[])).is_zero()
+    assert_that(cache.prune_stale(paths=[str(a)])).is_equal_to(1)
+    assert_that(cache.stale_paths()).is_equal_to([str(b)])
+
+
+@pytest.mark.parametrize("error", [PermissionError(), OSError(5, "I/O error")])
+def test_stale_paths_treats_unreadable_directory_as_unavailable(
+    cache: HashCache,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error: OSError,
+) -> None:
+    """A failed parent stat must keep even apparently missing children."""
+    key = CacheKey(path=tmp_path / "a", algorithm="test", mtime=0, size=1)
+    cache.set(key=key, digest="test")
+    lookup = Mock(side_effect=[FileNotFoundError(), error, tmp_path.parent.stat()])
+    with monkeypatch.context() as context:
+        context.setattr("os.stat", lookup)
+        plan = cache.prune_plan()
+    assert_that(plan.missing_paths).is_empty()
+    assert_that(plan.unavailable_locations[0].root).is_equal_to(tmp_path)

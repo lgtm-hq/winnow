@@ -398,13 +398,17 @@ exits 0; success prints `Removed N entries.`
 
 #### `winnow cache prune`
 
-Removes entries whose source files no longer exist.
+Removes entries for missing files in readable directories. If a directory is missing or
+inaccessible, Winnow keeps its entries and reports an example location. An unmounted
+drive that leaves an empty directory at its mountpoint looks like a directory whose
+files were deleted. Reconnect drives before pruning.
 
-| Flag            | Description                                             |
-| --------------- | ------------------------------------------------------- |
-| `--dry-run`     | List each stale path, then `N stale path(s) (dry run).` |
-| `--yes`, `-y`   | Skip the `Prune N stale path(s)?` prompt.               |
-| `--config FILE` | Path to configuration file.                             |
+| Flag                    | Description                                    |
+| ----------------------- | ---------------------------------------------- |
+| `--dry-run`             | List missing and unavailable paths separately. |
+| `--include-unavailable` | Also prune paths that could not be checked.    |
+| `--yes`, `-y`           | Skip confirmation of the selected paths.       |
+| `--config FILE`         | Path to configuration file.                    |
 
 No stale entries prints `No stale entries.`; a declined prompt prints `Aborted.` and
 exits 0; success prints `Pruned N entries.` (`N` counts rows, so a path cached under
