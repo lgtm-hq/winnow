@@ -16,10 +16,10 @@ from pathlib import Path, PurePath
 
 from winnow.fs._compare import (
     EntryRecord,
+    Folder,
     Identity,
     Level,
     Snapshot,
-    entry_folder,
     entry_identity,
     entry_lineage,
     entry_present,
@@ -74,7 +74,7 @@ class RecoveryLedger:
     logs: list[OperationLog] = field(default_factory=list)
     retained: dict[Path, None] = field(default_factory=dict)
     stand_ins: dict[Identity, Identity] = field(default_factory=dict)
-    remade: set[Identity | None] = field(default_factory=set)
+    remade: set[Identity] = field(default_factory=set)
     set_aside: SetAsideEntries = field(default_factory=SetAsideEntries)
     _backup_records: dict[str, _BackupRecord] = field(default_factory=dict)
     _retained_marks: _Marks = field(default_factory=set)
@@ -121,20 +121,33 @@ class RecoveryLedger:
             and self._retained_marks.isdisjoint(_marks(lineage))
         )
 
-    def is_folder(self, path: Path, folder: Level) -> bool:
+    def is_folder(self, path: Path, folder: Folder, *, missing: bool = False) -> bool:
         """Return whether a path still lies in the folder a step worked in.
 
         Args:
             path: Path of an entry, present or not.
             folder: Result of :func:`entry_folder` when the step was applied.
+            missing: Accept missing folders below a recorded or remade ancestor.
 
         Returns:
-            Whether it is that folder, or the one the rollback made in its place.
+            Whether the nearest existing folder is the recorded one or one the
+            rollback remade.
         """
-        location, identity = entry_folder(path)
-        return location == folder[0] and (
-            identity == folder[1] or identity in self.remade
-        )
+        if locate_entry(path).parent != folder[0][0]:
+            return False
+        for location, expected in folder if missing else folder[:1]:
+            identity = entry_identity(location)
+            if identity is not None:
+                return identity == expected or identity in self.remade
+            if entry_present(location):
+                return False
+        return False
+
+    def unchanged(self, path: Path, record: EntryRecord | None) -> bool:
+        """Return whether a path still holds the entry a step recorded."""
+        if record is None or not self.recognizes(path, record):
+            return False
+        return matches_snapshot(path, record.snapshot, additions=self.unchanged_backups)
 
     def recognizes(self, path: Path, record: EntryRecord) -> bool:
         """Return whether a path still leads to the entry a step recorded.

@@ -16,6 +16,7 @@ from pathlib import Path
 from winnow.fs import transaction as _txn
 from winnow.fs._compare import (
     EntryRecord,
+    Folder,
     entry_present,
     record_entry,
 )
@@ -109,7 +110,7 @@ def rollback_mkdir(
     if not created:
         return
     # A link on the way may lead elsewhere by now.
-    created = {record.folder[0] / path.name: record for path, record in created.items()}
+    created = {r.folder[0][0] / p.name: r for p, r in created.items()}
     report = RecoveryReport(ledger=ledger)
     top = next(iter(created))
     changed = (
@@ -169,6 +170,11 @@ def _create_directories(
         created: Receives each directory as soon as it is made, ordered from
             highest parent to leaf, with the evidence that identifies it.
     """
+    folder: Folder | None = None
     for missing_path in _txn._missing_directories(path) if parents else [path]:
         missing_path.mkdir()
-        created[missing_path] = record_entry(missing_path)
+        created[missing_path] = record = record_entry(missing_path, folder=folder)
+        folder = (
+            (record.folder[0][0] / missing_path.name, record.identity),
+            *record.folder,
+        )

@@ -23,12 +23,11 @@ from winnow.fs import transaction as _txn
 from winnow.fs._cleanup import drop_empty_directories
 from winnow.fs._compare import (
     EntryRecord,
-    Level,
+    Folder,
     entry_folder,
     entry_identity,
     entry_present,
     locate_entry,
-    matches_snapshot,
     record_entry,
     same_content,
 )
@@ -52,6 +51,7 @@ from winnow.fs._path_ops import (
 from winnow.fs._recovery import (
     RecoveryReport,
     StandIn,
+    check_undo,
     claim_entry,
     discard_duplicate,
     restore_entry,
@@ -87,8 +87,8 @@ class _MoveStaging:
     """
 
     temp_path: Path
-    source_folder: Level
-    destination_folder: Level
+    source_folder: Folder
+    destination_folder: Folder
     backups: list[Path] = field(default_factory=list)
     backup_directories: list[Path] = field(default_factory=list)
     destination_tombstone: Path | None = None
@@ -221,6 +221,7 @@ def rollback_move(
         destination=destination,
         staging=staging,
         report=report,
+        check=True,
     )
     if report.problems:
         raise report.to_error(
@@ -236,6 +237,7 @@ def _restore_prior_state(
     destination: Path,
     staging: _MoveStaging,
     report: RecoveryReport,
+    check: bool = False,
 ) -> None:
     """Undo a completed or partially completed move.
 
@@ -248,6 +250,8 @@ def _restore_prior_state(
         destination: Destination path of the move.
         staging: Staging state accumulated while applying the move.
         report: Report that receives any conflict.
+        check: Whether to verify folders and set-aside entries before changing
+            anything.
     """
     report.watch(
         source if staging.source_touched else None,
@@ -257,6 +261,21 @@ def _restore_prior_state(
         staging.destination_tombstone,
         *staging.backups,
     )
+    replaced = staging.destination_tombstone
+    readable = True
+    if check:
+        folders = [(source, staging.source_folder, True)]
+        staged = [staging.source_tombstone]
+        # A target that is gone or cannot be read, as on a failing drive, is left
+        # alone. It must not keep the source from returning.
+        readable = any(p and entry_identity(p) for p in (destination, replaced))
+        if readable:
+            folders.append(
+                (destination, staging.destination_folder, replaced is not None),
+            )
+            staged.append(replaced)
+        if not check_undo(report, folders=folders, staged=staged):
+            return
     if staging.source_moved_to_temp:
         vacated = _return_renamed_source(
             source=source,
@@ -271,9 +290,11 @@ def _restore_prior_state(
             staging=staging,
             report=report,
         )
-    if staging.destination_tombstone is not None:
+    if replaced is not None and not readable:
+        report.add(f"could not check what {destination} held", destination, replaced)
+    elif replaced is not None:
         _restore_prior_destination(
-            tombstone=staging.destination_tombstone,
+            tombstone=replaced,
             staging=staging,
             destination=destination,
             vacated=vacated,
@@ -322,18 +343,9 @@ def _return_renamed_source(
             destination,
         )
         return False
-    ledger, moved = report.ledger, staging.moved
     held = claim_entry(
         destination,
-        matches=lambda path: (
-            moved is not None
-            and ledger.recognizes(path, moved)
-            and matches_snapshot(
-                path,
-                moved.snapshot,
-                additions=ledger.unchanged_backups,
-            )
-        ),
+        matches=lambda path: report.ledger.unchanged(path, staging.moved),
         report=report,
     )
     if held is None:
@@ -346,7 +358,7 @@ def _return_renamed_source(
     )
     if restored:
         report.settle(source)
-    ledger.relocate_backups(source if restored else held)
+    report.ledger.relocate_backups(source if restored else held)
     return True
 
 
@@ -534,7 +546,7 @@ def _execute_replace(
         destination: Destination path to replace.
         staging: Staging state accumulated while applying the move.
     """
-    staging.moved = record_entry(staging.temp_path)
+    staging.moved = record_entry(staging.temp_path, folder=staging.destination_folder)
     staging.temp_path.replace(destination)
     staging.destination_replaced = True
     staging.moved = staging.moved.published_at(destination)

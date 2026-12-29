@@ -19,6 +19,7 @@ from tests.fs.rollback_helpers import (
     file_versions,
     named_paths,
     refuse_hard_links,
+    simulate_companions,
     split_devices,
 )
 from winnow.fs import (
@@ -385,6 +386,7 @@ def test_copy_stays_when_its_source_changed(pair: Path) -> None:
 
 def test_rewritten_companion_in_a_copied_folder_is_not_a_change(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Undoing a later step may leave other attributes, but the same file."""
     magic = b"\x00\x05\x16\x07"
@@ -393,6 +395,7 @@ def test_rewritten_companion_in_a_copied_folder_is_not_a_change(
     (folder / "f").write_bytes(A)
     (folder / "._f").write_bytes(magic + b"original")
     before = describe_tree(tmp_path)
+    simulate_companions(monkeypatch)
 
     def steps(txn: FileSystemTransaction) -> None:
         """Copy the folder and let the system rewrite the companion."""

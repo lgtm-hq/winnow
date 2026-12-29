@@ -96,8 +96,8 @@ class SetAsideEntries:
         for name in names:
             path = Path(folder, name)
             owner = owner_of_companion(path)
-            if self._holds(path) or (
-                owner is not None and self._holds(owner) and is_companion(path)
+            if self.holds(path) or (
+                owner is not None and self.holds(owner) and is_companion(path)
             ):
                 chosen.add(name)
         return chosen
@@ -129,12 +129,16 @@ class SetAsideEntries:
             )
         if not entry_present(current):
             return None
-        if not self._holds(current):
+        if not self.holds(current):
             raise OSError(f"kept {current}, which is not the entry that was set aside")
         return current
 
-    def _holds(self, path: Path) -> bool:
-        """Return whether a path leads to an entry that was set aside."""
+    def holds(self, path: Path) -> bool:
+        """Return whether a path leads to an entry that was set aside.
+
+        Its size and time are not compared: a program that still has it open may
+        write to it, and it is the user's file all the same.
+        """
         record = self._records.get(lookup_name(path.name))
         return (
             record is not None

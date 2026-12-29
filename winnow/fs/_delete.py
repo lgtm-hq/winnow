@@ -15,7 +15,7 @@ from pathlib import Path
 # both modules have fully initialized.
 from winnow.fs import transaction as _txn
 from winnow.fs._cleanup import drop_empty_directories
-from winnow.fs._compare import Level, entry_folder, locate_entry
+from winnow.fs._compare import Folder, entry_folder, locate_entry
 from winnow.fs._ledger import RecoveryLedger
 from winnow.fs._operation import (
     AppliedOperation,
@@ -23,7 +23,7 @@ from winnow.fs._operation import (
     validate_source,
 )
 from winnow.fs._path_ops import temporary_path
-from winnow.fs._recovery import RecoveryReport, restore_entry
+from winnow.fs._recovery import RecoveryReport, check_undo, restore_entry
 from winnow.fs.backup import create_backup
 from winnow.fs.backup_options import BackupOptions
 from winnow.fs.operation_log import OperationLog
@@ -113,7 +113,7 @@ def apply_delete(
 def rollback_delete(
     *,
     path: Path,
-    folder: Level,
+    folder: Folder,
     tombstone: Path,
     backups: list[Path],
     ledger: RecoveryLedger,
@@ -133,7 +133,12 @@ def rollback_delete(
     """
     report = RecoveryReport(ledger=ledger)
     report.watch(path, tombstone, *backups)
-    restore_entry(tombstone, path, folder=folder, report=report)
+    if check_undo(
+        report,
+        folders=[(path, folder, True)],
+        staged=[tombstone],
+    ):
+        restore_entry(tombstone, path, folder=folder, report=report)
     if report.problems:
         raise report.to_error(
             "could not fully roll back filesystem delete",

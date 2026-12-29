@@ -11,10 +11,15 @@ only a single side has says nothing about what a program changed.
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import os
 import stat
+import struct
+import sys
 import unicodedata
 from collections.abc import Callable, Collection, Iterable
+from ctypes import c_char_p, c_int, c_size_t, c_uint, c_void_p
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePath
 
@@ -22,10 +27,19 @@ _COMPARE_CHUNK_BYTES = 1024 * 1024
 _COMPANION_PREFIX = "._"
 _COMPANION_MAGIC = b"\x00\x05\x16\x07"
 _ROOT = PurePath()
+_ATTRLIST = struct.pack("=HHIIIII", 5, 0, 0, 0x80020000, 0, 0, 0)
+_GETATTRLIST: Callable[..., int] | None = None
+if sys.platform == "darwin":
+    with contextlib.suppress(AttributeError, OSError):
+        _fn = ctypes.CDLL(None).getattrlist
+        _fn.argtypes = (c_char_p, c_void_p, c_void_p, c_size_t, c_uint)
+        _fn.restype = c_int
+        _GETATTRLIST = _fn
 
 Snapshot = dict[PurePath, str]
 Identity = tuple[int, int, int]
 Level = tuple[Path, Identity | None]
+Folder = tuple[Level, ...]
 # Picks, from entries beneath a root that were not expected there, those that are fine.
 Additions = Callable[[Path, Iterable[PurePath]], Iterable[PurePath]]
 # Picks, from names in a folder, those that a copy of the folder leaves out.
@@ -44,7 +58,7 @@ class EntryRecord:
             when the step renamed it, as on exFAT.
     """
 
-    folder: Level
+    folder: Folder
     identity: Identity | None
     snapshot: Snapshot | None
     renumbered: bool = False
@@ -115,30 +129,32 @@ def entry_identity(path: Path) -> Identity | None:
     return info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode)
 
 
-def entry_folder(path: Path) -> Level:
-    """Return where the folder of an entry really is and what it is.
+def entry_folder(path: Path) -> Folder:
+    """Return where the folder of an entry really is, with all parents above it.
 
     Args:
         path: Path of the entry. The entry itself is not followed.
 
     Returns:
-        Location and identity of the folder with every symlink resolved.
+        Location and identity of the folder and each parent up to the root,
+        with every symlink resolved.
     """
     folder = locate_entry(path).parent
-    return folder, entry_identity(folder)
+    return tuple((level, entry_identity(level)) for level in (folder, *folder.parents))
 
 
-def record_entry(path: Path) -> EntryRecord:
+def record_entry(path: Path, *, folder: Folder | None = None) -> EntryRecord:
     """Record an entry that a step made, before or after it is published.
 
     Args:
         path: Path of the entry, or of its staged form in the same folder.
+        folder: Already recorded folder of ``path``, to avoid re-statting parents.
 
     Returns:
         Evidence that identifies the entry later.
     """
     return EntryRecord(
-        folder=entry_folder(path),
+        folder=entry_folder(path) if folder is None else folder,
         identity=entry_identity(path),
         snapshot=take_snapshot(path),
     )
@@ -382,18 +398,30 @@ def lookup_name(name: str) -> str:
     return unicodedata.normalize("NFC", name)
 
 
+def _makes_companions(path: Path) -> bool:
+    """Return whether the volume of a path writes AppleDouble companions itself."""
+    if _GETATTRLIST is None:
+        return False
+    buf = ctypes.create_string_buffer(36)
+    if _GETATTRLIST(os.fsencode(path), _ATTRLIST, buf, 36, 1) != 0:
+        return False
+    length, _, caps, _, _, _, valid, _, _ = struct.unpack("=9I", buf.raw)
+    # VOL_CAP_INT_EXTENDED_ATTR (0x4000) is unset when macOS synthesizes ``._`` files.
+    return length >= 36 and bool(valid & 0x4000) and not (caps & 0x4000)
+
+
 def is_companion(path: Path) -> bool:
     """Return whether an entry is a companion file that macOS keeps.
 
-    Its name alone is not enough: the entry it belongs to has to exist beside it,
-    and it has to be a regular file in the AppleDouble format.
+    Its name alone is not enough: its owner must exist beside it, its volume must
+    make such files by itself, and it must be a regular AppleDouble file.
     """
     owner = owner_of_companion(path)
     if owner is None:
         return False
     try:
         owner.lstat()
-        if not stat.S_ISREG(path.lstat().st_mode):
+        if not stat.S_ISREG(path.lstat().st_mode) or not _makes_companions(path):
             return False
         with path.open("rb") as file:
             return file.read(len(_COMPANION_MAGIC)) == _COMPANION_MAGIC

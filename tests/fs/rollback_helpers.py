@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from winnow.fs import FileSystemTransaction, _path_ops
+from winnow.fs import FileSystemTransaction, _compare, _path_ops
 
 
 def abort_after(
@@ -88,6 +88,11 @@ def refuse_hard_links(monkeypatch: pytest.MonkeyPatch) -> None:
         raise OSError(errno.ENOTSUP, "not supported")
 
     monkeypatch.setattr(os, "link", unsupported)
+
+
+def simulate_companions(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Treat the test volume as one where macOS writes AppleDouble companions."""
+    monkeypatch.setattr(_compare, "_makes_companions", lambda _: True)
 
 
 def other_spelling(path: Path) -> Path:

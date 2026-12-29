@@ -23,7 +23,6 @@ from winnow.fs._compare import (
     entry_lineage,
     entry_present,
     locate_entry,
-    matches_snapshot,
     record_entry,
 )
 from winnow.fs._ledger import RecoveryLedger
@@ -42,6 +41,7 @@ from winnow.fs._path_ops import (
 from winnow.fs._recovery import (
     RecoveryReport,
     StandIn,
+    check_undo,
     claim_entry,
     discard_duplicate,
     restore_entry,
@@ -175,9 +175,11 @@ def rollback_copy(
     """
     report = RecoveryReport(ledger=ledger)
     report.watch(destination, destination_tombstone, *backups)
-    if destination_tombstone is not None and not entry_present(destination_tombstone):
-        report.add(f"staged content is missing: {destination_tombstone}")
-    else:
+    if check_undo(
+        report,
+        folders=[(destination, copied.folder, destination_tombstone is not None)],
+        staged=[destination_tombstone],
+    ):
         _remove_copy(
             original=original,
             destination=destination,
@@ -222,19 +224,10 @@ def _remove_copy(
     """
     ledger = report.ledger
     if not entry_present(destination):
-        if not ledger.is_folder(destination, copied.folder):
-            report.add(f"the folder of {destination} was moved or replaced")
         return
     held = claim_entry(
         destination,
-        matches=lambda path: (
-            ledger.recognizes(path, copied)
-            and matches_snapshot(
-                path,
-                copied.snapshot,
-                additions=ledger.unchanged_backups,
-            )
-        ),
+        matches=lambda path: ledger.unchanged(path, copied),
         report=report,
     )
     if held is None:
