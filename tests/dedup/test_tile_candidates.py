@@ -47,16 +47,13 @@ def _square_proposals(
     xs: list[HashedFile], up: list[int], a: int, b: int
 ) -> list[tuple[int, int, int, str, str, None]]:
     """Check both directions directly, outside the band index."""
-    proposals: list[tuple[int, int, int, str, str, None]] = []
     for src, dst, side in ((a, b, "a"), (b, a, "b")):
         crop, target = xs[src].square, xs[dst].square
         if crop and crop.digest and target and target.digest is None:
             distance = (int(crop.digest.digest, 16) ^ up[dst]).bit_count()
             if distance <= 4:
-                proposals.append(
-                    (distance, 20 + 2 * len(TILE_INDEX), 0, "square", side, None)
-                )
-    return proposals
+                return [(distance, 20 + 2 * len(TILE_INDEX), 0, "square", side, None)]
+    return []
 
 
 def _exhaustive(files: list[HashedFile], threshold: int) -> dict[Any, Any]:
@@ -67,7 +64,6 @@ def _exhaustive(files: list[HashedFile], threshold: int) -> dict[Any, Any]:
     crs = [dec(c).value if (c := x.content_region_hash) else None for x in xs]
     ts = [{n: dec(r).value for n, r in x.tile_hashes} for x in xs]
     inv, out = wh.INVERSE_ORIENTATION, {}
-
     for a, b in combinations(range(len(xs)), 2):
         ca, cb = (None if crs[a] == up[a] else crs[a]), (
             None if crs[b] == up[b] else crs[b]
@@ -309,32 +305,22 @@ def test_untiled_order_and_cap() -> None:
 
 def test_centred_square_candidate(tmp_path: Path) -> None:
     """A full-resolution square proposes its precise source box even on cache hits."""
-    source = _family_picture(2)
+    source = _family_picture(2).resize((641, 480))
     box = (80, 0, 560, 480)
-    files = []
-    for name, image in (("wide", source), ("square", source.crop(box))):
-        path = tmp_path / f"{name}.png"
-        image.save(path)
-        files.append(
-            MediaFile(
-                path=path,
-                size_bytes=path.stat().st_size,
-                extension="png",
-                media_type=_MT,
-                creation_date=_NOW,
-            )
-        )
+    paths = (tmp_path / "wide.png", tmp_path / "square.png")
+    source.save(paths[0])
+    source.crop(box).save(paths[1])
+    kw: dict[str, Any] = {"media_type": _MT, "creation_date": _NOW}
+    files = [
+        MediaFile(path=p, size_bytes=p.stat().st_size, extension="png", **kw)
+        for p in paths
+    ]
+    keys = wh.CandidateKeyOptions(orientations=True, tiles=True)
+    hs = {_MT: wh.ImageHasher()}
     with wh.HashCache(tmp_path / "cache.db") as cache:
         for warm in (False, True):
-            batch = wh.hash_candidate_files(
-                files,
-                hashers={_MT: wh.ImageHasher()},
-                cache=cache,
-                keys=wh.CandidateKeyOptions(orientations=True, tiles=True),
-            )
-            assert_that([item.from_cache for item in batch.hashed]).is_equal_to(
-                [warm] * 2
-            )
+            batch = wh.hash_candidate_files(files, hashers=hs, cache=cache, keys=keys)
+            assert_that([x.from_cache for x in batch.hashed]).is_equal_to([warm, warm])
             kept, _ = _run(DuplicateFinder(threshold=0), hashed_files_from_batch(batch))
             assert_that(kept).is_length(1)
             pair = kept[0]

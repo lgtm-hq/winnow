@@ -94,7 +94,7 @@ def _judge(
     for paper in ("white", "black") if transparent else ("white",):
         a, b = _on_paper(first, paper), _on_paper(second, paper)
         measured = measure_picture_pair(
-            a, b, tone_curve_points=profile.tone_curve_points
+            a, b, tone_curve_points=profile.tone_curve_points, bounds=profile
         )
         outcome = judge_picture(measured, bounds=profile)
         flat = outcome.status == ComparisonStatus.INCONCLUSIVE and _alike(a, b)
@@ -104,6 +104,7 @@ def _judge(
         key=lambda r: (
             r[1].tier != RelationTier.SAME_PICTURE,
             r[0].changed_area_unmapped or 0.0,
+            r[0].frame_match is None,
         ),
     )
 

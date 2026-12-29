@@ -1,4 +1,4 @@
-"""Measure an aligned picture pair without applying profile bounds (#405)."""
+"""Measure an aligned picture pair and check uncertain frames (#405)."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from winnow.dedup import _align_search as _search
 from winnow.dedup import _tone_map as _tone
 from winnow.dedup import align as _al
 from winnow.hash.normalize import ORIENTATION_TRANSFORMS
+from winnow.models import relations as rel
 from winnow.models.relations import PictureMeasurements, PictureTransform, PixelBox
 
 DEFAULT_TONE_CURVE_POINTS: Final[int] = _tone.DEFAULT_TONE_CURVE_POINTS
@@ -365,6 +366,7 @@ def _detail_changes(
     box_b: _BoxF,
     size: tuple[int, int],
     mapping: list[Any],
+    full: bool = False,
 ) -> tuple[int, int, list[PixelBox]]:
     """Check all tiles for small edits, counting each pixel only in its core."""
     width, height = size
@@ -382,7 +384,7 @@ def _detail_changes(
             a, b = np.asarray(src.convert("L")), np.asarray(dst.convert("L"))
             if np.abs(a.astype("i2") - b).max() <= _ISOLATED_PEAK:
                 continue
-            dy, dx = _local_shift(a, b)
+            dy, dx = (0, 0) if full else _local_shift(a, b)
             left, top = max(0, -dx), max(0, -dy)
             right, bottom = x1 - x0 - max(0, dx), y1 - y0 - max(0, dy)
             a = a[top:bottom, left:right]
@@ -560,37 +562,39 @@ def _integer_overlap(
     return fitted
 
 
-def _frame_agreement(
-    a: tuple[int, int], b: tuple[int, int], tr: PictureTransform
-) -> tuple[bool, float]:
+def _corner_error(a: Image.Image, b: Image.Image, tr: PictureTransform) -> float:
     """Compare oriented frames in the same order used to fit the transform."""
-    w, h = a if tr.orientation <= 4 else a[::-1]
-    # The smaller width and height can each be rounded by one pixel. Their
-    # allowed uniform scale intervals must intersect (cross-multiply).
-    shape_matches = abs(w * b[1] - h * b[0]) <= max(w + h, sum(b))
 
     def error(src: int, dst: int, scale: float, shift: float) -> float:
         # Both signed endpoint errors are in b. Divide by the scale when
         # a is smaller so that reversing the transform gives the same error.
         return max(abs(shift), abs(shift + scale * src - dst)) / max(1.0, scale)
 
-    return shape_matches, max(
-        error(w, b[0], tr.scale_x, tr.translate_x),
-        error(h, b[1], tr.scale_y, tr.translate_y),
+    return max(
+        error(a.width, b.width, tr.scale_x, tr.translate_x),
+        error(a.height, b.height, tr.scale_y, tr.translate_y),
     )
 
 
 def _measure_ordered(
-    a_img: Image.Image, b_img: Image.Image, *, points: int, swapped: bool
+    a_img: Image.Image,
+    b_img: Image.Image,
+    al: _al.AlignmentResult,
+    *,
+    points: int,
+    swapped: bool,
+    full: bool = False,
 ) -> PictureMeasurements:
-    """Align and measure an already-ordered pair, mirroring when ``swapped``."""
-    al = _al._align_ordered(a_img, b_img)
+    """Measure an already-ordered pair, mirroring when ``swapped``."""
     if not al.complete or not al.shared_region or al.transform is None:
         return PictureMeasurements(complete=al.complete, shared_region=False)
     tr: PictureTransform = al.transform
     t_op = ORIENTATION_TRANSFORMS.get(tr.orientation)
     src_a = a_img if t_op is None else a_img.transpose(t_op)
-    box_a, box_b = _overlap_boxes(src_a, b_img, tr)
+    if not full:
+        box_a, box_b = _overlap_boxes(src_a, b_img, tr)
+    else:
+        box_a, box_b = (0.0, 0.0, *src_a.size), (0.0, 0.0, *b_img.size)
     ow_r = min(box_a[2] - box_a[0], box_b[2] - box_b[0])
     oh_r = min(box_a[3] - box_a[1], box_b[3] - box_b[1])
     cap = min(1.0, float(_MEASURE_SIDE) / max(ow_r, oh_r))
@@ -602,17 +606,20 @@ def _measure_ordered(
     from_a = tm.source == "a"
     ov_s, ov_d = (ov_a, ov_b) if from_a else (ov_b, ov_a)
     mapped = _tone.apply_tone_map(ov_s, *mapping)
-    dst = _refine_target(mapped, ov_d)
+    dst = ov_d if full else _refine_target(mapped, ov_d)
     count, raw = _changed_regions(mapped, dst)
     # The map can take a recoloured object for a new tone. Look without it too.
-    unmapped, _ = _changed_regions(ov_s, _refine_target(ov_s, ov_d), mapped=False)
+    unmapped, _ = _changed_regions(
+        ov_s, ov_d if full else _refine_target(ov_s, ov_d), mapped=False
+    )
     struct = _structure_retained(ov_s, dst, bool(raw))
     if struct is None:
         return PictureMeasurements(complete=False, shared_region=False)
     grid = sz
     # Either nonzero area already records a change. Do not mix resolutions.
     if not (count or unmapped):
-        box_a, box_b = _integer_overlap(src_a, b_img, box_a, box_b)
+        if not full:
+            box_a, box_b = _integer_overlap(src_a, b_img, box_a, box_b)
         grid = (
             min(round(b[2]) - round(b[0]) for b in (box_a, box_b)),
             min(round(b[3]) - round(b[1]) for b in (box_a, box_b)),
@@ -620,7 +627,7 @@ def _measure_ordered(
         src, target = (src_a, b_img) if from_a else (b_img, src_a)
         first, second = (box_a, box_b) if from_a else (box_b, box_a)
         count, unmapped, raw = _detail_changes(
-            src, target, first, second, grid, mapping
+            src, target, first, second, grid, mapping, full
         )
     area = unmapped_area = 0.0
     if count or unmapped:
@@ -637,9 +644,9 @@ def _measure_ordered(
     else:
         tr_o, ca, cb, tm_o = tr, al.coverage_a, al.coverage_b, tm
         boxes = _map_boxes(raw, grid, box_b, b_img.size)
-    shape_matches, corner_error = _frame_agreement(a_img.size, b_img.size, tr)
+    corner_error = _corner_error(src_a, b_img, tr)
     return PictureMeasurements(
-        shape_matches=shape_matches,
+        frame_match="corners" if corner_error <= rel.MAX_CORNER_ERROR_PX else None,
         corner_error_px=corner_error,
         complete=True,
         shared_region=True,
@@ -660,6 +667,7 @@ def measure_picture_pair(
     second: Image.Image,
     *,
     tone_curve_points: int = DEFAULT_TONE_CURVE_POINTS,
+    bounds: rel.PictureBounds | None = None,
 ) -> PictureMeasurements:
     """Align and measure two decoded, orientation-normalized pictures.
 
@@ -685,6 +693,8 @@ def measure_picture_pair(
         first: First decoded, orientation-normalized picture.
         second: Second decoded, orientation-normalized picture.
         tone_curve_points: Knots per channel in the monotone tone curve.
+        bounds: When verifying, check uncertain corners against the full frame
+            only if the aligned result otherwise passes these bounds unchanged.
 
     Returns:
         Completed measurements, completed negative, or incomplete when flat.
@@ -702,4 +712,26 @@ def measure_picture_pair(
     swapped = _al._canonical_swap(a_img, b_img)
     if swapped:
         a_img, b_img = b_img, a_img
-    return _measure_ordered(a_img, b_img, points=tone_curve_points, swapped=swapped)
+    al = _al._align_ordered(a_img, b_img)
+    points, same = tone_curve_points, rel.RelationTier.SAME_PICTURE
+    result = _measure_ordered(a_img, b_img, al, points=points, swapped=swapped)
+    if (
+        bounds is not None
+        and al.transform is not None
+        and result.frame_match is None
+        and result.covered_without_changes
+        and rel.judge_picture(result, bounds=bounds).tier == same
+    ):
+        # Sparse detail can let the fit drift. Keep its measurements, and check
+        # the full frames without allowing either pass to crop back to overlap.
+        # Stretch is measured by the fit. Inferring it again from rounded
+        # export dimensions would reject intact copies with matching pixels.
+        check = _measure_ordered(
+            a_img, b_img, al, points=points, swapped=swapped, full=True
+        )
+        if (
+            check.covered_without_changes
+            and rel.judge_picture(check, bounds=bounds).tier == same
+        ):
+            result = result.model_copy(update={"frame_match": "full_frame"})
+    return result

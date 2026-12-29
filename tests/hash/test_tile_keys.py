@@ -257,8 +257,9 @@ def test_square_ignores_detail_gate_and_uses_displayed_pixels() -> None:
         assert_that(key.digest is None).is_equal_to(height >= 1079)
 
 
+@pytest.mark.parametrize("retry", [False, True])
 def test_complete_old_tiles_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retry: bool
 ) -> None:
     """Reuse a valid v1 snapshot without repeating upright or fixed tile work."""
     path = tmp_path / "source.png"
@@ -266,24 +267,26 @@ def test_complete_old_tiles_once(
     photo.save(path)
     hasher = ImageHasher()
     expected = hasher.hash_candidate_keys(photo, include_tiles=True)
+    newer = _family_picture(2)
+    result = (
+        hasher.hash_candidate_keys(newer, include_tiles=True) if retry else expected
+    )
     old = CacheKey.from_file(path, f"{hasher.cache_algorithm}:tiles-v1")
-    calls = []
+    calls: list[tuple[int, int]] = []
     original = ImageHasher._hash_gray
 
     def counted(self: ImageHasher, image: Image.Image) -> Any:
+        if retry and not calls:
+            newer.save(path)
         calls.append(image.size)
         return original(self, image)
 
     monkeypatch.setattr(ImageHasher, "_hash_gray", counted)
     with HashCache(tmp_path / "cache.db") as cache:
-        cache.set(
-            replace(old, algorithm=hasher.cache_algorithm), expected.upright.serialize()
-        )
-        cache.set(
-            old,
-            f"{len(expected.tiles)}:"
-            + ",".join(f"{n}={h.serialize()}" for n, h in expected.tiles),
-        )
+        upright = replace(old, algorithm=hasher.cache_algorithm)
+        cache.set(upright, expected.upright.serialize())
+        tiles = ",".join(f"{n}={h.serialize()}" for n, h in expected.tiles)
+        cache.set(old, f"{len(expected.tiles)}:{tiles}")
         for warm in (False, True):
             got = hash_candidate_files(
                 [_media(path)],
@@ -292,6 +295,7 @@ def test_complete_old_tiles_once(
                 cache=cache,
             ).hashed[0]
             assert_that(got.from_cache).is_equal_to(warm)
-            assert_that(got.tile_hashes).is_equal_to(expected.tiles)
-            assert_that(got.square).is_equal_to(expected.square)
-            assert_that(calls).is_length(1)
+            assert_that(got.perceptual_hash).is_equal_to(result.upright)
+            assert_that(got.tile_hashes).is_equal_to(result.tiles)
+            assert_that(got.square).is_equal_to(result.square)
+            assert_that(calls).is_length(3 + len(result.tiles) if retry else 1)
