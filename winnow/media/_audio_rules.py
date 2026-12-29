@@ -20,6 +20,8 @@ from decimal import ROUND_HALF_EVEN, Decimal
 from typing import Final
 
 from winnow.media._ffprobe import BoundedRun
+from winnow.media._stream_probe import disposition_set as _disposition
+from winnow.media._stream_probe import is_attached_pic as _is_attached_pic
 from winnow.models.media import AudioFlag
 
 ACCEPTED_FORMAT_NAMES: Final[frozenset[str]] = frozenset(
@@ -1389,35 +1391,6 @@ def parse_positive_decimal(value: object) -> Decimal | None:
     """
     parsed = parse_decimal(value)
     return parsed if parsed is not None and parsed > 0 else None
-
-
-def _is_attached_pic(stream: dict[str, object]) -> bool:
-    """Report whether a stream is cover art.
-
-    Args:
-        stream: An ffprobe stream object.
-
-    Returns:
-        ``True`` when ``disposition.attached_pic`` is 1.
-    """
-    return _disposition(stream, "attached_pic")
-
-
-def _disposition(stream: dict[str, object], key: str) -> bool:
-    """Read one disposition bit of a stream.
-
-    Args:
-        stream: An ffprobe stream object.
-        key: Disposition name.
-
-    Returns:
-        ``True`` when the disposition value is exactly 1.
-    """
-    disposition = stream.get("disposition")
-    if not isinstance(disposition, dict):
-        return False
-    value = disposition.get(key)
-    return isinstance(value, int) and not isinstance(value, bool) and value == 1
 
 
 def parse_probe_score(value: object) -> int | None:

@@ -25,11 +25,11 @@ from tests.media.audio_support import (
     run_result,
 )
 from winnow.exceptions import MediaError
+from winnow.media import _stream_probe
 from winnow.media import audio as audio_module
 from winnow.media._audio_rules import HEADER_SHOW_ENTRIES
 from winnow.media._ffprobe import BoundedRun, BoundedRunError
 from winnow.media.audio import FORMAT_WHITELIST, extract_audio_metadata
-from winnow.media.audio import _open_descriptor as open_descriptor
 from winnow.models.media import AudioFlag, MediaMetadata
 
 RECORDED_DIR = Path(__file__).resolve().parent / "fixtures" / "audio" / "recorded"
@@ -59,7 +59,7 @@ def _install(
     """
     monkeypatch.setattr(audio_module, "find_binary", lambda name: FAKE_BINARY)
     monkeypatch.setattr(audio_module, "ffprobe_version", lambda binary: banner)
-    monkeypatch.setattr(audio_module, "fd_protocol_supported", lambda binary: fd)
+    monkeypatch.setattr(_stream_probe, "fd_protocol_supported", lambda binary: fd)
     monkeypatch.setattr(audio_module, "run_bounded", runner)
 
 
@@ -834,7 +834,7 @@ def test_symlink_form_without_dev_fd_links_the_path(
         return header if "-select_streams" not in argv else run_result()
 
     _install(monkeypatch, runner, fd=False)
-    monkeypatch.setattr(audio_module, "_DESCRIPTOR_DIR", tmp_path / "no-dev-fd")
+    monkeypatch.setattr(_stream_probe, "_DESCRIPTOR_DIR", tmp_path / "no-dev-fd")
 
     metadata = extract_audio_metadata(path)
 
@@ -962,7 +962,7 @@ def test_replaced_path_without_dev_fd_is_inconsistent(
     other = tmp_path / "other.flac"
     other.write_bytes(b"fLaC")
     _install(monkeypatch, _changing_runner(lambda: other.replace(path)), fd=False)
-    monkeypatch.setattr(audio_module, "_DESCRIPTOR_DIR", tmp_path / "no-dev-fd")
+    monkeypatch.setattr(_stream_probe, "_DESCRIPTOR_DIR", tmp_path / "no-dev-fd")
 
     assert_that(extract_audio_metadata(path)).is_equal_to(
         MediaMetadata(audio_flags=(AudioFlag.INCONSISTENT,)),
@@ -977,7 +977,7 @@ def test_removed_path_without_dev_fd_is_inconsistent(
     path = tmp_path / "song.flac"
     path.write_bytes(b"fLaC")
     _install(monkeypatch, _changing_runner(path.unlink), fd=False)
-    monkeypatch.setattr(audio_module, "_DESCRIPTOR_DIR", tmp_path / "no-dev-fd")
+    monkeypatch.setattr(_stream_probe, "_DESCRIPTOR_DIR", tmp_path / "no-dev-fd")
 
     assert_that(extract_audio_metadata(path).audio_flags).is_equal_to(
         (AudioFlag.INCONSISTENT,),
@@ -1031,7 +1031,7 @@ def test_unopenable_file_raises(
         raise PermissionError("denied")
 
     _install(monkeypatch, _header_then(run_result()), fd=fd)
-    monkeypatch.setattr("winnow.media.audio.os.open", refuse)
+    monkeypatch.setattr("winnow.media._stream_probe.os.open", refuse)
     path = tmp_path / "song.flac"
     path.write_bytes(b"fLaC")
 
@@ -1044,7 +1044,10 @@ def test_descriptor_must_be_a_regular_file(tmp_path: Path) -> None:
     fifo = tmp_path / "pipe.mp3"
     os.mkfifo(fifo)
 
-    with pytest.raises(MediaError), open_descriptor(fifo):
+    with (
+        pytest.raises(MediaError),
+        _stream_probe.probe_source(fifo, FAKE_BINARY, kind="audio"),
+    ):
         pytest.fail("a FIFO must not be handed to ffprobe")
 
 
@@ -1303,8 +1306,8 @@ def test_path_not_naming_the_descriptor_probes_nothing(
         return run_result()
 
     _install(monkeypatch, runner, fd=False)
-    monkeypatch.setattr(audio_module, "_DESCRIPTOR_DIR", tmp_path / "no-dev-fd")
-    monkeypatch.setattr(audio_module, "_path_identity", lambda path: (-1,))
+    monkeypatch.setattr(_stream_probe, "_DESCRIPTOR_DIR", tmp_path / "no-dev-fd")
+    monkeypatch.setattr(_stream_probe, "path_identity", lambda path: (-1,))
     path = tmp_path / "song.flac"
     path.write_bytes(b"fLaC")
 
@@ -1334,7 +1337,7 @@ def test_path_replaced_by_identical_twin_is_inconsistent(
         twin.replace(path)
 
     _install(monkeypatch, _changing_runner(swap), fd=False)
-    monkeypatch.setattr(audio_module, "_DESCRIPTOR_DIR", tmp_path / "no-dev-fd")
+    monkeypatch.setattr(_stream_probe, "_DESCRIPTOR_DIR", tmp_path / "no-dev-fd")
 
     assert_that(extract_audio_metadata(path)).is_equal_to(
         MediaMetadata(audio_flags=(AudioFlag.INCONSISTENT,)),
@@ -1349,7 +1352,7 @@ def test_path_fallback_with_matching_path_keeps_facts(
     path = tmp_path / "song.flac"
     path.write_bytes(b"fLaC")
     _install(monkeypatch, _changing_runner(lambda: None), fd=False)
-    monkeypatch.setattr(audio_module, "_DESCRIPTOR_DIR", tmp_path / "no-dev-fd")
+    monkeypatch.setattr(_stream_probe, "_DESCRIPTOR_DIR", tmp_path / "no-dev-fd")
 
     metadata = extract_audio_metadata(path)
 

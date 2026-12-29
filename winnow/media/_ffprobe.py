@@ -7,9 +7,8 @@ shell, and every process is started by :func:`_spawn`.
 
 Two runners live here:
 
-* :func:`run_command` captures text output with a time-out. The video reader
-  uses it.
-* :func:`run_bounded` is the guarded runner the audio reader uses. The child
+* :func:`run_command` captures text output with a time-out for frame extraction.
+* :func:`run_bounded` guards audio and video metadata reads. The child
   runs in its own process group (its own session on POSIX); the run time,
   the bytes read from stdout and stderr, and the length of one stdout line
   are bounded, and on any breach the whole group is killed and the child

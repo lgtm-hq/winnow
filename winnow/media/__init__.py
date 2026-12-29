@@ -53,10 +53,13 @@ from winnow.media.service import (
     create_metadata_service,
 )
 from winnow.media.video import (
+    VideoProbe,
+    VideoStatus,
     extract_frame,
     extract_video_metadata,
     ffmpeg_available,
     ffprobe_available,
+    probe_video,
     read_video_tags,
 )
 
@@ -77,6 +80,9 @@ __all__ = [
     "FormatRegistry",
     "MetadataService",
     "TypeSignal",
+    "VideoProbe",
+    "VideoStatus",
+    "probe_video",
     "create_default_format_registry",
     "collect_directory_stats",
     "create_metadata_service",

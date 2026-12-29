@@ -18,7 +18,10 @@ import pytest
 from assertpy import assert_that
 
 from winnow.exceptions import MediaError
+from winnow.media import _ffprobe, _stream_probe, video
 from winnow.media.video import (
+    VideoProbe,
+    VideoStatus,
     _parse_ffprobe_output,
     extract_frame,
     extract_video_metadata,
@@ -82,7 +85,24 @@ def _use_binaries(monkeypatch: pytest.MonkeyPatch) -> None:
     Args:
         monkeypatch: Pytest monkeypatch fixture.
     """
+
+    def bounded(argv: list[str], **kwargs: object) -> _ffprobe.BoundedRun:
+        try:
+            result = _ffprobe._capture(argv, timeout=1)
+        except TimeoutExpired:
+            return _ffprobe.BoundedRun(-9, b"", b"", True, False)
+        return _ffprobe.BoundedRun(
+            result.returncode,
+            result.stdout.encode(),
+            result.stderr.encode(),
+            False,
+            False,
+        )
+
     monkeypatch.setattr(_WHICH_TARGET, lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(video, "ffprobe_version", lambda _: "ffprobe version 9.0.2")
+    monkeypatch.setattr(_stream_probe, "fd_protocol_supported", lambda _: False)
+    monkeypatch.setattr(video, "run_bounded", bounded)
 
 
 def test_extract_video_metadata_parses_ffprobe(
@@ -356,7 +376,12 @@ def test_extract_video_metadata_falls_back_past_na_stream_values() -> None:
         },
     )
 
-    metadata = _parse_ffprobe_output(payload=payload, path=Path("clip.mkv"))
+    data = json.loads(payload)
+    metadata = _parse_ffprobe_output(
+        VideoProbe(
+            VideoStatus.OK, format=data["format"], streams=tuple(data["streams"])
+        )
+    )
 
     assert_that(metadata.duration_seconds).is_equal_to(12.5)
     assert_that(metadata.bitrate).is_equal_to(800000)
@@ -387,9 +412,7 @@ def test_parse_ffprobe_output_captured_at(
     expected: datetime | None,
 ) -> None:
     """format.tags.creation_time populates captured_at when parseable."""
-    payload = json.dumps({"streams": [], "format": format_block})
-
-    metadata = _parse_ffprobe_output(payload=payload, path=Path("clip.mp4"))
+    metadata = _parse_ffprobe_output(VideoProbe(VideoStatus.OK, format=format_block))
 
     assert_that(metadata.captured_at).is_equal_to(expected)
 
@@ -404,6 +427,7 @@ def test_read_video_tags_lowercases_format_tags(
     _use_binaries(monkeypatch)
     payload = json.dumps(
         {
+            "streams": [],
             "format": {
                 "tags": {
                     "com.apple.quicktime.content.identifier": "ABC-123",
@@ -426,11 +450,11 @@ def test_read_video_tags_lowercases_format_tags(
     )
 
 
-def test_read_video_tags_uses_show_format_only(
+def test_read_video_tags_uses_one_header(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The tag probe asks ffprobe for the container format without streams."""
+    """The tag probe asks for both sections in one bounded run."""
     video = tmp_path / "clip.mov"
     video.write_bytes(b"fake")
     _use_binaries(monkeypatch)
@@ -446,7 +470,7 @@ def test_read_video_tags_uses_show_format_only(
 
     assert_that(seen).is_length(1)
     assert_that(seen[0]).contains("-show_format")
-    assert_that(seen[0]).does_not_contain("-show_streams")
+    assert_that(seen[0]).contains("-show_streams")
 
 
 def test_read_video_tags_empty_without_ffprobe(
@@ -527,10 +551,15 @@ def test_relative_dash_paths_are_passed_absolute(
     (tmp_path / "-x.mp4").write_bytes(b"fake")
     monkeypatch.chdir(tmp_path)
     _use_binaries(monkeypatch)
+    monkeypatch.setattr(_stream_probe, "_DESCRIPTOR_DIR", tmp_path / "no-dev-fd")
     seen: list[list[str]] = []
 
     def fake_run(argv: list[str], **kwargs: object) -> CompletedProcess[str]:
         seen.append(argv)
+        if argv[-1].startswith("file:"):
+            assert_that(Path(argv[-1][5:]).resolve()).is_equal_to(
+                Path("-x.mp4").resolve()
+            )
         if argv[-1].endswith(".png"):
             Path(argv[-1]).write_bytes(b"image")
         return _completed(stdout=_FFPROBE_JSON)
@@ -541,10 +570,9 @@ def test_relative_dash_paths_are_passed_absolute(
     read_video_tags(Path("-x.mp4"))
     extract_frame(Path("-x.mp4"), Path("-frame.png"))
 
-    source = str(tmp_path.resolve() / "-x.mp4")
     probe, tags, frame = seen
-    assert_that(Path(probe[-1]).resolve()).is_equal_to(Path(source))
-    assert_that(Path(tags[-1]).resolve()).is_equal_to(Path(source))
+    for args in (probe, tags):
+        assert_that(args[-1]).starts_with("file:/").ends_with("/input")
     assert_that(frame[frame.index("-i") + 1]).ends_with("/-x.mp4")
     assert_that(Path(frame[-1]).is_absolute()).is_true()
     for argv in seen:

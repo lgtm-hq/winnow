@@ -277,12 +277,6 @@ Known limits (not worked around):
 
 from __future__ import annotations
 
-import contextlib
-import os
-import stat
-import tempfile
-from collections.abc import Callable, Iterator
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
@@ -315,12 +309,13 @@ from winnow.media._audio_rules import (
 from winnow.media._ffprobe import (
     FFPROBE,
     BoundedRunError,
-    fd_protocol_supported,
     ffprobe_version,
     find_binary,
     parse_version_major,
     run_bounded,
 )
+from winnow.media._stream_probe import FileIdentity, probe_source
+from winnow.media._stream_probe import ProbeSource as _ProbeSource
 from winnow.models.media import AudioFlag, MediaMetadata
 
 FORMAT_WHITELIST: Final[str] = (
@@ -335,36 +330,6 @@ WALK_MAX_TIMEOUT_SECONDS: Final[float] = 300.0
 HEADER_STDOUT_LIMIT: Final[int] = 8 * 1024 * 1024
 WALK_STDOUT_LIMIT: Final[int] = 256 * 1024 * 1024
 STDERR_LIMIT: Final[int] = 64 * 1024
-
-_DESCRIPTOR_DIR: Final[Path] = Path("/dev/fd")
-
-FileIdentity = tuple[int, ...]
-"""Device, inode, size, and modification time (ns) of the probed file."""
-
-
-@dataclass(frozen=True, slots=True)
-class _ProbeSource:
-    """How ffprobe receives the file.
-
-    Args:
-        protocol: Value for ``-protocol_whitelist``.
-        input_args: Trailing input arguments.
-        stdin: Descriptor handed to ffprobe as stdin.
-        size: File size in bytes.
-        rewind: Resets the descriptor before each run.
-        identity: Returns the file's current identity (A6).
-        path_matches: Reports whether the path ffprobe reads names the
-            opened file (A12g); always ``True`` when ffprobe reads the
-            descriptor.
-    """
-
-    protocol: str
-    input_args: tuple[str, ...]
-    stdin: int
-    size: int
-    rewind: Callable[[], None]
-    identity: Callable[[], FileIdentity]
-    path_matches: Callable[[], bool] = lambda: True
 
 
 def extract_audio_metadata(path: Path) -> MediaMetadata:
@@ -396,7 +361,7 @@ def extract_audio_metadata(path: Path) -> MediaMetadata:
     if major is None:
         return _unavailable("ffprobe -version could not be read or parsed")
     benign = BENIGN_STDERR_BY_MAJOR.get(major, frozenset())
-    with _probe_source(path=path, binary=binary) as source:
+    with probe_source(path, binary, kind="audio") as source:
         try:
             return _checked_probe(binary=binary, source=source, benign=benign)
         except OSError as exc:
@@ -596,152 +561,6 @@ def _base_argv(binary: str, source: _ProbeSource) -> list[str]:
         "-format_whitelist",
         FORMAT_WHITELIST,
     ]
-
-
-@contextlib.contextmanager
-def _probe_source(*, path: Path, binary: str) -> Iterator[_ProbeSource]:
-    """Hand the file to ffprobe without its name (R1).
-
-    The file is opened in both forms, so an unreadable file fails the same
-    way, and the open descriptor is ffprobe's stdin. With the ``fd``
-    protocol ffprobe reads it through ``-fd 0 fd:``. Otherwise ffprobe gets
-    ``file:<absolute path>`` of a symlink named ``input`` in a private
-    temporary directory; the link points at ``/dev/fd/0``, ffprobe's own
-    stdin, so it reads the file that was opened even if the path is replaced
-    later. Where ``/dev/fd`` does not exist the link points at the file's
-    absolute path, and the path's identity must equal the descriptor's
-    before and after the probe (A6, A12g).
-
-    Args:
-        path: The audio file.
-        binary: Absolute path of the ffprobe binary.
-
-    Yields:
-        The probe source.
-
-    Raises:
-        MediaError: If the file cannot be opened or is not a regular file,
-            or the link cannot be made.
-    """
-    with _open_descriptor(path) as (descriptor, size):
-        if fd_protocol_supported(binary):
-            yield _ProbeSource(
-                protocol="fd",
-                input_args=("-fd", "0", "fd:"),
-                stdin=descriptor,
-                size=size,
-                rewind=lambda: _rewind(descriptor),
-                identity=lambda: _identity(descriptor),
-            )
-            return
-        with tempfile.TemporaryDirectory(prefix="winnow-ffprobe-") as private:
-            link = Path(private) / "input"
-            by_descriptor = _DESCRIPTOR_DIR.is_dir()
-            try:
-                link.symlink_to(
-                    _DESCRIPTOR_DIR / "0" if by_descriptor else path.absolute(),
-                )
-            except OSError as exc:
-                raise MediaError(
-                    "cannot link audio file for ffprobe",
-                    operation="extract_audio_metadata",
-                    file_path=path,
-                    details={"error": str(exc)},
-                ) from exc
-            yield _ProbeSource(
-                protocol="file",
-                input_args=(f"file:{link}",),
-                stdin=descriptor,
-                size=size,
-                rewind=lambda: _rewind(descriptor),
-                identity=lambda: _identity(descriptor),
-                path_matches=(
-                    (lambda: True)
-                    if by_descriptor
-                    else (lambda: _path_identity(path) == _identity(descriptor))
-                ),
-            )
-
-
-@contextlib.contextmanager
-def _open_descriptor(path: Path) -> Iterator[tuple[int, int]]:
-    """Open a regular file read-only for ffprobe's stdin.
-
-    The descriptor is opened non-blocking so a FIFO cannot stall the open,
-    and checked to be a regular file after opening.
-
-    Args:
-        path: The audio file.
-
-    Yields:
-        The descriptor and the file size.
-
-    Raises:
-        MediaError: If the file cannot be opened or is not a regular file.
-    """
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
-    try:
-        descriptor = os.open(path, flags)
-    except OSError as exc:
-        raise MediaError(
-            "cannot open audio file",
-            operation="extract_audio_metadata",
-            file_path=path,
-            details={"error": str(exc)},
-        ) from exc
-    try:
-        info = os.fstat(descriptor)
-        if not stat.S_ISREG(info.st_mode):
-            raise MediaError(
-                "audio path is not a regular file",
-                operation="extract_audio_metadata",
-                file_path=path,
-            )
-        yield descriptor, info.st_size
-    finally:
-        os.close(descriptor)
-
-
-def _rewind(descriptor: int) -> None:
-    """Move a descriptor back to the start of the file.
-
-    The descriptor shares its offset with ffprobe's stdin, so each call must
-    start from byte zero.
-
-    Args:
-        descriptor: Open file descriptor.
-    """
-    os.lseek(descriptor, 0, os.SEEK_SET)
-
-
-def _identity(descriptor: int) -> FileIdentity:
-    """Return the identity and change data of an open file (A6).
-
-    Args:
-        descriptor: Open file descriptor.
-
-    Returns:
-        Device, inode, size, and modification time in nanoseconds.
-    """
-    info = os.fstat(descriptor)
-    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
-
-
-def _path_identity(path: Path) -> FileIdentity:
-    """Return the identity and change data of the file a path names now.
-
-    Args:
-        path: The audio file's path.
-
-    Returns:
-        Device, inode, size, and modification time, or ``(-1,)`` when the
-        path cannot be read, which never equals a real identity.
-    """
-    try:
-        info = os.stat(path)
-    except OSError:
-        return (-1,)
-    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
 
 
 def _unavailable(reason: str) -> MediaMetadata:
