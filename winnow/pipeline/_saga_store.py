@@ -10,6 +10,7 @@ commands.
 
 from __future__ import annotations
 
+import contextlib
 import shutil
 import sqlite3
 import stat
@@ -170,10 +171,24 @@ class SagaStore:
             ) from error
 
 
+_REFUSALS = {
+    "missing": "there is no session log",
+    "non-regular": "the session log is not an ordinary file",
+    "unreadable": "the session log cannot be read",
+    "journal": "the session log has an unfinished rollback journal",
+    "changing": "the session log changed while it was copied, try again",
+    "foreign": "the file is not a session log",
+    "older": "the session log was written by an older winnow",
+    "newer": "the session log was written by a newer winnow",
+}
+"""Reasons for refusing a read-only open, stable for callers, with their text."""
+_SNAPSHOT_ATTEMPTS = 3
+
+
 def _refusal(path: Path, reason: str, **details: object) -> SagaError:
     """Describe a read-only open failure without requiring message parsing."""
     return SagaError(
-        f"{reason} saga transaction log",
+        _REFUSALS[reason],
         operation="saga_log.open_readonly",
         file_path=path,
         details={"reason": reason, **details},
@@ -192,29 +207,48 @@ def _stamp(path: Path) -> tuple[int, ...] | None:
 
 
 def _snapshot(path: Path, connection: sqlite3.Connection) -> None:
-    """Copy the log as SQLite would find it, without touching its folder.
+    """Load every committed row into memory without leaving a file behind.
 
-    Even a read-only connection can create side files beside a log in WAL mode.
-    A private copy of the file and its WAL lets SQLite itself decide which rows
-    are committed. The main file is read through SQLite, because closing it
-    directly would release the locks of a writer in this process. The copy is
-    discarded when a writer changed a file meanwhile.
+    A log in use, or left by a crash, has its shared index beside it. SQLite then
+    coordinates this reader with a writer, as for any other reader. Only that
+    index records the visit.
+
+    Without the index nobody has the log open, and an ordinary connection would
+    create one. A closed log is complete in its main file, which SQLite can read as
+    immutable. A writer that arrives meanwhile brings the index along, which starts
+    another attempt.
     """
     source = path.resolve(strict=True)
-    files = [Path(f"{source}{suffix}") for suffix in ("", "-wal", "-journal")]
-    before = [*map(_stamp, files)]
-    if before[2] is not None:
-        raise _refusal(path, "pending rollback journal for")
+    files = [Path(f"{source}{end}") for end in ("", "-wal", "-shm", "-journal")]
+    for _ in range(_SNAPSHOT_ATTEMPTS):
+        before = [*map(_stamp, files)]
+        _, wal, index, journal = before
+        if journal is not None:
+            raise _refusal(path, "journal")
+        if index is None and wal is not None and wal[2]:
+            _copy_with_wal(files[0], files[1], connection)
+        else:
+            mode = "mode=ro" if index else "mode=ro&immutable=1"
+            with closing(sqlite3.connect(f"{source.as_uri()}?{mode}", uri=True)) as log:
+                log.backup(connection)
+            if index is not None:
+                return
+        if before == [*map(_stamp, files)]:
+            return
+    raise _refusal(path, "changing")
+
+
+def _copy_with_wal(main: Path, wal: Path, connection: sqlite3.Connection) -> None:
+    """Read a log that lost its index, as after a restore from a backup.
+
+    SQLite has to rebuild the index to know which rows are committed, so it gets a
+    private copy, removed at once.
+    """
     with tempfile.TemporaryDirectory(prefix="winnow-log-") as folder:
         copy = Path(folder) / DATABASE_NAME
-        # Never query a live database through immutable, only copy its pages.
-        uri = f"{source.as_uri()}?mode=ro&immutable=1"
-        with closing(sqlite3.connect(uri, uri=True)) as raw:
-            copy.write_bytes(raw.serialize())
-        if before[1] is not None:
-            shutil.copyfile(files[1], f"{copy}-wal")
-        if before != [*map(_stamp, files)]:
-            raise _refusal(path, "changing")
+        shutil.copyfile(main, copy)
+        with contextlib.suppress(FileNotFoundError):
+            shutil.copyfile(wal, f"{copy}-wal")
         with closing(sqlite3.connect(copy)) as private:
             private.backup(connection)
 
@@ -223,9 +257,11 @@ def _open_readonly(path: Path) -> sqlite3.Connection:
     """Validate the snapshot against the history queries without migrating it."""
     connection = sqlite3.connect(MEMORY_PATH, isolation_level=None)
     connection.row_factory = sqlite3.Row
+    tables = False
     try:
         connection.execute("PRAGMA trusted_schema=OFF")
         _snapshot(path, connection)
+        tables = True
         connection.execute("PRAGMA query_only=ON")
         connection.execute("PRAGMA temp_store=MEMORY")
         version = connection.execute(
@@ -238,13 +274,16 @@ def _open_readonly(path: Path) -> sqlite3.Connection:
         if version != SCHEMA_VERSION:
             reason = "older" if version < SCHEMA_VERSION else "newer"
             raise _refusal(path, reason, found=version, expected=SCHEMA_VERSION)
-        connection.execute(f"{SELECT_SESSIONS} LIMIT 0")
-        connection.execute(f"{SELECT_COMMANDS} LIMIT 0")
+        connection.execute(SELECT_SESSIONS).close()
+        connection.execute(SELECT_COMMANDS).close()
     except BaseException as error:
         connection.close()
-        if isinstance(error, FileNotFoundError):
-            raise _refusal(path, "missing") from error
         if isinstance(error, OSError):
+            raise _refusal(
+                path, "unreadable" if path.exists() else "missing"
+            ) from error
+        if isinstance(error, sqlite3.OperationalError) and not tables:
+            # An access or disk error does not tell what kind of file it is.
             raise _refusal(path, "unreadable") from error
         if isinstance(error, (sqlite3.Error, ValueError)):
             raise _refusal(path, "foreign") from error
