@@ -687,7 +687,9 @@ def _cover_timescale_benign(container: str, streams: list[dict[str, object]]) ->
     return sample_rate is not None and primary.get("time_base") == f"1/{sample_rate}"
 
 
-def load_probe_json(payload: bytes) -> dict[str, object] | None:
+def load_probe_json(
+    payload: bytes, *, repeated_keys: bool = False
+) -> dict[str, object] | None:
     """Parse ffprobe JSON strictly.
 
     The payload must be valid UTF-8 and valid JSON without repeated keys in
@@ -695,6 +697,8 @@ def load_probe_json(payload: bytes) -> dict[str, object] | None:
 
     Args:
         payload: Raw stdout of the header call.
+        repeated_keys: Let the last of several equal keys win. Tag names with
+            different invalid bytes become equal when ffprobe replaces them.
 
     Returns:
         The top-level object, or ``None`` when the payload fails any check.
@@ -703,7 +707,7 @@ def load_probe_json(payload: bytes) -> dict[str, object] | None:
         text = payload.decode("utf-8", errors="strict")
         data = json.loads(
             text,
-            object_pairs_hook=_reject_duplicate_keys,
+            object_pairs_hook=dict if repeated_keys else _reject_duplicate_keys,
             parse_constant=_reject_constant,
         )
     except (UnicodeDecodeError, ValueError):

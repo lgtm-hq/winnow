@@ -42,6 +42,7 @@ from winnow.media._ffprobe import (
 )
 from winnow.media._stream_probe import (
     FileIdentity,
+    ProbeSource,
     is_attached_pic,
     path_identity,
     probe_source,
@@ -53,14 +54,16 @@ _PROBE_TIMEOUT_SECONDS: Final[float] = 30.0
 _STDOUT_LIMIT: Final = 8 * 1024 * 1024
 """Audio header budget, over six times a 128-track file with a 1 MiB tag."""
 _STDERR_LIMIT: Final = 64 * 1024
-"""Same diagnostic budget as audio, with only errors enabled."""
+"""How much of the messages is kept. Damaged frames can cause far more."""
 _FRAME_TIMEOUT_SECONDS: Final[float] = 60.0
 _FORMATS: Final = (
     "mov,matroska,avi,mpegts,mpeg,flv,asf,ogg,rm,dv,mpegvideo,m4v,yuv4mpegpipe,"
-    "flic,bink,smk,nsv,mv,mp3,wav,aiff,jpegxs_pipe,png_pipe"
+    "flic,bink,smk,nsv,mv,mp3,wav,aiff,jpegxs_pipe,png_pipe,"
+    "h264,hevc,ivf,mxf,wtv,nut"
 )
 
 
+_MNG_SIGNATURE: Final = b"\x8aMNG\r\n\x1a\n"
 _SHOW = ("-print_format", "json", "-show_format", "-show_streams")
 _NO_REFERENCES = ("-enable_drefs", "0", "-use_absolute_path", "0")
 
@@ -107,14 +110,7 @@ def probe_video(path: Path) -> VideoProbe:
         with probe_source(path, binary, kind="video") as source:
             if source.identity() != before:
                 return replace(result, after=path_identity(path))
-            # MNG needs a PNG decoder hint without its suffix. Never allow image2,
-            # which treats names as patterns and can open neighbouring files.
-            options = []
-            if (
-                path.suffix.lower() == ".mng"
-                and os.pread(source.stdin, 8, 0) == b"\x8aMNG\r\n\x1a\n"
-            ):
-                options = ["-f", "png_pipe"]
+            options = _input_options(path, source)
             argv = [binary, "-hide_banner", "-v", "error"]
             argv.extend(("-protocol_whitelist", source.protocol))
             argv.extend(("-format_whitelist", _FORMATS))
@@ -124,6 +120,7 @@ def probe_video(path: Path) -> VideoProbe:
                 timeout=_PROBE_TIMEOUT_SECONDS,
                 stdout_limit=_STDOUT_LIMIT,
                 stderr_limit=_STDERR_LIMIT,
+                trim_stderr=True,
             )
             result = replace(
                 result,
@@ -131,13 +128,35 @@ def probe_video(path: Path) -> VideoProbe:
                 stderr_lines=tuple(run.stderr.decode(errors="replace").splitlines()),
             )
             unchanged = result.after == before == source.identity()
-    except MediaError:
-        return result
+    except MediaError as exc:
+        reason = str(exc.context.details.get("error", exc))
+        return replace(result, stderr_lines=(reason,))
     except (OSError, BoundedRunError) as exc:
         return replace(
             result, status=VideoStatus.BACKEND_UNAVAILABLE, stderr_lines=(str(exc),)
         )
     return _decode(result, run) if unchanged else result
+
+
+def _input_options(path: Path, source: ProbeSource) -> tuple[str, ...]:
+    """Name the decoder for MNG, which is not recognised without its suffix.
+
+    Never allow image2 instead: it treats names as patterns and can open
+    neighbouring files.
+    """
+    if path.suffix.lower() != ".mng":
+        return ()
+    try:
+        head = os.read(source.stdin, len(_MNG_SIGNATURE))
+        source.rewind()
+    except OSError as exc:
+        raise MediaError(
+            "cannot read video file",
+            operation="extract_video_metadata",
+            file_path=path,
+            details={"error": str(exc)},
+        ) from exc
+    return ("-f", "png_pipe") if head == _MNG_SIGNATURE else ()
 
 
 def _decode(result: VideoProbe, run: BoundedRun) -> VideoProbe:
@@ -150,7 +169,7 @@ def _decode(result: VideoProbe, run: BoundedRun) -> VideoProbe:
         return replace(result, status=VideoStatus.EXIT_NONZERO)
     invalid = replace(result, status=VideoStatus.UNRECOGNIZED_OUTPUT)
     try:
-        data = load_probe_json(run.stdout)
+        data = load_probe_json(run.stdout, repeated_keys=True)
     except RecursionError:
         data = None
     if data is None or not isinstance(container := data.get("format"), dict):

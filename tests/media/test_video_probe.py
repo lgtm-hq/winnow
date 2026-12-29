@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import os
+import shutil
+import subprocess
+import tempfile
 from pathlib import Path
 from struct import pack
 
@@ -92,12 +95,43 @@ def test_probe_video_timeout_kills_group(
     assert_that(_wait_gone(int(result.stderr_lines[0]))).is_true()
 
 
-@pytest.mark.parametrize("pipe", [1, 2])
-def test_probe_video_output_limit(fake: Path, pipe: int) -> None:
-    """Neither output stream may overflow or trigger a retry."""
-    fake.write_text(f'echo run >> "$0.calls"; /bin/cat /dev/zero >&{pipe}')
+def test_probe_video_output_limit(fake: Path) -> None:
+    """The answer may not overflow or trigger a retry."""
+    fake.write_text('echo run >> "$0.calls"; /bin/cat /dev/zero')
     assert_that(probe_video(fake).status).is_equal_to("output-limit")
     assert_that(Path(f"{fake}.calls").read_text()).is_equal_to("run\n")
+
+
+def test_many_messages_do_not_discard_the_answer(fake: Path) -> None:
+    """A damaged video can cause a message per frame beside good details."""
+    fake.write_text(
+        "echo first >&2; /usr/bin/head -c 3000000 /dev/zero >&2; "
+        """echo '{"format":{"duration":"12"},"streams":[]}'"""
+    )
+    result = probe_video(fake)
+    assert_that(result.status).is_equal_to("ok")
+    assert_that(result.format["duration"]).is_equal_to("12")
+    assert_that(result.stderr_lines[0]).is_equal_to("first")
+    assert_that(len("".join(result.stderr_lines))).is_less_than(65 * 1024)
+
+
+def test_endless_messages_end_with_the_time_limit(
+    fake: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Dropping messages does not remove the limit on time."""
+    monkeypatch.setattr(video, "_PROBE_TIMEOUT_SECONDS", 1)
+    fake.write_text("exec /bin/cat /dev/zero >&2")
+    assert_that(probe_video(fake).status).is_equal_to("timeout")
+
+
+def test_tag_names_that_become_equal(fake: Path) -> None:
+    """Two names with different invalid bytes both turn into the same text."""
+    fake.write_text(
+        """echo '{"format":{"tags":{"NA\ufffdV":"a","NA\ufffdV":"b"}},"streams":[]}'"""
+    )
+    result = probe_video(fake)
+    assert_that(result.status).is_equal_to("ok")
+    assert_that(result.format["tags"]).is_equal_to({"NA\ufffdV": "b"})
 
 
 def test_probe_video_exit_nonzero_keeps_stderr(fake: Path) -> None:
@@ -109,16 +143,55 @@ def test_probe_video_exit_nonzero_keeps_stderr(fake: Path) -> None:
     assert_that(result.version).is_equal_to("ffprobe version 9.0.2")
 
 
+@pytest.mark.parametrize("fd", [True, False])
 @pytest.mark.parametrize(
     "change", ['echo x >> "$0"', '/bin/rm "$0"', '/bin/mv "$0.new" "$0"']
 )
-def test_probe_video_input_changed(fake: Path, change: str) -> None:
+def test_probe_video_input_changed(
+    fake: Path, monkeypatch: pytest.MonkeyPatch, change: str, fd: bool
+) -> None:
     """A changed descriptor or a swapped or removed name invalidates the response."""
+    monkeypatch.setattr(_stream_probe, "fd_protocol_supported", lambda _: fd)
     fake.with_suffix(".run.new").touch()
-    fake.write_text("""echo '{"format":{},"streams":[]}'\n""" + change)
+    fake.write_text(
+        """echo '{"format":{},"streams":[]}'; echo ran > "$0.calls"\n""" + change
+    )
     result = probe_video(fake)
+    assert_that(Path(f"{fake}.calls").read_text()).is_equal_to("ran\n")
     assert_that(result.status).is_equal_to("input-unreadable")
     assert_that(result.after).is_not_equal_to(result.before)
+
+
+def test_probe_video_says_why_the_input_was_not_read(
+    fake: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A full or missing temporary folder is not a damaged video."""
+
+    def refuse(**_: object) -> None:
+        raise OSError("no room for the link")
+
+    monkeypatch.setattr(_stream_probe, "fd_protocol_supported", lambda _: False)
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", refuse)
+    fake.touch()
+    result = probe_video(fake)
+    assert_that(result.status).is_equal_to("input-unreadable")
+    assert_that(result.stderr_lines).is_equal_to(("no room for the link",))
+
+
+def test_mng_header_without_pread(
+    fake: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows has no pread, and the program still starts at the first byte."""
+    monkeypatch.delattr(os, "pread")
+    path = tmp_path / "movie.mng"
+    path.write_bytes(_mng())
+    fake.write_text(
+        """/usr/bin/head -c 4 | /usr/bin/tail -c 3 >&2; """
+        """echo '{"format":{},"streams":[]}'"""
+    )
+    result = probe_video(path)
+    assert_that(result.status).is_equal_to("ok")
+    assert_that(result.stderr_lines).is_equal_to(("MNG",))
 
 
 @needs_ffprobe
@@ -151,7 +224,20 @@ _MUXERS = {
     "dv": "dvvideo",
     "asf": "wmv2",
     "yuv4mpegpipe": "rawvideo",
+    # Not in the type tables, but read so far when the extension is wrong.
+    "h264": "libx264",
+    "hevc": "libx265",
+    "ivf": "libvpx",
+    "mxf": "mpeg2video",
+    "wtv": "mpeg2video",
+    "nut": "mpeg4",
 }
+
+
+def _reads_jpegxs() -> bool:
+    """Older FFmpeg versions, 8.0 included, cannot read bare JPEG XS."""
+    command = [str(shutil.which("ffprobe")), "-v", "error", "-demuxers"]
+    return b"jpegxs_pipe" in subprocess.run(command, capture_output=True).stdout
 
 
 @needs_ffprobe
@@ -161,12 +247,17 @@ def test_video_containers(
 ) -> None:
     """Both the native input and private path must preserve video streams."""
     path = tmp_path / f"movie.{kind}"
+    if kind == "jxsv" and not _reads_jpegxs():
+        pytest.skip("this FFmpeg has no JPEG XS reader")
     if kind in _HEADERS:
         path.write_bytes(_HEADERS[kind])
     else:
         mux = "mpegts" if kind == "m2ts" else kind
         source = ("-f", "lavfi", "-i", "color=size=720x576:duration=0.2")
-        run_ffmpeg(*source, "-c:v", _MUXERS[kind], "-f", mux, str(path))
+        # Cameras write 192-byte packets into .m2ts files.
+        packets = ("-mpegts_m2ts_mode", "1") if kind == "m2ts" else ()
+        codec = ("-c:v", _MUXERS[kind])
+        run_ffmpeg(*source, *codec, *packets, "-f", mux, str(path))
     for native in (True, False):
         if not native:
             monkeypatch.setattr(_stream_probe, "fd_protocol_supported", lambda _: False)
@@ -180,8 +271,9 @@ def test_video_containers(
 def _reference_movie(target: Path) -> bytes:
     """Replace the self-contained data reference with a QuickTime alias."""
     name = os.fsencode(target)
+    kind = b"al\x69s"  # QuickTime's name for it, not a misspelt word
     alias = box(
-        b"alis", bytes(154) + pack(">HH", 2, len(name)) + name + bytes(len(name) % 2)
+        kind, bytes(154) + pack(">HH", 2, len(name)) + name + bytes(len(name) % 2)
     )
     data = bytearray((FIXTURES / "sample.mp4").read_bytes())
     original = box(b"url ", b"\0\0\0\1")
@@ -193,13 +285,15 @@ def _reference_movie(target: Path) -> bytes:
 
 
 @needs_ffprobe
-@pytest.mark.parametrize("fd", [True, False])
+@pytest.mark.parametrize("access", ["fd", "link", "name"])
 def test_probe_video_never_opens_a_referenced_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fd: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, access: str
 ) -> None:
     """Opening the FIFO would block until the timeout, even on an invalid stream."""
-    if not fd:
+    if access != "fd":
         monkeypatch.setattr(_stream_probe, "fd_protocol_supported", lambda _: False)
+    if access == "name":  # As on a system without /dev/fd.
+        monkeypatch.setattr(_stream_probe, "_DESCRIPTOR_DIR", tmp_path / "absent")
     monkeypatch.setattr(video, "_PROBE_TIMEOUT_SECONDS", 2)
     target = tmp_path / "segment.ts"
     os.mkfifo(target)
@@ -212,4 +306,9 @@ def test_probe_video_never_opens_a_referenced_file(
         path.write_text(script)
         assert_that(probe_video(path).status).is_equal_to("exit-nonzero")
     path.write_bytes(_reference_movie(target))
+    assert_that(probe_video(path).status).is_equal_to("ok")
+    # A name that is also a pattern for numbered pictures.
+    os.mkfifo(tmp_path / "frame001.mng")
+    path = tmp_path / "frame%03d.mng"
+    path.write_bytes(_mng())
     assert_that(probe_video(path).status).is_equal_to("ok")

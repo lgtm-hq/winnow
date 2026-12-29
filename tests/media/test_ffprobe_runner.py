@@ -413,7 +413,6 @@ def test_run_bounded_caps_one_pending_line(newline: str) -> None:
         stdout_limit=1 << 30,
         stderr_limit=1024,
         on_stdout_line=lines.append,
-        line_limit=4096,
     )
 
     assert_that(time.monotonic() - started).is_less_than(30)
