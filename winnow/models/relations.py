@@ -314,7 +314,7 @@ class PictureBounds(BaseModel):
 class ComparisonProfile(PictureBounds):
     """A versioned set of bounds that pairs are judged by.
 
-    There is no default profile here: #405 measures the first one.
+    The shipped default lives in :mod:`winnow.dedup.verify`.
 
     Args:
         id: The profile's name.
@@ -323,6 +323,7 @@ class ComparisonProfile(PictureBounds):
         hash_profile_version: That hash profile's version.
         tone_map_family: The only kind of tone map the verifier may fit.
         calibration_version: The measurement the bounds came from, if any.
+        control_rows: Generated rows used to set or check these bounds.
     """
 
     id: Text
@@ -331,6 +332,7 @@ class ComparisonProfile(PictureBounds):
     hash_profile_version: Positive
     tone_map_family: Literal["monotone-curves-matrix"] = "monotone-curves-matrix"
     calibration_version: Text | None = None
+    control_rows: tuple[Text, ...] = ()
 
     def bounds(self) -> PictureBounds:
         """Return the bounds alone, as pair evidence stores them.
@@ -506,6 +508,15 @@ class EndpointSnapshots(BaseModel):
 
     before: FileSnapshot
     after: FileSnapshot | None = None
+
+    @property
+    def fingerprint(self) -> str:
+        """Return the pair endpoint for this file, shared across comparisons.
+
+        Returns:
+            The cached fingerprint of the required before snapshot.
+        """
+        return str(_fingerprint(self.before))
 
     def unchanged(self) -> bool:
         """Tell whether the file was checked after reading and looked the same.
@@ -759,6 +770,28 @@ class PairEvidence(PassOutcome):
     metadata_differences: tuple[MetadataDifference, ...] = ()
     warnings: tuple[Text, ...] = ()
 
+    @property
+    def colours_changed(self) -> bool | None:
+        """Tell whether the pictures differ beyond the bound before tone fitting.
+
+        A recoloured object can look like a global tone change. Even a
+        ``same_picture`` pair with this flag set must never be shown as unchanged
+        by a report, a best-copy choice or a file action.
+
+        Returns:
+            Whether the unmapped changed area exceeds the profile's bound, or
+            ``None`` when unknown. False alone does not establish unchanged content.
+        """
+        measured = self.measurements
+        if (
+            self.bounds is None
+            or measured is None
+            or not measured.complete
+            or measured.changed_area_unmapped is None
+        ):
+            return None
+        return measured.changed_area_unmapped > self.bounds.max_changed_area
+
     @model_validator(mode="after")
     def _check_evidence(self) -> Self:
         """Reject a record whose evidence does not carry its claim.
@@ -829,7 +862,7 @@ class PairEvidence(PassOutcome):
                 if completed:
                     raise ValueError("a completed comparison needs both snapshots")
                 continue
-            if _fingerprint(snapshots.before) != endpoint:
+            if snapshots.fingerprint != endpoint:
                 raise ValueError("a snapshot does not belong to its endpoint")
             if completed and not snapshots.unchanged():
                 raise ValueError("a completed comparison needs unchanged files")
