@@ -21,6 +21,20 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+## [0.41.0] - 2026-12-29
+
+### Added
+
+- **hash**: hash a picture in all eight orientations from one decode (#612) (131b6f0)
+
+### Changed
+
+- **deps**: update lintro to 0.195.1 (patch) (#613) (7c50731)
+
+### Fixed
+
+- **fs**: notice a folder above the root that moved during a scan (#614) (29c6a87)
+
 ## [0.40.4] - 2026-12-29
 
 ### Fixed
