@@ -226,6 +226,21 @@ def test_clean_dry_run_output_unchanged_for_stable_tree(
     )
 
 
+@pytest.mark.parametrize("option", ["--yes", "--dry-run"])
+def test_clean_names_a_root_it_cannot_identify(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, option: str
+) -> None:
+    """Never claim that nothing is empty when the folder was not looked at."""
+    (tmp_path / "a").mkdir()
+    monkeypatch.setattr("winnow.fs.empty_dirs._root_key", lambda _: None)
+    result = CliRunner().invoke(clean, [str(tmp_path), option])
+    assert_that(result.exit_code).is_equal_to(ExitCode.FAILURE)
+    assert_that(result.stdout).is_empty()
+    assert_that(result.stderr.replace("\n", "")).contains(tmp_path.name)
+    assert_that(result.stderr).contains("Nothing was removed")
+    assert_that((tmp_path / "a").exists()).is_true()
+
+
 def test_clean_rejects_missing_directory(tmp_path: Path) -> None:
     """A nonexistent target directory fails validation."""
     result = CliRunner().invoke(main, ["clean", str(tmp_path / "missing")])
