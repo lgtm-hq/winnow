@@ -21,6 +21,13 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+## [0.40.4] - 2026-12-29
+
+### Fixed
+
+- **fs**: check set-aside files and folders before an undo changes anything (#610)
+  (f513cde)
+
 ## [0.40.3] - 2026-12-28
 
 ### Changed
