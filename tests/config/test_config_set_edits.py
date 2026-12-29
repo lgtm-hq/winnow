@@ -227,3 +227,66 @@ def test_new_key_adds_no_blank_line(tmp_path: Path) -> None:
     after = _edit(tmp_path, "cache:\n  enabled: true\n\n", "workers", 3)
 
     assert_that(after).is_equal_to("cache:\n  enabled: true\nworkers: 3\n\n")
+
+
+def test_set_keeps_flow_list_with_trailing_comment(tmp_path: Path) -> None:
+    """Only the list changes, including in a file without a final newline."""
+    path = tmp_path / "c.yaml"
+    before = b"\xef\xbb\xbfpaths:\r\n    exclude_patterns:   [a, b]  # keep"
+    path.write_bytes(before)
+
+    set_config_value("paths.exclude_patterns", ["new"], config_path=path)
+
+    assert_that(path.read_bytes()).is_equal_to(before.replace(b"[a, b]", b"[new]"))
+
+
+def test_set_quotes_flow_indicators(tmp_path: Path) -> None:
+    """A leading indicator is part of the word, even in a flow mapping."""
+    original = "paths: { include_patterns: [], exclude_patterns: [a] }\n"
+    words = ["?q", ":q", "!q", "&q", "*q", "#q", "[q]", "{q}", ",q", "a?b"]
+
+    after = _edit(tmp_path, original, "paths.exclude_patterns", words)
+
+    assert_that(after).is_equal_to(original.replace("[a]", str(words)))
+
+
+@pytest.mark.parametrize("prop", ["&patterns", "!!seq", "!!seq &patterns"])
+def test_set_keeps_property_above_list(tmp_path: Path, prop: str) -> None:
+    """Keep the original anchor or tag line above a new sequence."""
+    original = f"paths:\n  exclude_patterns:\n    {prop}\n    - old   \n"
+
+    after = _edit(tmp_path, original, "paths.exclude_patterns", ["new"])
+
+    assert_that(after).is_equal_to(original.replace("- old", "- new"))
+
+
+def test_set_refuses_shared_list_under_anchor(tmp_path: Path) -> None:
+    """An alias outside the edit still needs the old list."""
+    original = (
+        "paths:\n  exclude_patterns:\n    &patterns\n    - a\n"
+        "  include_patterns: *patterns\n"
+    )
+
+    message = _refusal(tmp_path, original, "paths.exclude_patterns", ["b"])
+
+    assert_that(message).contains("anchor", "&patterns", "by hand")
+
+
+def test_set_keeps_flow_mapping_and_scalar_types(tmp_path: Path) -> None:
+    """Only text is quoted when replacing a whole one-line mapping."""
+    original = "cache: {enabled: true}  # local\n"
+    value = {"enabled": False, "directory": "yes"}
+
+    after = _edit(tmp_path, original, "cache", value)
+
+    expected = "cache: {enabled: false, directory: 'yes'}  # local\n"
+    assert_that(after).is_equal_to(expected)
+
+
+def test_set_names_misaligned_property(tmp_path: Path) -> None:
+    """An unsafe edit identifies the tag and tells how to proceed."""
+    original = "paths:\n  exclude_patterns:\n      !!seq\n    - old\n"
+
+    message = _refusal(tmp_path, original, "paths.exclude_patterns", ["new"])
+
+    assert_that(message).contains("!!seq", "by hand")

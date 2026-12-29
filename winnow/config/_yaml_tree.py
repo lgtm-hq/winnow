@@ -81,6 +81,8 @@ class YamlNode:
     """A scalar's style: ``None`` for plain, else its quote or block indicator."""
     flow: bool = False
     """Whether a collection is written in flow style."""
+    flow_start: int = 0
+    """The opening bracket or brace of a flow collection, past any properties."""
     keep: bool = False
     """Whether a block scalar keeps its final line breaks (``+`` chomping)."""
     target: YamlNode | None = None
@@ -218,16 +220,16 @@ class YamlTree:
         content = len(text.rstrip(_SPACE + LINE_BREAKS))
         return min(last.end, self.line_end(last.start + max(content - 1, 0)))
 
-    def first_entry_column(self, sequence: YamlNode) -> int:
-        """Return the column of a block sequence's first ``-``.
+    def first_entry(self, sequence: YamlNode) -> tuple[int, int]:
+        """Return the position and column of a block sequence's first ``-``.
 
         The sequence's own start may lie at an anchor or tag on a line
         above its first entry; its first ``-`` is the first after that.
         """
         index = bisect.bisect_left(self.entries, (sequence.start, -1))
         if index < len(self.entries):
-            return self.entries[index][1]
-        return sequence.column
+            return self.entries[index]
+        return sequence.start, sequence.column
 
     def nodes(self, top: YamlNode | None = None) -> Iterator[YamlNode]:
         """Yield every node of the document, or below ``top``, keys included."""
@@ -405,6 +407,8 @@ class _Builder:
                 else NodeKind.SEQUENCE
             )
             node.flow = bool(getattr(event, "flow_style", False))
+            if node.flow:
+                node.flow_start = end - 1
         if anchor is not None:
             self._anchors[anchor] = node
             self.anchored.append(node)

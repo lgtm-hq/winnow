@@ -278,13 +278,13 @@ back in its own format:
 - In a YAML file only the text of the key's value is replaced, and a new key is added as
   whole lines after the mapping it joins. The rest of the file is never rewritten: every
   other line, comment, blank line, anchor, quote style, null or boolean spelling,
-  document marker and byte order mark stays exactly as it was. A scalar is written on
-  the key's line; a non-empty list or mapping is written as a block below the key, in
-  the file's own indents; an empty one as `[]` or `{}`; inside a flow collection, in
-  flow style. A null or boolean that `set` writes is `null`, `true` or `false`. A
-  comment after a scalar or flow collection on the key's own line keeps its place when
-  the new value is also written on that line (a scalar, `[]` or `{}`, or any value
-  inside a flow collection), as it still follows the same key.
+  document marker and byte order mark stays exactly as it was. Scalars normally go on
+  the key's line. A one-line list or mapping in brackets or braces stays on one line and
+  keeps its trailing comment. Inside a flow collection, new values also use flow style.
+  Other non-empty lists and mappings use the file's block indentation. Empty ones use
+  `[]` or `{}`. If a collection's anchor or tag cannot be kept in place, `set` refuses
+  the edit. Strings such as `yes`, `?q` and `1:20` are quoted to keep them text in older
+  YAML readers. Nulls and booleans use `null`, `true` or `false`.
 - A JSON file is re-serialised with the indent it uses. Keys, their order and values are
   kept, while spacing, number forms and escapes can change: a compact one-line file
   `{"workers":2}` comes back as `{"workers": 3}`, and an inline array such as
@@ -309,10 +309,10 @@ fail with an error and leave the file untouched:
 - a YAML file that holds more than one document;
 - an edit that would drop or move a comment: a comment inside the text being replaced,
   such as a block scalar's header comment, and a comment after it on its last line
-  unless the old and the new value are each a scalar or flow collection on the key's own
-  line. A comment after a block list or mapping, even of one entry, or after a block
-  scalar's header is refused, and is never carried over to an item or key the new value
-  happens to keep. A comment line between a key and the first entry of its list or
+  unless both values are inline on the same line, including a one-line flow collection
+  below the key. A comment after a block list or mapping, even of one entry, or after a
+  block scalar's header is refused, and is never carried over to an item or key the new
+  value happens to keep. A comment line between a key and the first entry of its list or
   mapping blocks replacing that list or mapping, as it describes the entries; a comment
   on the key's own line does not. A whole-document `null` with a comment after it
   (`null # note`) is refused too, as the comment would then follow the new key;

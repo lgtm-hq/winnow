@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import cast
+from unittest.mock import patch
 
 import pytest
 from assertpy import assert_that
@@ -299,3 +301,57 @@ def test_tuple_is_written_as_a_list(tmp_path: Path) -> None:
     assert_that(config_path.read_text()).is_equal_to(
         "workers: 2\nsource_dirs:\n  - a\n  - b\n",
     )
+
+
+@pytest.mark.parametrize("existing", [True, False])
+def test_set_quotes_yaml_11_words(tmp_path: Path, *, existing: bool) -> None:
+    """Strings stay text in both YAML versions, even in a new file."""
+    path = tmp_path / "c.yaml"
+    if existing:
+        path.write_text("paths:\n  exclude_patterns:\n    - old\n")
+    words = [
+        "yes",
+        "No",
+        "oN",
+        "OfF",
+        "Y",
+        "n",
+        "true",
+        "null",
+        "~",
+        "1_000",
+        "1:20",
+        "-2:03:04.5",
+        "2026-01-02",
+    ]
+
+    set_config_value("paths.exclude_patterns", words, config_path=path)
+
+    expected = "".join(f"    - '{word}'\n" for word in words)
+    assert_that(path.read_text()).is_equal_to(
+        "paths:\n  exclude_patterns:\n" + expected
+    )
+
+
+class _BrokenRepr:
+    def __repr__(self) -> str:
+        message = "cannot represent this value"
+        raise RuntimeError(message)
+
+
+@pytest.mark.parametrize("bad_key", [True, False])
+def test_set_rejects_bad_arguments_before_discovery(
+    tmp_path: Path, *, bad_key: bool
+) -> None:
+    """Neither an invalid key nor a failing repr reaches the file system."""
+    key = cast("str", 42) if bad_key else "workers"
+    value = 2 if bad_key else _BrokenRepr()
+    path = tmp_path / "c.yaml"
+    path.write_text("workers: 1\n")
+
+    with patch("winnow.config._writer._resolve_write_path", return_value=path) as find:
+        with pytest.raises(ConfigError):
+            set_config_value(key, value)
+
+    find.assert_not_called()
+    assert_that(path.read_text()).is_equal_to("workers: 1\n")

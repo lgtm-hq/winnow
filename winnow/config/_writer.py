@@ -152,13 +152,24 @@ def set_config_value(
         ConfigError: If the key cannot be set, the file cannot be read or
             written in its format, or the resulting config is invalid.
     """
+    if not isinstance(key, str):
+        raise ConfigError("Configuration key must be a string", operation="set_config")
+    _check_value_shape(value, key=key)
+    try:
+        # The YAML representer uses repr when reporting unsupported values.
+        repr(value)
+    except Exception as exc:
+        raise ConfigError(
+            "config set cannot represent the supplied value",
+            operation="set_config",
+            details={"key": key},
+        ) from exc
     target_path = _resolve_write_path(
         config_path=config_path,
         cwd=cwd,
         home_config_dir=home_config_dir,
     )
     file_format = writable_format(target_path)
-    _check_value_shape(value, key=key)
     value = _tuples_as_lists(value)
     check_finite(value, key=key)
     _refuse_unresolvable_link(target_path)
@@ -225,7 +236,7 @@ def _edited_text(
     """Return a config file's content with the updates made.
 
     A YAML file is spliced, one key after the other: only each key's value
-    text changes. A JSON or new file is rendered from ``document``.
+    text changes. A JSON file is rendered from ``document``.
 
     Args:
         original: The file's content, ``\\n`` line ends and no BOM, or
@@ -240,8 +251,8 @@ def _edited_text(
             value.
     """
     try:
-        if file_format is ConfigFormat.YAML and original is not None:
-            edited = original
+        if file_format is ConfigFormat.YAML:
+            edited = original or ""
             for update_key, update_value in updates.items():
                 try:
                     splice = plan_edit(
@@ -554,8 +565,9 @@ def _validate_new_text(
                 and _already_set(cast_read, update_key, update_value, cast=True)
             ):
                 raise ConfigError(
-                    "config set cannot change this key where the file sets it; "
-                    "edit the file by hand",
+                    "config set cannot change this key where the file sets it: "
+                    "the result reads back as a different value; edit the file "
+                    "by hand",
                     operation="set_config",
                     file_path=target_path,
                     details={"key": update_key},

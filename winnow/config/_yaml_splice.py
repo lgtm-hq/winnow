@@ -10,10 +10,11 @@ boolean spelling, document marker or byte order mark can change.
 A replaced value's range runs from the start of its node to the end of its
 last scalar or flow collection, never over the comments after a block
 collection. A scalar or empty collection is written on the key's line, a
-non-empty collection as a block below the key, or, inside a flow
-collection, in flow style. The edit is refused when the old value is an
-alias, holds an anchor something outside it refers to, or lies in a mapping
-an alias or merge key shares; when a comment would be dropped or moved, as
+non-empty collection as a block below the key, or in flow style inside
+a flow collection or in place of a one-line flow collection. The edit is
+refused when the old value is an alias, holds an anchor something outside
+it refers to, or lies in a mapping an alias or merge key shares; when a
+comment would be dropped or moved, as
 :meth:`_Planner._checked` decides; when a mapping on the key's way has an
 explicit ``?`` key or a key without ``:``; when a new key would go into a
 flow mapping that holds a comment; when the file holds a U+0085, U+2028 or
@@ -34,6 +35,7 @@ from winnow.config._editor import (
     traverse_error,
 )
 from winnow.config._yaml_render import (
+    YamlStyle,
     file_style,
     is_block,
     render_block,
@@ -99,6 +101,9 @@ def plan_edit(text: str, key_parts: list[str], value: object) -> Splice:
         ValueError: If the text's top level is not a mapping, a comment
             cannot be placed, or the value cannot be written.
     """
+    if not text:
+        whole = nest(key_parts[1:], value)
+        return Splice(0, 0, render_entry(key_parts[0], whole, YamlStyle(), column=0))
     if any(char in _UNICODE_BREAKS for char in text):
         raise ConfigError(
             "config set cannot edit a YAML file that holds a U+0085, U+2028 "
@@ -155,7 +160,7 @@ class _Planner:
         if root.kind is not NodeKind.MAPPING:
             message = "the top level must be a mapping"
             raise ValueError(message)
-        self._refuse_shared_mapping(root, self._parts[0])
+        self._refuse_shared_collection(root, self._parts[0])
         self._refuse_irregular(root)
         names = [pair.name for pair in root.pairs]
         refuse_flat_children([name for name in names if name is not None], self._parts)
@@ -210,7 +215,7 @@ class _Planner:
             refuse_cast_string(child.value, name, self._parts)
         if child.kind is not NodeKind.MAPPING:
             raise traverse_error(name, self._parts)
-        self._refuse_shared_mapping(child, name)
+        self._refuse_shared_collection(child, name)
         return child
 
     def _refuse_irregular(self, mapping: YamlNode) -> None:
@@ -245,10 +250,10 @@ class _Planner:
                 details={"key": self._dotted, "column": rendered},
             )
 
-    def _refuse_shared_mapping(self, mapping: YamlNode, name: str) -> None:
-        """Refuse to change a mapping an alias or merge key refers to."""
-        if mapping.anchor is not None and mapping.anchor in self._referenced:
-            raise self._shared_error(name)
+    def _refuse_shared_collection(self, node: YamlNode, name: str) -> None:
+        """Refuse to change a collection an alias or merge key refers to."""
+        if node.anchor is not None and node.anchor in self._referenced:
+            raise self._shared_error(name, node.anchor)
 
     def _insert(self, mapping: YamlNode, key: str, value: object) -> Splice:
         """Return the splice that adds a new entry to a mapping.
@@ -344,6 +349,42 @@ class _Planner:
             new_inline=False,
         )
 
+    def _replacement_start(self, pair: YamlPair, value: object) -> int:
+        """Keep the tag and anchor of a collection outside its replacement.
+
+        Raises:
+            ConfigError: If an alias shares it or its properties cannot be
+                kept at the original indentation with this replacement.
+        """
+        old = pair.value
+        if old.kind is NodeKind.SCALAR or not (old.anchor or old.tag):
+            return old.start
+        tree = self._tree
+        self._refuse_shared_collection(old, pair.name or "")
+        if old.flow:
+            start = old.flow_start
+        elif old.pairs:
+            start = old.pairs[0].key.start
+        else:
+            start, _ = tree.first_entry(old)
+        same_kind = isinstance(value, dict if old.kind is NodeKind.MAPPING else list)
+        aligned = (
+            old.flow
+            or tree.line_of(old.start) == tree.line_of(pair.colon_end)
+            or tree.column_of(old.start) == tree.column_of(start)
+        )
+        # An empty collection needs brackets, which cannot replace an
+        # indentless dash at the same column as its key.
+        indentless = not old.flow and tree.column_of(start) <= pair.key.column
+        if not same_kind or not aligned or (not value and indentless):
+            raise ConfigError(
+                "config set cannot keep the YAML anchor or tag "
+                f"{self._text[old.start:start].strip()} on {self._dotted} "
+                "at the file's indentation; edit the file by hand",
+                operation="set_config",
+            )
+        return start
+
     def _replace(self, pair: YamlPair, value: object, *, flow: bool) -> Splice:
         """Return the splice that replaces an entry's value.
 
@@ -364,32 +405,40 @@ class _Planner:
             self._refuse_irregular(inner)
         colon = pair.colon_end
         end = tree.leaf_end(old)
-        on_key_line = tree.line_of(old.start) == tree.line_of(max(colon - 1, 0))
+        start = self._replacement_start(pair, value)
+        on_key_line = tree.line_of(start) == tree.line_of(max(colon - 1, 0))
         old_block = old.kind is not NodeKind.SCALAR and not old.flow
         old_inline = (
-            on_key_line
+            (on_key_line or old.flow)
             and not old.is_block_scalar
             and (old.kind is NodeKind.SCALAR or old.flow)
-            and not any(char in LINE_BREAKS for char in self._text[old.start : end])
+            and tree.line_of(start) == tree.line_of(end)
+        )
+        # A collection with properties must stay below them even when empty.
+        decorated = start != old.start
+        flow = (
+            flow
+            or (old.flow and (old_inline or decorated))
+            or (decorated and not is_block(value))
         )
         if flow:
             inline = render_inline(value, self._style, flow=True)
-            splice = Splice(old.start, end, f" {inline}" if old.is_empty else inline)
+            splice = Splice(start, end, f" {inline}" if old.is_empty else inline)
         elif is_block(value):
             key_column = tree.column_of(pair.key.start)
             same_kind = (old.kind is NodeKind.MAPPING) == isinstance(value, dict)
             if old_block and same_kind and not on_key_line:
                 # A comment between the key and the first entry describes the
                 # entries being replaced, and sits outside the replaced text.
-                if tree.comments_in(tree.line_end(colon), old.start):
+                if tree.comments_in(tree.line_end(colon), start):
                     raise self._comment_error()
-                column = tree.column_of(old.start)
+                column = tree.column_of(start)
                 self._refuse_indent(
                     column,
                     (
                         old.pairs[0].key.column
                         if old.pairs
-                        else tree.first_entry_column(old)
+                        else tree.first_entry(old)[1]
                     ),
                 )
                 lines = render_block(
@@ -398,7 +447,7 @@ class _Planner:
                     key_column=key_column,
                     column=column,
                 )
-                splice = Splice(old.start, end, "\n".join(lines)[column:])
+                splice = Splice(start, end, "\n".join(lines)[column:])
             else:
                 lines = render_block(value, self._style, key_column=key_column)
                 indent = (
@@ -422,6 +471,7 @@ class _Planner:
             name,
             old_inline=old_inline,
             new_inline=flow or not is_block(value),
+            keep_spaces=decorated,
         )
 
     def _checked(
@@ -431,29 +481,28 @@ class _Planner:
         *,
         old_inline: bool,
         new_inline: bool,
+        keep_spaces: bool = False,
     ) -> Splice:
         """Return a replacing splice once its anchors and comments allow it.
 
         The comment rule: a comment strictly inside the replaced text is
         always refused, as the edit would drop it. A comment after the
         replaced text on its last line is kept only when the old and the
-        new value are each a scalar or flow collection written on the
-        key's own line, so the comment still follows the same key; a block
-        scalar's header, a block collection and a value below its key are
-        not. In every other case such a comment is refused, as it would
-        then follow another key or item. Comments on other lines are not
-        touched.
+        new value are inline on the same line, including a one-line
+        flow collection below its key. A block scalar header and a block
+        collection are never inline. Refuse a comment that would follow
+        another key or item. Comments on other lines are not touched.
 
-        When no comment follows an old value that is not on the key's own
-        line, the spaces after it on its last line are replaced with it, so
-        they do not trail the new value.
+        For a block without a tag or anchor, replace trailing spaces on
+        the last line too, so they do not trail the new value.
 
         Args:
             splice: The replacement.
             name: The key's name, for the error.
-            old_inline: Whether the old value is a scalar or flow collection
-                on the key's own line, other than a block scalar.
+            old_inline: Whether the old value is a one-line flow collection
+                or a non-block scalar on the key's own line.
             new_inline: Whether the new value is written on that line.
+            keep_spaces: Preserve the suffix when editing below a tag or anchor.
 
         Raises:
             ConfigError: If the replaced text holds an anchor that something
@@ -472,7 +521,7 @@ class _Planner:
         same_line = old_inline and new_inline
         if tree.comments_in(start, end) or (trailing and not same_line):
             raise self._comment_error()
-        if not old_inline and not self._text[end:line_end].strip(_SPACE):
+        if not (old_inline or keep_spaces or self._text[end:line_end].strip(_SPACE)):
             return Splice(start, line_end, splice.text)
         return splice
 
@@ -486,12 +535,13 @@ class _Planner:
             details={"key": self._dotted},
         )
 
-    def _shared_error(self, name: str) -> ConfigError:
+    def _shared_error(self, name: str, anchor: str | None = None) -> ConfigError:
         """Return the error for a key that a YAML anchor shares."""
+        label = f" &{anchor}" if anchor else ""
         return ConfigError(
             f"config set cannot change {self._dotted}: {name} is shared through "
-            "a YAML anchor, so the change would reach every alias of it; edit "
-            "the file by hand",
+            f"a YAML anchor{label}, so the change would reach every alias of it; "
+            "edit the file by hand",
             operation="set_config",
             details={"key": self._dotted, "segment": name},
         )

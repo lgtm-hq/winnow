@@ -197,7 +197,7 @@ def test_anchored_capitalised_boolean_is_left_alone(tmp_path: Path) -> None:
             "source_dirs: [/a]\nworkers: 2\n",
             "source_dirs",
             ["/a", "/b"],
-            "source_dirs:\n  - /a\n  - /b\nworkers: 2\n",
+            "source_dirs: [/a, /b]\nworkers: 2\n",
         ),
         (
             "source_dirs:\n- /a\nworkers: 2\n",
