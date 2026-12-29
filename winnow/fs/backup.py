@@ -13,7 +13,7 @@ from winnow.fs._cleanup import (
     restore_tombstone,
     run_cleanups,
 )
-from winnow.fs._compare import LeaveOut, locate_entry
+from winnow.fs._compare import FileEvidence, LeaveOut, file_evidence, locate_entry
 from winnow.fs._path_ops import (
     copy_path,
     missing_directories,
@@ -24,6 +24,7 @@ from winnow.fs._path_ops import (
 )
 from winnow.fs.backup_options import BackupOptions
 from winnow.fs.errors import FileSystemOperationError
+from winnow.fs.operation_log import UndoEvidence
 
 
 def create_backup(
@@ -32,6 +33,7 @@ def create_backup(
     options: BackupOptions | None = None,
     created_directories: list[Path] | None = None,
     leave_out: LeaveOut | None = None,
+    undo: UndoEvidence | None = None,
 ) -> Path | None:
     """Create a persistent backup of an existing filesystem path.
 
@@ -40,6 +42,7 @@ def create_backup(
         options: Backup behavior configuration.
         created_directories: Receives the default backup directory if this call
             creates it, so a caller that fails later can remove it again.
+        undo: Receives evidence from the private copy before publication.
         leave_out: Picks the entries beneath a directory that are not backed up.
 
     Returns:
@@ -63,6 +66,8 @@ def create_backup(
     try:
         copy_path(source=path, destination=staging_path, leave_out=leave_out)
         sync_path(staging_path)
+        if undo is not None:
+            undo.backup = file_evidence(staging_path)
         staging_path.replace(backup_path)
     except (OSError, shutil.Error) as error:
         run_cleanups(
@@ -76,6 +81,28 @@ def create_backup(
         created_directories.append(backup_directory)
     # A step that is undone later may remove a link that this path goes through.
     return locate_entry(backup_path)
+
+
+def stage_restore(backup: Path, staged: Path, expected: FileEvidence) -> FileEvidence:
+    """Prepare a fresh copy for exclusive restoration, keeping the backup.
+
+    Args:
+        backup: Previously checked backup.
+        staged: Private name beside the restoration target.
+        expected: Evidence recorded when creating the backup.
+
+    Returns:
+        Evidence for the copy, which has its own identity.
+
+    Raises:
+        OSError: When the copy does not contain the recorded backup bytes.
+    """
+    copy_path(source=backup, destination=staged)
+    sync_path(staged)
+    copied = file_evidence(staged)
+    if copied is None or copied.sha256 != expected.sha256:
+        raise OSError(f"backup changed while restoring {backup}")
+    return copied
 
 
 def restore_backup(

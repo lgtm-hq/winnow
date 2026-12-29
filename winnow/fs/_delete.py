@@ -26,7 +26,7 @@ from winnow.fs._path_ops import temporary_path
 from winnow.fs._recovery import RecoveryReport, check_undo, restore_entry
 from winnow.fs.backup import create_backup
 from winnow.fs.backup_options import BackupOptions
-from winnow.fs.operation_log import OperationLog
+from winnow.fs.operation_log import OperationLog, UndoEvidence
 from winnow.fs.operations import FileOperation
 
 
@@ -35,12 +35,14 @@ def apply_delete(
     path: Path,
     backup_options: BackupOptions,
     ledger: RecoveryLedger,
+    undo: UndoEvidence | None = None,
 ) -> AppliedOperation:
     """Atomically delete a path using a staged tombstone.
 
     Args:
         path: Existing file, directory, or symlink to delete.
         backup_options: Backup configuration for the deleted path.
+        undo: Evidence to fill for later command reversal.
         ledger: Record shared by all steps, which receives the backup
             and what is set aside.
 
@@ -68,6 +70,7 @@ def apply_delete(
         backup_path = create_backup(
             path,
             options=backup_options,
+            undo=undo,
             created_directories=backup_directories,
             leave_out=ledger.set_aside.leave_out,
         )
@@ -93,6 +96,7 @@ def apply_delete(
 
     ledger.set_aside.add(tombstone)
     log = OperationLog(
+        undo=undo,
         operation=FileOperation.DELETE,
         source=given,
         backups=tuple(backups),

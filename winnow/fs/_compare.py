@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import hashlib
 import os
 import stat
 import struct
@@ -126,7 +127,68 @@ def entry_identity(path: Path) -> Identity | None:
         info = path.lstat()
     except OSError:
         return None
+    return _identity(info)
+
+
+def _identity(info: os.stat_result) -> Identity:
+    """Identify either a name or an open descriptor."""
     return info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode)
+
+
+def file_version(info: os.stat_result) -> tuple[Identity, int, int, int]:
+    """Include change time within one read only, since renaming can change it."""
+    return _identity(info), info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@dataclass(frozen=True, slots=True)
+class FileEvidence:
+    """A regular file's identity and bytes, stable across a same-volume rename."""
+
+    identity: Identity
+    size: int
+    mtime_ns: int
+    sha256: str
+
+    def check(self, path: Path) -> None:
+        """Refuse a different entry before reading any bytes.
+
+        Raises:
+            OSError: When the file was changed, removed or replaced.
+        """
+        identity, size, modified, _ = file_version(path.lstat())
+        if (identity, size, modified) != (self.identity, self.size, self.mtime_ns):
+            raise OSError(f"file changed or replaced at {path}")
+        if file_evidence(path) != self:
+            raise OSError(f"content changed at {path}")
+
+
+def file_evidence(path: Path) -> FileEvidence | None:
+    """Hash a regular file through a stable handle, refusing links and pipes.
+
+    Args:
+        path: Entry about to be published or checked for undo.
+
+    Returns:
+        Exact evidence, or None for unsupported kinds.
+
+    Raises:
+        OSError: When the entry changes during the read.
+    """
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode) or not hasattr(os, "O_NOFOLLOW"):
+        return None
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        version = file_version(before)
+        if file_version(os.fstat(stream.fileno())) != version:
+            raise OSError(f"file replaced before reading {path}")
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if (
+            file_version(os.fstat(stream.fileno())) != version
+            or file_version(path.lstat()) != version
+        ):
+            raise OSError(f"file changed while reading {path}")
+    return FileEvidence(_identity(before), before.st_size, before.st_mtime_ns, digest)
 
 
 def entry_folder(path: Path) -> Folder:
