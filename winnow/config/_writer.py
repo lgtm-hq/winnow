@@ -42,7 +42,7 @@ from winnow.config._reader import (
 from winnow.config._shape import MAX_DEPTH, nesting_depth
 from winnow.config._yaml_splice import plan_edit
 from winnow.config.defaults import cwd_config_path
-from winnow.config.schema import _yaml_safe, render_config_yaml
+from winnow.config.schema import _yaml_safe, default_config_data
 from winnow.exceptions import ConfigError
 from winnow.models.config import WinnowConfig
 from winnow.models.enums import SymlinkPolicy
@@ -84,7 +84,11 @@ def generate_default_config(
             operation="generate_config",
             file_path=target_path,
         )
-    _write_config_file(config=WinnowConfig(), config_path=target_path)
+    _write_config_file(
+        config=WinnowConfig(),
+        config_path=target_path,
+        command="generate_default_config",
+    )
     return target_path
 
 
@@ -98,15 +102,11 @@ def write_init_config(*, config_path: Path, hash_algorithm: str) -> None:
     Raises:
         ConfigError: If the configuration cannot be loaded or written.
     """
-    writable_format(config_path)
-    answers = {"hash_algorithm": hash_algorithm}
-    text = render_config_yaml(answers)
-    try:
-        document = parse_document(text, config_path)
-    except _CONFIG_LOAD_ERRORS as exc:
-        raise _load_error(config_path, exc) from exc
-    _validate_new_text(document, target_path=config_path, updates=answers)
-    _write_text(text, config_path=config_path)
+    _write_config_file(
+        config={"hash_algorithm": hash_algorithm},
+        config_path=config_path,
+        command="init",
+    )
 
 
 def set_config_value(
@@ -408,7 +408,7 @@ def _refuse_unresolvable_link(path: Path) -> None:
         ) from exc
 
 
-def _writable_mode(path: Path) -> int:
+def _writable_mode(path: Path, *, command: str = "config set") -> int:
     """Return an existing config file's permission bits, if the user may write it.
 
     Raises:
@@ -416,7 +416,7 @@ def _writable_mode(path: Path) -> int:
     """
     if not os.access(path, os.W_OK):
         raise ConfigError(
-            "config set cannot change the configuration file: it is not "
+            f"{command} cannot change the configuration file: it is not "
             "writable; change its permissions or edit it by hand",
             operation="write_config",
             file_path=path,
@@ -648,15 +648,72 @@ def reset_config(
 def _write_config_file(
     config: WinnowConfig | Mapping[str, object],
     config_path: Path,
+    *,
+    command: str = "config reset",
 ) -> None:
-    """Write validated configuration content as YAML.
+    """Write defaults or guided answers in the format the reader expects.
 
     Args:
-        config: Configuration model, or a sparse user-data mapping that has
-            already been validated.
+        config: Validated defaults, or sparse answers to check with the companion.
         config_path: Destination path.
+        command: Operation to name in errors.
+
+    Raises:
+        ConfigError: If the configuration cannot be validated or written.
     """
-    _write_text(render_config_yaml(config), config_path=config_path)
+    file_format = writable_format(config_path, command=command)
+    data = (
+        default_config_data(config)
+        if isinstance(config, WinnowConfig)
+        else {key: _yaml_safe(value) for key, value in config.items()}
+    )
+    text = dump_document(data, file_format, original=None)
+    if not isinstance(config, WinnowConfig):
+        try:
+            document = parse_document(text, config_path)
+        except _CONFIG_LOAD_ERRORS as exc:
+            raise _load_error(config_path, exc) from exc
+        _validate_new_text(document, target_path=config_path, updates=config)
+    _replace_config(text, config_path, file_format, command=command)
+
+
+def _replace_config(
+    text: str,
+    path: Path,
+    file_format: ConfigFormat,
+    *,
+    command: str,
+) -> None:
+    """Replace a whole file, preserving local links and permission bits.
+
+    Raises:
+        ConfigError: If a link points outside its directory, changes the format
+            or does not name an existing regular file.
+    """
+    try:
+        linked = path.is_symlink()
+        target = path.resolve(strict=True) if linked else path
+        existing = target.is_file()
+        if linked and (
+            not existing
+            or not target.is_relative_to(path.parent.resolve())
+            or writable_format(target, command=command) is not file_format
+        ):
+            raise ConfigError(
+                f"{command} requires a link to a file of the same format "
+                f"under {path.parent}",
+                operation="write_config",
+                file_path=path,
+            )
+        mode = _writable_mode(target, command=command) if existing else None
+    except (OSError, RuntimeError) as exc:
+        raise ConfigError(
+            f"{command} cannot resolve the configuration file",
+            operation="write_config",
+            file_path=path,
+            details={"error": str(exc)},
+        ) from exc
+    _write_text(text, config_path=target, mode=mode)
 
 
 def _write_text(
