@@ -21,7 +21,7 @@ from winnow.cli.rendering import format_size
 from winnow.cli.standards import config_path_option, dry_run_option, yes_option
 from winnow.config import load_config
 from winnow.hash._db import default_db_path
-from winnow.hash.cache import HashCache
+from winnow.hash.cache import HashCache, PrunePlan
 
 __all__ = ["cache"]
 
@@ -183,10 +183,38 @@ def clear(
         console.print(f"Removed {count} entries.")
 
 
+def _path_count(paths: tuple[str, ...], state: str) -> str:
+    """Describe a group of distinct paths for confirmation."""
+    return f"{len(paths)} {state} path{'s' if len(paths) != 1 else ''}"
+
+
+def _display(path: str) -> str:
+    """Keep control characters in a cached name from changing the preview."""
+    return path if path.isprintable() else repr(path)
+
+
+def _preview(console: Console, plan: PrunePlan, include_unavailable: bool) -> None:
+    """List each path under its proposed action."""
+    action = "prune" if include_unavailable else "keep"
+    for label, rows, paths in (
+        ("Missing files (prune)", plan.missing_rows, plan.missing_paths),
+        (f"Unavailable ({action})", plan.unavailable_rows, plan.unavailable_paths),
+    ):
+        if paths:
+            console.print(f"{label} — {rows} row{'s' if rows != 1 else ''}")
+            for path in paths:
+                console.print(_display(path), soft_wrap=True)
+
+
 @cache.command(name="prune")
 @config_path_option()
 @dry_run_option()
 @yes_option()
+@click.option(
+    "--include-unavailable",
+    is_flag=True,
+    help="Also prune entries whose files or directories cannot be checked.",
+)
 @click.pass_context
 def prune(
     ctx: click.Context,
@@ -194,31 +222,48 @@ def prune(
     config_path: Path | None,
     dry_run: bool,
     yes: bool,
+    include_unavailable: bool,
 ) -> None:
-    """Remove cached entries whose source files no longer exist.
+    """Remove entries for missing files in readable directories.
+
+    An unmounted drive that leaves an empty directory at its mountpoint
+    looks like a directory whose files were deleted.
 
     \f
 
     Args:
         ctx: Active Click context carrying shared options.
         config_path: Explicit configuration file path.
-        dry_run: When set, list stale paths without deleting anything.
+        dry_run: When set, list paths without deleting anything.
         yes: When set, skip the interactive confirmation prompt.
+        include_unavailable: Also remove entries that could not be checked.
     """
     with _existing_cache(ctx, config_path) as (console, hash_cache):
         if hash_cache is None:
             return
-        stale = hash_cache.stale_paths()
-        if not stale:
-            console.print("No stale entries.")
-            return
-        noun = "path" if len(stale) == 1 else "paths"
+        plan = hash_cache.prune_plan()
+        paths = plan.missing_paths
+        summary = _path_count(paths, "stale")
         if dry_run:
-            for path in stale:
-                console.print(path, soft_wrap=True)
-            console.print(f"{len(stale)} stale {noun} (dry run).")
-            return
-        if not _confirmed(console, prompt=f"Prune {len(stale)} stale {noun}?", yes=yes):
-            return
-        pruned = hash_cache.prune_stale()
-        console.print(f"Pruned {pruned} entries.")
+            _preview(console, plan, include_unavailable)
+        if include_unavailable and plan.unavailable_paths:
+            paths += plan.unavailable_paths
+            summary += " and " + _path_count(plan.unavailable_paths, "unavailable")
+        elif plan.unavailable_locations and not dry_run:
+            rows = plan.unavailable_rows
+            locations = plan.unavailable_locations
+            console.print(
+                f"{rows} {'entry' if rows == 1 else 'entries'} under "
+                f"{len(locations)} unavailable location"
+                f"{'s' if len(locations) != 1 else ''} "
+                f"{'was' if rows == 1 else 'were'} kept "
+                f"(for example {_display(str(locations[0].root))}).",
+                soft_wrap=True,
+            )
+        if not paths:
+            console.print("No stale entries.")
+        elif dry_run:
+            console.print(f"{summary} (dry run).")
+        elif _confirmed(console, prompt=f"Prune {summary}?", yes=yes):
+            pruned = hash_cache.prune_stale(paths=paths)
+            console.print(f"Pruned {pruned} entries.")
