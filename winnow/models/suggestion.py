@@ -46,7 +46,6 @@ class RuleResult(_Record):
     reason: Text
     pair: tuple[Sha256Hex, Sha256Hex] | None = None
     preferred_id: Sha256Hex | None = None
-    set_aside_id: Sha256Hex | None = None
 
 
 class BestCopyDecision(_Record):
@@ -73,10 +72,6 @@ class BestCopyDecision(_Record):
         ) != (len(top) > 1):
             raise ValueError("preferences disagree with status")
         for row in self.rule_results:
-            if row.set_aside_id is not None and (
-                row.set_aside_id not in members or row.set_aside_id in top
-            ):
-                raise ValueError("invalid excluded member")
             pair = row.pair or ()
             if not members.issuperset(pair) or (
                 row.preferred_id is not None and row.preferred_id not in pair

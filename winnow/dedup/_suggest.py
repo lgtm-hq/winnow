@@ -91,14 +91,14 @@ _DURATION_TOLERANCE = 0.01  # Container clocks can round to centiseconds.
 _EXTRA = {f"{side}_{rel.OTHER_PICTURES_WARNING}": side for side in "ab"}
 _TIE, _TRADE = Status.TIE, Status.INCOMPARABLE
 _UNSAFE = _Result("content", "Colours or other pictures could not be compared.")
-_SMALL = _Result("content", "Further pictures in smaller copy.", status=_TRADE)
+_RESIZED = _Result("content", "Further pictures, but sizes differ.", status=_TRADE)
 _SCALED = _Result("content", "Native resolution is unknown after resizing.")
 _BYTES = _Result("comparison", "Identical bytes.", status=_TIE)
 _EQUAL = _Result("encoding", "No evidence of fewer lossy generations.", status=_TIE)
 _UNKNOWN = _Result("metadata", "Metadata was not read completely.")
 _CONFLICT = _Result("metadata", "Metadata values conflict.", status=_TRADE)
 _BOTH = _Result("metadata", "Each keeps different metadata.", status=_TRADE)
-_SIMILAR = _Result("comparison", "Only similar. The full frame was not verified.")
+_SIMILAR = _Result("comparison", "Only similar, not verified as the same picture.")
 _MISS = _Result("comparison", "No match.")
 _UNMATCHED = {
     ComparisonStatus.NO_MATCH: _MISS,
@@ -123,11 +123,11 @@ def _preference(p: PairEvidence, a: _Facts, b: _Facts) -> _Result:
     if a.values != b.values and not b.values.items() <= a.values.items():
         conflict = any(a.values.get(k, v) != v for k, v in b.values.items())
         return _CONFLICT if conflict else _BOTH
-    acquired = a.acquisition == _CAPTURE and not b.acquisition
+    acquired = a.acquisition == _CAPTURE and not b.acquisition and not a.screens
     capped = p.reason == RelationReason.SCREEN_CAPTURE
     marked = bool(a.screens) != bool(b.screens)
     if capped or (marked and p.tier != Tier.IDENTICAL_CONTENT):
-        valid = capped and acquired and b.screens and not a.screens
+        valid = capped and acquired and b.screens
         if not valid or not b.screens.issuperset(p.observation_ids):
             return _Result("provenance", "Screen capture source is uncertain.")
     return _content(p, a, b, x, acquired)
@@ -143,8 +143,6 @@ def _content(p: PairEvidence, a: _Facts, b: _Facts, x: str, acquired: bool) -> _
     ):
         return _Result("content", "Frame or colours differ.", status=_TRADE)
     extra = (p.a if holder == "a" else p.b) if holder else None
-    if p.tier == Tier.IDENTICAL_CONTENT and (a.screens or b.screens) and not acquired:
-        return _EQUAL
     if acquired and (not extra or extra == x):
         return _Result("provenance", "Keeps camera and capture time.", x)
     return _extent(p, a, b, x, extra)
@@ -166,8 +164,9 @@ def _extent(
             why += " Further pictures also differ."
         return _Result("metadata", why, status=_TRADE)
     if extra:
-        smaller = small_a if extra == p.a else small_b
-        return _SMALL if smaller else _Result("content", "Further pictures.", extra)
+        if small_a or small_b:
+            return _RESIZED
+        return _Result("content", "Further pictures.", extra)
     return _SCALED if small_a or small_b else _EQUAL
 
 
@@ -240,7 +239,7 @@ def _decide(
     for a in top:
         links = edges[a]
         for b, r in links.items():
-            if b not in losses or r.winner or (b < a and not losses[b]):
+            if r.winner or (b < a and not losses[b]):
                 continue
             if r.status == _TIE and losses[b]:
                 r = _Result("comparison", "A leader ties a losing copy.")
@@ -264,27 +263,24 @@ def suggest_best(
     observations: Iterable[CopyEvidence],
     policy: Literal[1] = 1,
 ) -> BestCopyDecision:
-    """Compare directly connected copies, setting aside merely similar members."""
+    """Suggest which of these copies to keep, from direct comparisons only.
+
+    Pass one set of files joined by ``same_picture`` or stronger pairs. Crops and
+    other pictures do not belong in it: a pair without such a match, or without
+    any comparison, leaves the choice open.
+    """
     ids = tuple(sorted(candidates))
     facts = {k: _Facts() for k in ids} | _inspect(ids, observations)
     edges: _Graph = {k: {} for k in ids}
     losses: dict[str, set[str]] = {k: set() for k in ids}
-    strong: set[str] = set()
-    weak: set[str] = set()
     for pair in relations:
         a, b = pair.a, pair.b
         if a not in edges or b not in edges or b in edges[a]:
             raise ValueError("duplicate or foreign comparison")
         r = _compare(pair, facts[a], facts[b])
-        if pair.tier or r is _MISS:
-            members = weak if r is _SIMILAR or r is _MISS else strong
-            members.update((a, b))
         edges[a][b] = edges[b][a] = r
         if r.winner:
             losses[b if r.winner == a else a].add(r.winner)
-    aside = sorted(weak - strong)
-    for k in aside:
-        del losses[k]
     rows: list[RuleResult] = []
     status, top = _decide(edges, losses, rows)
     for loser, wins in losses.items():
@@ -292,10 +288,6 @@ def suggest_best(
             winner = top[0] if top else min(wins)
             edge = min(winner, loser), max(winner, loser)
             rows.append(edges[loser][winner].explain(edge))
-    for k in aside:
-        weak_pair = _SIMILAR if _SIMILAR in edges[k].values() else _MISS
-        why = weak_pair.reason + " Excluded from the choice."
-        rows.append(RuleResult(rule="comparison", reason=why, set_aside_id=k))
     if status == Status.INSUFFICIENT_EVIDENCE:
         rows.append(_NEED_TWO if len(losses) < 2 else _INCOMPLETE)
     refs = {i for f in facts.values() for i in f.ids | f.screens}

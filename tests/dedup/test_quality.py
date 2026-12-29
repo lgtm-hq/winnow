@@ -328,7 +328,7 @@ def test_export(tmp_path: Path, case: str) -> None:
         profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB"))
         out.info["icc_profile"], why = profile.tobytes(), "icc"
     elif case in ("black", "white"):
-        out, why = ImageOps.expand(out, (0, 24), case), "frame"
+        out, why = ImageOps.expand(out, (0, 24), case), "only similar"
     fmt = "JPEG" if case == "heic" else "PNG"
     out.save(dst, fmt, exif=exif.tobytes() if exif else b"")
     count = _check([src, dst], keep, why, tie=case == "alpha")
@@ -361,7 +361,7 @@ def test_added_tag(tmp_path: Path, tag: str, scale: int) -> None:
 
 @pytest.mark.parametrize("case", ["icc", "alpha", "crop"])
 def test_stripped_export(tmp_path: Path, case: str) -> None:
-    """Neither an export descriptor nor a related crop blocks the camera source."""
+    """An export descriptor does not block the camera source, a crop does."""
     src, dst = tmp_path / "camera.jpg", tmp_path / "copy.png"
     profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
     upright_picture().save(src, exif=_tags("Fable", "One"), icc_profile=profile)
@@ -374,4 +374,4 @@ def test_stripped_export(tmp_path: Path, case: str) -> None:
         if case == "crop":
             paths.append(tmp_path / "crop.png")
             im.crop((100, 50, 580, 420)).save(paths[-1])
-    _check(paths, True, "only similar" if case == "crop" else case)
+    _check(paths, case != "crop", "only similar" if case == "crop" else case)
