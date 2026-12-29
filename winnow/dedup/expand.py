@@ -224,13 +224,15 @@ def _confirmed(
     """Tell whether other files of both groups did not finish either."""
     if again is None or not _unfinished(again):
         return False
-    usable = {i for i, row in good.items() if not row.read_failure}
+    usable = {i for i, row in good.items() if row.snapshot and not row.read_failure}
     for group in groups:
         ids = _ids(group)
         (used,) = {measured.a, measured.b}.intersection(ids)
         other = {again.a, again.b}.intersection(ids)
-        spare = usable.intersection(ids) - {used}
-        if len(other) != 1 or (spare and not other <= spare):
+        # Another good file, or the same one when the group has no other.
+        if len(other) != 1 or not other <= (
+            usable.intersection(ids) - {used} or {used}
+        ):
             return False
     return True
 

@@ -337,3 +337,50 @@ def test_only_stored_metadata_can_differ(tmp_path: Path) -> None:
         names = [d.name for d in derived.metadata_differences]
         assert_that(names).is_length(1)
         assert_that(names[0]).contains("Make")
+
+
+def test_every_way_to_ask_again(tmp_path: Path) -> None:
+    """Try each second attempt with each set of good files, against the plain rule."""
+    entries = []
+    for name in "abcdef":
+        path = tmp_path / name
+        path.write_bytes(b"same" if name in "abc" else b"else")
+        entries.append((ev.FileSnapshot.from_stat(path, path.stat()), MediaType.IMAGE))
+    inventory = find_exact(scan_inventory(tmp_path, entries))
+    rows = {row.id or "": row for row in inventory.files}
+    x, y = inventory.exact_clusters
+    template = evidence(
+        None,
+        status="inconclusive",
+        reason="incomplete",
+        completeness="partial",
+        measurements=None,
+    )
+    template = template.model_copy(
+        update={"byte_digest_a": None, "byte_digest_b": None}
+    )
+    first = template.model_copy(update={"a": x.member_ids[0], "b": y.member_ids[0]})
+    checked = 0
+    for bits in range(64):
+        states = {i: bits >> n & 1 for n, i in enumerate(x.member_ids + y.member_ids)}
+        good = {i: rows[i] for i, alive in states.items() if alive}
+        for a, b in product(x.member_ids, y.member_ids):
+            again = template.model_copy(update={"a": a, "b": b})
+            proves = all(
+                (
+                    states[end] and end != group[0]
+                    if any(states[i] for i in group[1:])
+                    else end == group[0]
+                )
+                for end, group in ((a, x.member_ids), (b, y.member_ids))
+            )
+            checked += 1
+            if proves:
+                assert_that(between(first, x, y, good, again=again).count).is_equal_to(
+                    sum(states[i] for i in x.member_ids)
+                    * sum(states[i] for i in y.member_ids)
+                )
+            else:
+                with pytest.raises(ValueError, match="no reusable"):
+                    between(first, x, y, good, again=again)
+    assert_that(checked).is_equal_to(576)
