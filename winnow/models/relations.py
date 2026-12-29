@@ -66,6 +66,8 @@ Stretch = Annotated[float, Field(ge=1)]
 Scale = Annotated[float, Field(gt=0)]
 Positive = Annotated[StrictInt, Field(ge=1)]
 Count = Annotated[StrictInt, Field(ge=0)]
+PixelBox = tuple[Count, Count, Positive, Positive]
+"""Left, top, right and bottom in pixels of ``b``; right and bottom are outside."""
 
 
 class RelationTier(StrEnum):
@@ -416,6 +418,7 @@ class PictureMeasurements(BaseModel):
         coverage_b: Share of picture ``b`` that lies in the shared region.
         tone_map: The fitted global colour mapping.
         changed_area: Share of the shared region that still differs after it.
+        changed_boxes: Bounding boxes of changed regions in pixels of ``b``.
         structure_retained: Share of the more detailed picture's edges that survive.
         axis_scale_ratio: Larger axis scale divided by the smaller one.
     """
@@ -429,8 +432,27 @@ class PictureMeasurements(BaseModel):
     coverage_b: Fraction01 | None = None
     tone_map: ToneMap | None = None
     changed_area: Fraction01 | None = None
+    changed_boxes: tuple[PixelBox, ...] = ()
     structure_retained: Fraction01 | None = None
     axis_scale_ratio: Stretch | None = None
+
+    @field_validator("changed_boxes")
+    @classmethod
+    def _valid_boxes(cls, value: tuple[PixelBox, ...]) -> tuple[PixelBox, ...]:
+        """Require every box to have positive width and height.
+
+        Args:
+            value: The bounding boxes.
+
+        Returns:
+            The bounding boxes.
+
+        Raises:
+            ValueError: If any box is empty or inverted.
+        """
+        if any(left >= right or top >= bottom for left, top, right, bottom in value):
+            raise ValueError("changed_boxes must have left < right and top < bottom")
+        return value
 
     @model_validator(mode="after")
     def _check(self) -> Self:
@@ -441,9 +463,14 @@ class PictureMeasurements(BaseModel):
 
         Raises:
             ValueError: If a mapping has no shared region or another axis scale
-                ratio, or a completed alignment lacks a measurement.
+                ratio, boxes have no transform, or a completed alignment lacks a
+                measurement.
         """
+        if self.changed_boxes and not self.changed_area:
+            raise ValueError("changed_boxes need a changed_area above 0")
         if self.transform is None:
+            if self.changed_boxes:
+                raise ValueError("changed_boxes need a transform")
             return self
         if not self.shared_region:
             raise ValueError("a transform needs a verified shared region")
@@ -946,6 +973,7 @@ __all__ = [
     "PictureBounds",
     "PictureMeasurements",
     "PictureTransform",
+    "PixelBox",
     "RelatedDate",
     "RelatedDateKind",
     "RelationReason",

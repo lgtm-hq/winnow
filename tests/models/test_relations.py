@@ -530,12 +530,29 @@ def test_outcome_refuses_a_contradiction(
         pytest.param({"axis_scale_ratio": 0.99}, id="ratio-below-one"),
         pytest.param({"axis_scale_ratio": float("inf")}, id="infinite-ratio"),
         pytest.param({"changed_area": float("nan")}, id="nan-area"),
+        pytest.param({"changed_boxes": ((10, 10, 10, 20),)}, id="empty-box"),
+        pytest.param({"changed_boxes": ((20, 10, 10, 20),)}, id="inverted-box"),
+        pytest.param(
+            {"changed_area": 0.0, "changed_boxes": ((1, 2, 3, 4),)},
+            id="box-without-changed-area",
+        ),
+        pytest.param(
+            {"transform": None, "changed_boxes": ((1, 2, 3, 4),)},
+            id="boxes-without-transform",
+        ),
     ],
 )
 def test_completed_alignment_needs_real_values(changes: dict[str, Any]) -> None:
     """A completed alignment has every measurement, finite and in range."""
     with pytest.raises(ValidationError):
         measured(**changes)
+
+
+def test_changed_boxes_survive_json_round_trip() -> None:
+    """Changed-region bounding boxes serialize and validate cleanly."""
+    value = measured(changed_boxes=((290, 220, 350, 260),))
+    restored = PictureMeasurements.model_validate_json(value.model_dump_json())
+    assert_that(restored).is_equal_to(value)
 
 
 @pytest.mark.parametrize(

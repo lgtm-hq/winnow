@@ -7,6 +7,7 @@ and select the best copy to keep.
 
 from __future__ import annotations
 
+from winnow.dedup.align import AlignmentResult, align_picture_pair
 from winnow.dedup.finder import (
     DEFAULT_CANDIDATE_BATCH_SIZE,
     DEFAULT_HASH_DISTANCE_THRESHOLD,
@@ -28,6 +29,7 @@ from winnow.dedup.sharpness import laplacian_sharpness
 __all__ = [
     "DEFAULT_CANDIDATE_BATCH_SIZE",
     "DEFAULT_HASH_DISTANCE_THRESHOLD",
+    "AlignmentResult",
     "CandidateBatch",
     "CandidatePair",
     "DuplicateFinder",
@@ -36,6 +38,7 @@ __all__ = [
     "QualityWeights",
     "RankedMedia",
     "SharpnessProvider",
+    "align_picture_pair",
     "find_duplicates",
     "hashed_files_from_batch",
     "laplacian_sharpness",
