@@ -509,9 +509,11 @@ def _smooth_residual(
     x, y, r, d = box_a
     cap = min(1.0, _MEASURE_SIDE / max(r - x, d - y))
     size = (max(1, round((r - x) * cap)), max(1, round((d - y) * cap)))
-    first = np.asarray(a.resize(size, _BIL, box=box_a).convert("L"), "i2")
-    second = np.asarray(b.resize(size, _BIL, box=box_b).convert("L"), "i2")
-    return float(np.abs(first - second).mean())
+
+    def sample(im: Image.Image, box: _BoxF) -> Any:
+        return np.asarray(im.convert("L").resize(size, _BIL, box=box), "i2")
+
+    return float(np.abs(sample(a, box_a) - sample(b, box_b)).mean())
 
 
 def _integer_overlap(
