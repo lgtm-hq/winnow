@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -82,11 +82,26 @@ def _collapse(
 
 
 def _single(p: PairEvidence, rows: _Rows) -> PairEvidence:
-    if p.reason in (Reason.FILE_CHANGED, Reason.INCOMPLETE) and not p.measurements:
+    if expand.unfinished(p):
         return p
     return next(
         x for x in expand.between(p, p.a, p.b, rows) if isinstance(x, PairEvidence)
     )
+
+
+def _settle(
+    p: PairEvidence, measure: Callable[[PairEvidence, str, str], PairEvidence]
+) -> PairEvidence:
+    """Read again when a file looked different or away for a moment.
+
+    The scan checks all files after the comparisons and starts over when one
+    really changed. What is left then is a read that did not finish.
+    """
+    if p.reason == Reason.FILE_CHANGED:
+        p = measure(p, p.a, p.b)
+    if p.reason == Reason.FILE_CHANGED:
+        p = p.model_copy(update={"reason": Reason.INCOMPLETE})
+    return p
 
 
 def compare(
@@ -142,7 +157,7 @@ def compare(
             else:
                 a, b = next(spares(x), x), next(spares(y), y)
             if ordered or (x, y) != (a, b):
-                retry = measure(p, a, b)
+                retry = _settle(measure(p, a, b), measure)
                 if expand.unfinished(retry):
                     results.append(p)
                 p = retry
@@ -150,12 +165,12 @@ def compare(
         return p
 
     for pair in pairs:
-        p = record(pair)
+        p = record(_settle(pair, measure))
         left, right = groups.get(p.a), groups.get(p.b)
         a = max(left.member_ids) if left else p.a
         b = min(right.member_ids) if right else p.b
         if a > b and expand.needs_reverse(p):
-            record(measure(p, a, b), ordered=True)
+            record(_settle(measure(p, a, b), measure), ordered=True)
     return results, decoded
 
 
@@ -180,7 +195,7 @@ def iter_pairs(
     leader = {i: c.member_ids[0] for c in clusters for i in c.member_ids}
     pending: dict[frozenset[str], list[PairEvidence]] = defaultdict(list)
     for p in report.pairs:
-        if p.reason == Reason.FILE_CHANGED or (p.a not in groups and p.b not in groups):
+        if p.a not in groups and p.b not in groups:
             yield p
         else:
             pending[frozenset((leader.get(p.a, p.a), leader.get(p.b, p.b)))].append(p)

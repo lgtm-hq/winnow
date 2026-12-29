@@ -18,7 +18,7 @@ from winnow.hash import HashCache, ImageHasher
 from winnow.models.config import WinnowConfig
 from winnow.models.evidence import FileSnapshot, snapshot_fingerprint
 from winnow.models.media import MediaType
-from winnow.models.relations import RelationReason
+from winnow.models.relations import EndpointSnapshots, RelationReason
 from winnow.models.scan import DecodedCluster
 from winnow.pipeline import iter_pairs, scan_relationships
 from winnow.pipeline.inspection import default_inspect
@@ -199,3 +199,37 @@ def test_reverse_retry(tmp_path: Path, permanent: bool) -> None:
     assert_that(any(p.reason == RelationReason.INCOMPLETE for p in pairs)).is_equal_to(
         permanent
     )
+
+
+def test_outage(tmp_path: Path) -> None:
+    """A folder that is away for a moment costs no pair, whenever it happens."""
+    photo = _family_picture(1).resize((256, 192))
+    for name in "ab":
+        for n in range(4):
+            photo.save(tmp_path / f"{name}{n}.png")
+        photo.paste("red", (110, 75, 135, 95))
+    real = compare._File.snapshots
+    calls = 0
+
+    def scan(away: range) -> Counter[Any]:
+        nonlocal calls
+        calls = 0
+
+        def look(file: Any) -> EndpointSnapshots:
+            nonlocal calls
+            calls += 1
+            if calls in away:
+                return EndpointSnapshots(before=file.before)
+            return real(file)
+
+        with patch.object(compare._File, "snapshots", look):
+            pairs = list(iter_pairs(_scan(tmp_path)))
+        assert_that({(p.a, p.b) for p in pairs}).is_length(28)
+        return Counter(p.tier or p.reason for p in pairs)
+
+    normal = scan(range(0))
+    assert_that(normal).does_not_contain_key(RelationReason.INCOMPLETE)
+    for moment in range(1, calls + 1):
+        assert_that(scan(range(moment, moment + 1))).is_equal_to(normal)
+    lasting = scan(range(1, 10_000))
+    assert_that(lasting[RelationReason.INCOMPLETE]).is_equal_to(16)
