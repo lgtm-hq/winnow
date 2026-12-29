@@ -38,6 +38,7 @@ from winnow.models.relations import ComparisonStatus as Status
 from winnow.models.relations import RelationReason as Reason
 from winnow.models.relations import RelationTier as Tier
 
+_Markers = Set[Path] | Mapping[Path, tuple[str, ...]]
 _Identity = str | Path
 _Bytes = Method.BYTE_DIGEST
 _Content = Method.DECODED_CONTENT
@@ -216,7 +217,7 @@ def _passes(
     b: _File,
     result: _Result,
     profile: rel.ComparisonProfile,
-    captures: Set[Path],
+    captures: _Markers,
 ) -> tuple[rel.PassOutcome, ...]:
     if result.failure:
         capped = result.failure == Reason.CANDIDATE_CAP
@@ -251,7 +252,7 @@ class _Scan:
     files: Mapping[Path, FileSnapshot]
     profile: rel.ComparisonProfile
     pictures: _Pictures
-    captures: Set[Path]
+    captures: _Markers
     threshold: int | None
     prepared: dict[Path, _File] = field(default_factory=dict)
     results: dict[tuple[_Identity, _Identity], _Result] = field(default_factory=dict)
@@ -364,6 +365,12 @@ class _Scan:
             rule_id=TIER_RULE_ID,
             rule_version=TIER_RULE_VERSION,
             measurements=result.measured,
+            observation_ids=(
+                self.captures.get(a.path, ()) + self.captures.get(b.path, ())
+                if passes[0].reason is Reason.SCREEN_CAPTURE
+                and isinstance(self.captures, Mapping)
+                else ()
+            ),
             warnings=result.warnings,
             bounds=self.profile.bounds(),
             calibration_version=self.profile.calibration_version,
@@ -396,7 +403,7 @@ def compare_images(
     workers: int = 1,
     profile: rel.ComparisonProfile = DEFAULT_COMPARISON_PROFILE,
     cache_bytes: int = 256 << 20,
-    screen_captures: Set[Path] = frozenset(),
+    screen_captures: _Markers = frozenset(),
     threshold: int | None = None,
 ) -> Iterator[rel.PairEvidence]:
     """Verify proposed stills, ordering neighbours by path within each batch.
@@ -413,7 +420,7 @@ def compare_images(
         workers: Maximum threads, or one for synchronous execution.
         profile: Profile bound by the caller for this scan.
         cache_bytes: Maximum retained pixel bytes across all workers.
-        screen_captures: Occurrences with a known capture marker.
+        screen_captures: Marked paths, optionally mapped to marker observation IDs.
         threshold: Optional pHash distance limit used by the finder.
 
     Yields:

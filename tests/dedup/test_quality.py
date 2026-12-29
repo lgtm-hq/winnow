@@ -7,13 +7,21 @@ from pathlib import Path
 
 import pytest
 from assertpy import assert_that
+from PIL import Image
 
+from tests.dedup.test_compare import _scan
+from tests.hash.orientation_support import upright_picture
+from winnow.dedup import suggest_best
 from winnow.dedup.quality import (
     QualityComparator,
     QualityWeights,
 )
 from winnow.exceptions import DuplicateError
+from winnow.media.evidence import collect_evidence
+from winnow.media.readers import ExifReader
+from winnow.models import CopyEvidence
 from winnow.models.duplicates import DuplicateGroup
+from winnow.models.evidence import snapshot_fingerprint
 from winnow.models.media import MediaFile, MediaMetadata, MediaType
 
 _CREATED = datetime(2021, 6, 1, 12, 0, 0)
@@ -244,3 +252,35 @@ def test_invalid_weights_are_rejected(
     """Weight validation happens on construction of ``QualityWeights``."""
     with pytest.raises(DuplicateError, match=match):
         QualityWeights(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "copy", ["upscale.jpg", "message.jpg", "noisy.jpg", "lossless.png"]
+)
+def test_upscaled_stripped_copy_never_beats_original(tmp_path: Path, copy: str) -> None:
+    """A large high-quality re-save loses the camera and capture date."""
+    original, upscale = tmp_path / "original.jpg", tmp_path / copy
+    exif = Image.Exif()
+    exif[0x010F], exif[0x0110] = "Canon", "EOS"
+    exif[0x8769] = {0x9003: "2019:07:04 10:10:10"}
+    upright_picture().save(original, quality=85, exif=exif)
+    with Image.open(original) as image:
+        image.info.clear()
+        if copy == "lossless.png":
+            image.save(upscale)
+        elif copy == "message.jpg":
+            image.resize((320, 240)).save(upscale, quality=50)
+        else:
+            large = image.resize((1280, 960), Image.Resampling.BICUBIC)
+            if copy == "noisy.jpg":
+                for x in range(0, 1280, 8):
+                    large.putpixel((x, x % 960), (0, 0, 0))
+            large.save(upscale, quality=98)
+    paths = [original, upscale]
+    evidence = [collect_evidence(path, readers=[ExifReader()]) for path in paths]
+    ids = [str(snapshot_fingerprint(e.snapshot)) for e in evidence]
+    reads = [CopyEvidence(evidence=e, metadata_read=True) for e in evidence]
+    result = suggest_best(ids, relations=_scan(paths), observations=reads)
+    assert_that(result.preferred_ids).is_equal_to((ids[0],))
+    assert_that(result.rule_results[0].rule).is_equal_to("metadata")
+    assert_that(result.observation_ids).is_length(3)

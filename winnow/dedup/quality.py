@@ -1,18 +1,4 @@
-"""Quality comparison and ranking for duplicate media files.
-
-Scores each candidate copy across four dimensions — pixel resolution, file size,
-image sharpness, and bitrate — then ranks copies within a
-:class:`~winnow.models.duplicates.DuplicateGroup` to identify the best one to keep.
-
-Dimensions are min-max normalized across the compared set before the configurable
-weights are applied, so no single large-magnitude dimension (typically file size)
-dominates the composite score.
-
-Sharpness is measured as the variance of a Laplacian-filtered grayscale image via
-the Pillow-backed :func:`~winnow.dedup.sharpness.laplacian_sharpness` provider.
-When a file cannot be opened as an image, the sharpness dimension degrades to
-``0.0`` rather than raising.
-"""
+"""Suggest copies for preservation. Historical scores are kept for compatibility."""
 
 from __future__ import annotations
 
@@ -21,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
+from winnow.dedup._suggest import suggest_best
 from winnow.dedup.sharpness import laplacian_sharpness
 from winnow.exceptions import DuplicateError
 from winnow.models.duplicates import DuplicateGroup, QualityScore
@@ -85,12 +72,12 @@ class _Metrics:
 
 @dataclass(frozen=True, slots=True)
 class RankedMedia:
-    """A media file with its computed quality score and rank.
+    """Deprecated. Historical score and rank. Use suggest_best.
 
     Attributes:
         media: The ranked media file.
         score: Quality score with a normalized composite in ``[0, 1]``.
-        rank: One-based rank where ``1`` is the best copy.
+        rank: One-based rank in descending score order.
     """
 
     media: MediaFile
@@ -113,7 +100,7 @@ class SharpnessProvider(Protocol):
 
 
 class QualityComparator:
-    """Score and rank duplicate media copies to select the best one.
+    """Deprecated. Use suggest_best for preservation decisions.
 
     Args:
         weights: Relative weights for each quality dimension.
@@ -141,13 +128,13 @@ class QualityComparator:
         )
 
     def rank(self, media_files: Iterable[MediaFile]) -> list[RankedMedia]:
-        """Rank media files best-first by composite quality score.
+        """Rank media files by historical score.
 
         Args:
             media_files: Candidate copies to rank.
 
         Returns:
-            Ranked media ordered from best to worst copy.
+            Ranked media in descending score order.
 
         Raises:
             DuplicateError: If ``media_files`` is empty.
@@ -172,7 +159,7 @@ class QualityComparator:
         ]
 
     def select_best(self, media_files: Iterable[MediaFile]) -> MediaFile:
-        """Return the highest-quality copy among ``media_files``.
+        """Return the highest-scoring copy among ``media_files``.
 
         Args:
             media_files: Candidate copies to compare.
@@ -192,15 +179,15 @@ class QualityComparator:
         *,
         set_target_path: bool = True,
     ) -> list[RankedMedia]:
-        """Rank the files of a duplicate group and mark the best copy.
+        """Rank the files of a duplicate group and mark the top score.
 
         Args:
             group: Duplicate group whose files should be ranked.
             media_by_path: Mapping from file path to its :class:`MediaFile`.
-            set_target_path: Whether to set ``group.target_path`` to the best copy.
+            set_target_path: Whether to set ``group.target_path`` to the first copy.
 
         Returns:
-            Ranked media ordered from best to worst copy.
+            Ranked media in descending score order.
 
         Raises:
             DuplicateError: If the group is empty or a member path is missing from
@@ -388,4 +375,5 @@ __all__ = [
     "RankedMedia",
     "SharpnessProvider",
     "laplacian_sharpness",
+    "suggest_best",
 ]
