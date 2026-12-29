@@ -135,7 +135,7 @@ def test_different_photos_in_equal_borders_are_clearly_changed() -> None:
     """Identical 20px and 80px white borders cannot hide different inner photos."""
     s1 = ImageOps.expand(_family_picture(1).resize((160, 120)), 20, "white")
     s2 = ImageOps.expand(_family_picture(2).resize((160, 120)), 20, "white")
-    assert_that(_m(s1, s2).changed_area).is_greater_than(0.5)
+    assert_that(_m(s1, s2).changed_area).is_greater_than(0.8)
     g = np.linspace(0.85, 0.25, 600, dtype=np.float32)[:, None, None] * 255.0
 
     def framed(seed: int) -> Image.Image:
@@ -183,9 +183,9 @@ def test_smooth_skies_small_thumbnails_and_washed_out_controls() -> None:
     r0, g0, b0 = 30 + 170 * ys / 479, 90 + 135 * ys / 479, 190 + 60 * ys / 479
     sky = Image.fromarray(np.stack((r0, g0, b0), -1).astype("u1"))
     c = np.stack((r0 + 20 * np.sin(xs / 60), g0 + 18 * np.cos(ys / 50), b0), -1)
-    assert_that(
-        _m(sky, Image.fromarray(c.clip(0, 255).astype("u1"))).complete
-    ).is_false()
+    gradient = Image.fromarray(c.clip(0, 255).astype("u1"))
+    assert_that(_m(sky, gradient).complete).is_false()
+    assert_that(_m(gradient, gradient).complete).is_false()
     big = _family_picture(9).resize((1600, 1200), Image.Resampling.BICUBIC)
     hz = Image.new("RGB", (128, 128), (120, 160, 210))
     ImageDraw.Draw(hz).rectangle((0, 64, 128, 128), fill=(40, 50, 60))
@@ -224,7 +224,7 @@ def test_determinism_immutability_json_and_validation() -> None:
     """Calls are deterministic, keep inputs intact, serialize and validate arguments."""
     src = _family_picture(1)
     ed = src.copy()
-    ed.paste((255, 0, 0), (290, 220, 350, 260))
+    ed.paste((255, 0, 0), (360, 150, 420, 190))
     rot = ed.transpose(Image.Transpose.ROTATE_90)
     sa, sb = src.tobytes(), rot.tobytes()
     first = _m(src, rot, tone_curve_points=2)
@@ -232,9 +232,11 @@ def test_determinism_immutability_json_and_validation() -> None:
     assert_that((src.tobytes(), rot.tobytes())).is_equal_to((sa, sb))
     js = first.model_dump_json()
     assert_that(PictureMeasurements.model_validate_json(js)).is_equal_to(first)
+    assert_that(first.changed_boxes).is_length(1)
+    assert_that(first.changed_boxes[0][0]).is_close_to(150, 4)
     rev = _m(rot, src)
     assert_that(rev.changed_boxes).is_length(1)
-    box = (290, 220, 350, 260)
+    box = (360, 150, 420, 190)
     d = [abs(a - b) for a, b in zip(rev.changed_boxes[0], box, strict=True)]
     assert_that(max(d)).is_less_than_or_equal_to(4)
     assert_that(_m(src, src.resize((640, 32))).complete).is_false()
@@ -243,3 +245,76 @@ def test_determinism_immutability_json_and_validation() -> None:
     for points in (1, 257):
         with pytest.raises(ValueError, match="tone_curve_points"):
             _m(src, src, tone_curve_points=points)
+
+
+def test_coloured_stamp_survives_on_a_monochrome_page() -> None:
+    """A colour found only in the added stamp must not be fitted to white."""
+    page = Image.new("RGB", (1000, 1400), "white")
+    draw, font = ImageDraw.Draw(page), ImageFont.load_default(20)
+    for i in range(24):
+        line = f"Item {i:02d}  Supply alpha-{i:02d}   Amount 1{i:02d}3.50 EUR"
+        draw.text((100, 116 + 36 * i), line, "black", font)
+    for colour in ("red", "cyan", "yellow", "black", "blue"):
+        edit = page.copy()
+        ImageDraw.Draw(edit).text(
+            (300, 1100), "PAID", colour, ImageFont.load_default(150)
+        )
+        result = _m(page, edit)
+        assert_that(result.changed_area).is_greater_than(0.01)
+        assert_that(min(b[1] for b in result.changed_boxes)).is_greater_than(1100)
+
+
+def test_coherent_edits_survive_noise_rejection() -> None:
+    """A subtle shift across a region and a faint watermark are real changes."""
+    src = _family_picture(1)
+    for delta in ((25, 25, 25), (40, 0, -40)):
+        pixels = np.asarray(src, dtype=int)
+        pixels[:, :320] += delta
+        edit = Image.fromarray(pixels.clip(0, 255).astype("u1"))
+        assert_that(_m(src, edit).changed_area).is_greater_than(0.3)
+    mask = Image.new("L", src.size)
+    ImageDraw.Draw(mask).text((96, 192), "SAMPLE", 25, ImageFont.load_default(115))
+    edit = src.copy()
+    edit.paste("white", (0, 0), mask)
+    assert_that(_m(src, edit).changed_area).is_greater_than(0.0)
+
+
+def test_rim_and_isoluminant_patch() -> None:
+    """Check the very edge and a change visible only in chroma."""
+    src = _family_picture(1)
+    edit = src.copy()
+    edit.paste("red", (0, 0, 640, 2))
+    rim = _m(src, edit)
+    assert_that(rim.changed_area).is_greater_than(0.001)
+    assert_that(rim.changed_boxes[0][3]).is_less_than_or_equal_to(4)
+    src.paste((76, 76, 76), (0, 0, 64, 64))
+    edit = src.copy()
+    edit.paste("red", (28, 28, 34, 34))
+    assert_that(_m(src, edit).changed_area).is_greater_than(0.0)
+
+
+def test_toned_copy_with_a_local_outlier() -> None:
+    """Even a large patch must leave the global fit accurate elsewhere."""
+    src = _family_picture(1)
+    edit = _levels(src, 0.7, 0)
+    edit.paste("blue", (30, 30, 280, 155))
+    result = _m(src, edit)
+    assert_that(result.changed_area).is_close_to(0.102, 0.01)
+    if result.tone_map is None:
+        raise AssertionError("missing tone map")
+    assert_that(result.tone_map.fit_error).is_less_than(0.003)
+
+
+def test_coarse_residual_ignores_recompression_and_global_colour() -> None:
+    """Compression, resizing, clipped brightness and warm contrast leave no edits."""
+    src = _family_picture(9)
+    warm = [
+        round(((v - 128) * 1.2 + 128) * k) for k in (1.05, 1, 0.88) for v in range(256)
+    ]
+    for copy in (
+        _jpeg(src, 50),
+        _jpeg(src.resize((160, 120)), 70),
+        src.point(warm),
+        *(_levels(src, gain, 0) for gain in (0.6, 1.25, 1.6)),
+    ):
+        assert_that(_m(src, copy).changed_area).is_equal_to(0.0)

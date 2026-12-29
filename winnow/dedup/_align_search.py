@@ -320,6 +320,12 @@ def find_transform(
     l2 = (_resize_luma(works[0], 320), _resize_luma(works[1], 320))
     levels = ((*l1, 12, 2, 0.28), (*l2, 12, 1, 0.30), (*hi_luma, 6, 1, 0.0))
     for la_lvl, lb_lvl, iters, keep, min_sc in levels:
+        # A stamp can dominate the coarse page while repeated rows match upside
+        # down. Recheck the upright grid once the individual letters are visible.
+        if min_sc == 0 and sa == sb and pool[0][1] != 1:
+            score = min(overlap_ncc(la_lvl, lb_lvl))
+            if score > pool[0][0]:
+                pool = [(score, 1, 1.0, 1.0, 0.0, 0.0)]
         hb, wb = lb_lvl.shape
         fb_x, fb_y = wb / sb[0], hb / sb[1]
         next_pool: list[_Cand] = []

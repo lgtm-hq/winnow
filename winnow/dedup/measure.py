@@ -70,6 +70,9 @@ def _crop_and_warp(im: Image.Image, box: _BoxF, sz: tuple[int, int]) -> Any:
     """Resample the fractional overlap directly onto the comparison grid."""
     left, top, right, bottom = box
     bounds = (left, top, min(right, im.width), min(bottom, im.height))
+    # Prefer the exact pixel grid to blending a surround into an unscaled crop.
+    if (round(right) - round(left), round(bottom) - round(top)) == sz:
+        bounds = (round(left), round(top), round(right), round(bottom))
     rgb = im if im.mode == "RGB" else im.convert("RGB")
     crop = rgb.resize(sz, _BIL, box=bounds, reducing_gap=2.0)
     return np.asarray(crop, "f4") / 255.0
@@ -84,9 +87,13 @@ def _refine_target(src: Any, dst: Any) -> Any:
     dy = max(abs(ty), abs((sy - 1) * (h - 1) + ty))
     if not 0.05 <= max(dx, dy) <= 2.5:
         return dst
-    im = Image.fromarray((dst * 255.0).round().clip(0, 255).astype("u1"))
+    pad = np.pad(dst, ((3, 3), (3, 3), (0, 0)), mode="edge")
+    im = Image.fromarray((pad * 255.0).round().astype("u1"))
     return (
-        np.asarray(im.transform((w, h), _AFF, (sx, 0, tx, 0, sy, ty), _BIL), "f4") / 255
+        np.asarray(
+            im.transform((w, h), _AFF, (sx, 0, tx + 3, 0, sy, ty + 3), _BIL), "f4"
+        )
+        / 255
     )
 
 
@@ -143,9 +150,28 @@ def _group_boxes(grow: Any, seed: Any) -> tuple[int, list[PixelBox]]:
     return kept, boxes
 
 
+def _coherent_change(delta: Any) -> Any:
+    """Average signed residuals over 16px tiles, wider for subsampled chroma."""
+    h, w = delta.shape[:2]
+
+    def blocks(values: Any, step: int) -> Any:
+        rows = np.add.reduceat(values, np.arange(0, len(values), step), axis=0)
+        return (
+            np.add.reduceat(rows, np.arange(0, values.shape[1], step), axis=1) / step**2
+        )
+
+    def expand(mask: Any, step: int) -> Any:
+        return mask.repeat(step, 0).repeat(step, 1)[:h, :w]
+
+    # Limit the contribution of sharp edges that fall between pixel centres.
+    means = blocks(np.clip(delta, -24 / 255, 24 / 255), 16)
+    luma = np.abs(means[..., 0]) > 8.5 / 255
+    chroma = np.abs(blocks(means[..., 1:], 3)).max(-1) > 13 / 255
+    return expand(luma, 16) | expand(chroma, 48)
+
+
 def _changed_regions(src: Any, dst: Any) -> tuple[int, list[PixelBox]]:
     """Count changed pixels and locate them on the overlap grid."""
-    h, w, _ = src.shape
     yca, ycb = src @ _YCBCR_T, dst @ _YCBCR_T
     y3a, y3b = _win3(yca[..., 0], None), _win3(ycb[..., 0], None)
     dy3 = _sym_box_dist(y3a, y3b, 1)
@@ -153,14 +179,17 @@ def _changed_regions(src: Any, dst: Any) -> tuple[int, list[PixelBox]]:
     # Radius-2 chroma window absorbs 4:2:0 subsampling bleed on sharp edges.
     c5a = _win3(_win3(yca[..., 1:], None), None)
     c5b = _win3(_win3(ycb[..., 1:], None), None)
-    dc5, m = _sym_box_dist(c5a, c5b, 2), (4 if min(h, w) > 16 else 1)
-    for arr in (dy3, dy5, dc5):
-        arr[:m, :] = arr[-m:, :] = arr[:, :m] = arr[:, -m:] = 0.0
-    seed = (dy3 > 0.18) | (dy5 > 0.115) | (dc5 > 0.135)
-    if not np.any(seed):
-        return 0, []
-    grow = (dy3 > 0.11) | (dy5 > 0.07) | (dc5 > 0.085)
-    return _group_boxes(grow, seed)
+    dc5 = _sym_box_dist(c5a, c5b, 2)
+    # Isolated chroma spikes are common in strongly compressed JPEG.
+    seed = (dy3 > 0.18) | (dy5 > 0.115) | (_win3(dc5, np.minimum) > 0.135)
+    # Keep precise boxes when possible. A weak, coherent edit needs a wider view.
+    if np.any(seed):
+        grow = (dy3 > 0.11) | (dy5 > 0.07) | (dc5 > 0.085)
+        count, boxes = _group_boxes(grow, seed)
+        if count:
+            return count, boxes
+    coarse = _coherent_change(yca - ycb)
+    return _group_boxes(coarse, coarse) if np.any(coarse) else (0, [])
 
 
 def _structure_retained(ov_a: Any, ov_b: Any, changed: bool) -> float | None:
@@ -245,7 +274,20 @@ def _measure_ordered(
     box_b: _BoxF = (bx0, by0, bx1, by1)
     # Avoid interpolating across clipped highlights for subpixel alignment drift.
     drift = max(abs(tx), abs(ty), abs(aw * sx + tx - wb), abs(ah * sy + ty - hb))
-    if src_a.size == b_img.size and drift < 1:
+    scale_drift = max(abs(sx - 1) * aw, abs(sy - 1) * ah)
+    snap = drift < 0.5 or (scale_drift >= 0.5 and drift < 1)
+    if (
+        src_a.size == b_img.size
+        and scale_drift >= 0.5
+        and 1 <= drift <= _al.ALIGNMENT_TOLERANCE_PX * max(wb, hb) / 640
+    ):
+        # A local edit can pull the estimated scale a fraction off the pixel grid.
+        def sample(im: Image.Image) -> Any:
+            thumb = im.resize((64, 64), Image.Resampling.NEAREST).convert("RGB")
+            return np.asarray(thumb, "f4") / 255
+
+        snap = _tone.agrees_without_mapping(sample(src_a) - sample(b_img))
+    if src_a.size == b_img.size and snap:
         box_a = box_b = (0.0, 0.0, float(wb), float(hb))
     ow_r = min(box_a[2] - box_a[0], box_b[2] - box_b[0])
     oh_r = min(box_a[3] - box_a[1], box_b[3] - box_b[1])
@@ -298,6 +340,9 @@ def measure_picture_pair(
     """Align and measure two decoded, orientation-normalized pictures.
 
     Changed area excludes plain borders. Boxes are in the second picture.
+    The long side is capped at 1,024 samples. Details only a few samples wide
+    (such as one changed digit in a full-page scan) may disappear. Local blur
+    and mosaics that preserve average colour can also go undetected.
     The fit error is the median per-sample RGB root mean square on a unit scale.
 
     Args:

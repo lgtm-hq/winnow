@@ -36,13 +36,13 @@ def apply_tone_map(rgb: Any, curves: Any, matrix: Any) -> Any:
     return np.clip(out @ matrix.T.astype(np.float32), 0.0, 1.0)
 
 
-def _fit_irls(bases: list[Any], y: Any, ident: Any, init_m: Any) -> Any:
+def _fit_irls(bases: list[Any], y: Any, ident: Any) -> tuple[Any, Any, float, float]:
     """Run Huber-then-Tukey IRLS with block-coordinate monotone curves and 3x3 mat."""
     n, k = len(y), len(ident)
     d1 = np.diff(np.eye(k), 1, axis=0)
     # Penalizing slope deviation from 1 keeps unobserved ends (e.g. black ink) linear.
     prior = 1e-4 * (d1.T @ d1) + 1e-6 * np.eye(k)
-    curves, mat = np.tile(ident, (3, 1)), init_m.copy()
+    curves, mat = np.tile(ident, (3, 1)), np.eye(3)
     u = np.column_stack([bases[c] @ curves[c] for c in range(3)])
     w = np.ones(n, dtype=np.float64)
     for step in range(5):
@@ -70,7 +70,7 @@ def _fit_irls(bases: list[Any], y: Any, ident: Any, init_m: Any) -> Any:
 
 
 def _fit_way(src: Any, dst: Any, k: int) -> tuple[Any, Any, float, float]:
-    """Fit ``src -> dst`` from channel-wise and linear starts, keeping the better."""
+    """Compare the robust fit to a straight colour mix on unclipped levels."""
     x, y, rows, bases = src.astype("f8"), dst.astype("f8"), np.arange(len(src)), []
     for c in range(3):
         sc = np.clip(x[:, c], 0.0, 1.0) * (k - 1)
@@ -79,13 +79,20 @@ def _fit_way(src: Any, dst: Any, k: int) -> tuple[Any, Any, float, float]:
         b[rows, idx], b[rows, idx + 1] = 1.0 - (sc - idx), sc - idx
         bases.append(b)
     ident = np.linspace(0.0, 1.0, k, dtype=np.float64)
-    best: tuple[Any, Any, float, float] = _fit_irls(bases, y, ident, np.eye(3))
-    if best[2] < 0.015:
+    best = _fit_irls(bases, y, ident)
+    if best[3] < 0.005:
         return best
-    eye = (1e-4 * len(y)) * np.eye(3)
-    m0 = np.linalg.solve(x.T @ x + eye, x.T @ y + eye).T
-    alt: tuple[Any, Any, float, float] = _fit_irls(bases, y, ident, m0)
-    return alt if alt[2:] < best[2:] else best
+    # Fit a linear colour mix without pulling clipped highlights back down.
+    mixing = []
+    for channel in y.T:
+        keep = (channel > 0) & (channel < 1)
+        mixing.append(np.linalg.lstsq(x[keep], channel[keep], rcond=None)[0])
+    mat = np.array(mixing)
+    err = np.mean((np.clip(x @ mat.T, 0, 1) - y) ** 2, axis=1)
+    rms = float(np.sqrt(err.mean()))
+    if rms < best[3] and np.median(err) <= best[2] ** 2 and np.abs(mat).max() <= 3:
+        return np.tile(ident, (3, 1)), mat, float(np.median(np.sqrt(err))), rms
+    return best
 
 
 def _best_dir(sa: Any, sb: Any, k: int) -> tuple[_Side, Any, Any, float, float]:
@@ -98,6 +105,11 @@ def _best_dir(sa: Any, sb: Any, k: int) -> tuple[_Side, Any, Any, float, float]:
     return ("a", *fa) if fa[3] <= fb[3] else ("b", *fb)
 
 
+def agrees_without_mapping(delta: Any) -> bool:
+    """Preserve local colours if a substantial part already agrees to one level."""
+    return float(np.mean(np.abs(delta).max(-1) <= 1.5 / 255)) > 0.4
+
+
 def fit_tone_map(
     ov_a: Any, ov_b: Any, *, points: int = DEFAULT_TONE_CURVE_POINTS
 ) -> tuple[ToneMap, Any, Any]:
@@ -106,12 +118,20 @@ def fit_tone_map(
     ia, ib = ov_a[sl, sl], ov_b[sl, sl]
     st = max(1, int(math.sqrt((ia.shape[0] * ia.shape[1]) / _SAMPLE_BUDGET)))
     sa, sb = ia[::st, ::st].reshape(-1, 3), ib[::st, ::st].reshape(-1, 3)
-    src, curves, mat, med, rms = _best_dir(sa, sb, 2)
-    # Keep linear curves unless extra knots genuinely beat compression ringing.
-    if points > 2 and (med > 0.004 or rms > 0.025):
-        alt = _best_dir(sa, sb, points)
-        if med - alt[3] > 0.004 or rms - alt[4] > 0.025:
-            src, curves, mat, med, rms = alt
+    # Colours seen only in a local edit give no evidence for a global map.
+    delta = sa - sb
+    if agrees_without_mapping(delta):
+        curves = np.tile(np.linspace(0, 1, points), (3, 1))
+        med = float(np.median(np.sqrt(np.mean(delta**2, axis=1))))
+        src: _Side = "a"
+        mat = np.eye(3)
+    else:
+        src, curves, mat, med, rms = _best_dir(sa, sb, 2)
+        # A tiny median error on sparse ink cannot justify a more flexible map.
+        if points > 2 and rms > 0.002 and med > 0.001:
+            alt = _best_dir(sa, sb, points)
+            if rms - alt[4] > 0.002:
+                src, curves, mat, med, rms = alt
     if curves.shape[1] < points:
         curves = np.linspace(curves[:, 0], curves[:, 1], points, axis=1)
     tm = ToneMap(source=src, curves=curves.tolist(), matrix=mat.tolist(), fit_error=med)
