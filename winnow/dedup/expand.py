@@ -224,12 +224,13 @@ def _confirmed(
     """Tell whether other files of both groups did not finish either."""
     if again is None or not _unfinished(again):
         return False
+    usable = {i for i, row in good.items() if not row.read_failure}
     for group in groups:
         ids = _ids(group)
         (used,) = {measured.a, measured.b}.intersection(ids)
         other = {again.a, again.b}.intersection(ids)
-        spare = any(i in good for i in ids if i != used)
-        if len(other) != 1 or (spare and used in other):
+        spare = usable.intersection(ids) - {used}
+        if len(other) != 1 or (spare and not other <= spare):
             return False
     return True
 
@@ -247,7 +248,8 @@ def between(
     A comparison that did not finish can be the fault of one file on the disk, so
     it says nothing about the copies. Compare once more with another member of
     each group that has one. When that finishes, expand it instead. When it does
-    not, pass it as ``again``, and the result counts for all.
+    not, pass it as ``again``, and the result counts for all. Two files that fail
+    for reasons of their own, one in each group, can still speak for the rest.
 
     Raises:
         ValueError: If the pair does not join the two groups, or its result says

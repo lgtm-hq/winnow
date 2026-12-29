@@ -222,6 +222,13 @@ def test_unfit_results_and_files(tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="no reusable"):
             between(unfit, pair.a, side, good, again=again)
     assert_that(between(unfit, pair.a, side, good, again=second)).is_length(3)
+    # The other file must be a good one, as long as there is any.
+    for gone in ({}, {rest[0]: good[rest[0]].model_copy(update={"read_failure": "x"})}):
+        fewer = {i: f for i, f in good.items() if i != rest[0]} | gone
+        with pytest.raises(ValueError, match="no reusable"):
+            between(unfit, pair.a, side, fewer, again=second)
+    dropped = {i: failed.model_copy(update={"id": i}) for i in rest}
+    assert_that(between(unfit, pair.a, side, good | dropped, again=unfit)).is_length(1)
     # A group without another good file cannot be asked again with one.
     alone = {i: f for i, f in good.items() if i not in rest}
     assert_that(between(unfit, pair.a, side, alone, again=unfit)).is_length(1)
