@@ -8,6 +8,7 @@ prompt are removed.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 
 import click
@@ -34,6 +35,27 @@ def _directories(count: int) -> str:
         The singular or plural noun.
     """
     return "directory" if count == 1 else "directories"
+
+
+def _report_skips(ctx: click.Context, skips: Sequence[tuple[Path, str]]) -> bool:
+    """Print harmless skips on stdout and failures on stderr.
+
+    Args:
+        ctx: Active Click context carrying shared options.
+        skips: Directories left alone, each with its reason.
+
+    Returns:
+        Whether any skip was a failure.
+    """
+    console = console_from_context(ctx)
+    errors = console_from_context(ctx, stderr=True)
+    console.print(f"Skipped {len(skips)} {_directories(len(skips))}.")
+    failed = False
+    for path, reason in skips:
+        benign = reason in BENIGN_SKIP_REASONS
+        (console if benign else errors).print(f"Skipped: {path} ({reason})")
+        failed |= not benign
+    return failed
 
 
 @click.command()
@@ -73,12 +95,19 @@ def clean(
     A confirmed directory that vanished or gained content is reported as
     skipped and the command still succeeds. Any other skip, such as a
     permission error, a path component swapped for a symlink, or DIRECTORY
-    itself no longer being the directory that was scanned, is reported the
-    same way and exits with ``ExitCode.FAILURE``.
+    itself no longer being the directory that was scanned, is reported on
+    stderr and exits with ``ExitCode.FAILURE``. Counts stay on stdout.
     """
     console = console_from_context(ctx)
     scan = scan_empty_directories(directory, exclude_patterns=exclude_patterns)
     candidates = scan.candidates
+
+    if scan.root_identity is None:
+        # Without it nobody could tell later that this is still the same folder.
+        console_from_context(ctx, stderr=True).print(
+            f"{directory} cannot be identified on this drive. Nothing was removed.",
+        )
+        ctx.exit(ExitCode.FAILURE)
 
     if scan.unreadable:
         unreadable = len(scan.unreadable)
@@ -113,10 +142,5 @@ def clean(
     )
     removed = len(result.removed)
     console.print(f"Removed {removed} empty {_directories(removed)}.")
-    if result.skipped:
-        skipped = len(result.skipped)
-        console.print(f"Skipped {skipped} {_directories(skipped)}.")
-        for path, reason in result.skipped:
-            console.print(f"Skipped: {path} ({reason})")
-    if any(reason not in BENIGN_SKIP_REASONS for _, reason in result.skipped):
+    if result.skipped and _report_skips(ctx, result.skipped):
         ctx.exit(ExitCode.FAILURE)
