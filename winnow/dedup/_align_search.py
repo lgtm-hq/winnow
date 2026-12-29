@@ -33,7 +33,7 @@ def opaque_8bit(image: Image.Image) -> Image.Image:
     """
     if image.mode == "I" or image.mode.startswith("I;16"):
         deep = np.asarray(image)
-        shift = 8 if image.mode != "I" or int(deep.max()) > 255 else 0
+        shift = max(0, int(deep.max()).bit_length() - 8)
         return Image.fromarray(np.clip(deep >> shift, 0, 255).astype(np.uint8))
     if not image.has_transparency_data:
         return image
@@ -320,6 +320,12 @@ def find_transform(
     l2 = (_resize_luma(works[0], 320), _resize_luma(works[1], 320))
     levels = ((*l1, 12, 2, 0.28), (*l2, 12, 1, 0.30), (*hi_luma, 6, 1, 0.0))
     for la_lvl, lb_lvl, iters, keep, min_sc in levels:
+        # A stamp can dominate the coarse page while repeated rows match upside
+        # down. Recheck the upright grid once the individual letters are visible.
+        if min_sc == 0 and sa == sb and pool[0][1] != 1:
+            score = min(overlap_ncc(la_lvl, lb_lvl))
+            if score > pool[0][0]:
+                pool = [(score, 1, 1.0, 1.0, 0.0, 0.0)]
         hb, wb = lb_lvl.shape
         fb_x, fb_y = wb / sb[0], hb / sb[1]
         next_pool: list[_Cand] = []

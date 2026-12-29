@@ -101,6 +101,7 @@ def measured(**overrides: Any) -> PictureMeasurements:
         "coverage_b": BOUNDS["min_coverage"],
         "tone_map": TONE_MAP,
         "changed_area": BOUNDS["max_changed_area"],
+        "changed_area_unmapped": BOUNDS["max_changed_area"],
         "structure_retained": BOUNDS["min_structure"],
         "axis_scale_ratio": BOUNDS["max_axis_stretch"],
     }

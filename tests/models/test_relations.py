@@ -530,6 +530,7 @@ def test_outcome_refuses_a_contradiction(
         pytest.param({"axis_scale_ratio": 0.99}, id="ratio-below-one"),
         pytest.param({"axis_scale_ratio": float("inf")}, id="infinite-ratio"),
         pytest.param({"changed_area": float("nan")}, id="nan-area"),
+        pytest.param({"changed_area_unmapped": None}, id="no-unmapped-area"),
         pytest.param({"changed_boxes": ((10, 10, 10, 20),)}, id="empty-box"),
         pytest.param({"changed_boxes": ((20, 10, 10, 20),)}, id="inverted-box"),
         pytest.param(
