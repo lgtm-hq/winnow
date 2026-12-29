@@ -7,17 +7,13 @@ from pathlib import Path
 import click
 
 from winnow.cli.standards import config_path_option, yes_option
-from winnow.config import (
-    cwd_config_path,
-    generate_default_config,
-    set_config_value,
-)
-from winnow.models.enums import HashAlgorithm, SortOrder
+from winnow.config import cwd_config_path
+from winnow.config._writer import write_init_config
+from winnow.models.enums import HashAlgorithm
 
 __all__ = ["init"]
 
 _HASH_CHOICES = tuple(algorithm.value for algorithm in HashAlgorithm)
-_SORT_CHOICES = tuple(order.value for order in SortOrder)
 
 
 @click.command(name="init")
@@ -46,43 +42,10 @@ def init(
             abort=True,
         )
 
-    source_dir = click.prompt(
-        "Media source directory (leave blank to skip)",
-        default="",
-        show_default=False,
-    ).strip()
     hash_algorithm = click.prompt(
         "Hash algorithm",
         type=click.Choice(_HASH_CHOICES),
         default=HashAlgorithm.SHA256.value,
     )
-    sort_order = click.prompt(
-        "Sort order",
-        type=click.Choice(_SORT_CHOICES),
-        default=SortOrder.BY_QUALITY.value,
-    )
-    workers = click.prompt(
-        "Worker threads",
-        type=click.IntRange(min=1),
-        default=1,
-    )
-    dry_run = click.confirm(
-        "Enable dry-run mode? Commands will only preview changes until you "
-        "set dry_run = false",
-        default=True,
-    )
-
-    overrides: dict[str, object] = {
-        "hash_algorithm": hash_algorithm,
-        "sort_order": sort_order,
-        "workers": workers,
-        "dry_run": dry_run,
-    }
-    if source_dir:
-        overrides["source_dirs"] = [source_dir]
-
-    generate_default_config(config_path=target, overwrite=True)
-    for key, value in overrides.items():
-        set_config_value(key=key, value=value, config_path=target)
-
+    write_init_config(config_path=target, hash_algorithm=hash_algorithm)
     click.echo(f"Created configuration at {target}")

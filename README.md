@@ -17,10 +17,9 @@ best copies. Local-first, offline-capable, and designed as a greenfield rewrite 
 
 ## Status
 
-**Pre-alpha.** The published CLI is a skeleton: `winnow`, `winnow --help`, and
-`winnow --version` are the only user-facing commands today. Domain models, exception
-types, and CI are in place; scanning, deduplication, and organization workflows are
-tracked in [open issues](https://github.com/lgtm-hq/winnow/issues) (see
+**Pre-alpha.** The CLI includes guided configuration with `winnow init`. Scanning,
+deduplication, and organization workflows are tracked in
+[open issues](https://github.com/lgtm-hq/winnow/issues) (see
 [#2](https://github.com/lgtm-hq/winnow/issues/2) for the parent epic).
 
 ## Install
@@ -66,14 +65,15 @@ tags. Platforms: `linux/amd64` and `linux/arm64`.
 
 ## Usage
 
-Only the commands below work in the current release. There are no media-processing
-subcommands yet.
-
 ```bash
 uv run winnow              # prints version and points to --help
 uv run winnow --help       # show available options
 uv run winnow --version    # print package version
+uv run winnow init         # choose a hash algorithm
 ```
+
+`winnow init` saves your hash choice (default `sha256`) in `.winnow-config.yaml` in the
+current directory. It asks before replacing an existing file.
 
 Example output:
 
@@ -103,7 +103,7 @@ uv run winnow organize --dry-run
 
 ### Available now
 
-- **Skeleton CLI** — Click entry point with `--help` and `--version`
+- **CLI** — Click entry point with `--help`, `--version`, and `init`
 - **Domain models** — Pydantic v2 models for media files, duplicates, pipeline steps,
   and configuration ([`winnow/models/`](winnow/models/))
 - **Exception hierarchy** — structured errors with context

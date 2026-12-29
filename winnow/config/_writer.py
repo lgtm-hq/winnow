@@ -87,6 +87,27 @@ def generate_default_config(
     return target_path
 
 
+def write_init_config(*, config_path: Path, hash_algorithm: str) -> None:
+    """Validate the guided answer with any companion file before replacing the config.
+
+    Args:
+        config_path: Destination selected and confirmed by ``init``.
+        hash_algorithm: Hash choice from the prompt.
+
+    Raises:
+        ConfigError: If the configuration cannot be loaded or written.
+    """
+    writable_format(config_path)
+    answers = {"hash_algorithm": hash_algorithm}
+    text = render_config_yaml(answers)
+    try:
+        document = parse_document(text, config_path)
+    except _CONFIG_LOAD_ERRORS as exc:
+        raise _load_error(config_path, exc) from exc
+    _validate_new_text(document, target_path=config_path, updates=answers)
+    _write_text(text, config_path=config_path)
+
+
 def set_config_value(
     key: str,
     value: object,
