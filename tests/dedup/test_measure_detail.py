@@ -86,7 +86,7 @@ def test_detail_at_tile_corner_counts_once() -> None:
     mapping = [np.tile(np.linspace(0, 1, 17), (3, 1)), np.eye(3), np.zeros(3)]
     count, raw, boxes = measure._detail_changes(a, b, box, box, a.size, mapping)
     expected, _ = measure._strokes(
-        np.asarray(a.convert("L")), np.asarray(b.convert("L")), (0, 0, *a.size)
+        np.asarray(a.convert("L")), np.asarray(b.convert("L")), (0, 0, 1100, 1100)
     )
     assert_that(expected).is_greater_than(0)
     assert_that((count, raw)).is_equal_to((expected, expected))
@@ -216,3 +216,105 @@ def test_noise_around_thin_strokes_is_not_a_new_digit() -> None:
             (0.0, 0.0)
         )
         assert_that(result.changed_boxes).is_empty()
+
+
+@pytest.mark.parametrize("rows", [1, 4, 12, 40, 48])
+def test_changed_rows_do_not_mask_each_other(rows: int) -> None:
+    """Changing amounts on as many as all 48 rows still locates every edit."""
+    a, b = Image.new("RGB", (800, 1000), "white"), Image.new(
+        "RGB", (800, 1000), "white"
+    )
+    font = ImageFont.load_default(12)
+    for page, digit in ((a, 2), (b, 3)):
+        draw = ImageDraw.Draw(page)
+        for i in range(48):
+            y = 20 + i * 20
+            draw.text(
+                (60, y), f"Item {i:02d} widget part {i*7919%997:03d}", "black", font
+            )
+            draw.text((420, y), f"1{digit if i < rows else 2}.50", "black", font)
+    result = measure_picture_pair(a, b)
+    assert_that(result.changed_area).is_greater_than(0)
+    assert_that(result.changed_area_unmapped).is_greater_than(0)
+    for i in range(rows):
+        y = 20 + i * 20
+        assert_that(any(y <= box[1] < y + 14 for box in result.changed_boxes)).is_true()
+
+
+def test_serif_digit_with_a_different_advance() -> None:
+    """A proportional digit can shift the rest of the amount by one pixel."""
+    a = _small_page(800, 1000, 0)
+    b = a.copy()
+    # Pillow bundles Courier Bold, a slab serif. Offset the suffix explicitly
+    # to simulate the different widths of proportional zero and six.
+    for page, digit, advance in ((a, "0", 0), (b, "6", 1)):
+        line = Image.new("RGB", (56, 12), "white")
+        draw = ImageDraw.Draw(line)
+        font = ImageFont.load_default_imagefont()
+        draw.text((0, 0), "1" + digit, "black", font)
+        draw.text((12 + advance, 0), "00.00", "black", font)
+        page.paste(line.resize((112, 24)), (300, 900))
+    result = measure_picture_pair(a, b)
+    assert_that(result.changed_area).is_greater_than(0)
+    assert_that(result.changed_area_unmapped).is_greater_than(0)
+
+
+@pytest.mark.parametrize("blur", [0.0, 0.5])
+def test_specked_crop_preserves_details(blur: float) -> None:
+    """A small scale error must not turn specks into new marks near a crop edge."""
+    a = _invoice(2, 42)
+    draw, rng = ImageDraw.Draw(a), np.random.default_rng(1)
+    for _ in range(80):
+        x, y = int(rng.integers(a.width)), int(rng.integers(a.height))
+        k = int(rng.integers(0, 3))
+        draw.ellipse((x, y, x + k, y + k), fill="#333")
+    if blur:
+        a = a.filter(ImageFilter.GaussianBlur(blur))
+    b = _jpeg(a.crop((7, 5, a.width - 9, a.height - 11)), 85)
+    for first, second in ((a, b), (b, a)):
+        result = measure_picture_pair(first, second)
+        assert_that((result.changed_area, result.changed_area_unmapped)).is_equal_to(
+            (0.0, 0.0)
+        )
+        assert_that(result.changed_boxes).is_empty()
+
+
+def test_isolated_stroke_contrast_boundary() -> None:
+    """A short stroke needs more than 70 levels against a clean background."""
+    a = np.full((32, 32), 255, dtype="u1")
+    for contrast in (70, 71):
+        b = a.copy()
+        b[14:18, 14:18] -= contrast
+        count, _ = measure._strokes(a, b, (0, 0, 32, 32), finer=False)
+        assert_that(count).is_equal_to(0 if contrast == 70 else 16)
+
+
+def test_luma_seed_boundary() -> None:
+    """A thin stripe straddles the 0.18 seed after the 3x3 binomial blur."""
+    a = np.full((32, 32, 3), 160, dtype="f4")
+    # The opposite shoulders keep the 5x5 response below its own seed.
+    for shoulder in (47, 46):
+        b = a.copy()
+        b[15:18] += shoulder
+        b[16] -= shoulder + 138
+        count, _ = measure._changed_regions(a / 255, b / 255)
+        assert_that(count > 0).is_equal_to(shoulder == 46)
+
+
+@pytest.mark.parametrize("shift", [1, 2])
+def test_local_speck_registration(shift: int) -> None:
+    """A speck can drift a pixel or two even after aligning the nearby text."""
+    a = _small_page(1600, 2000, 0)
+    b = a.copy()
+    for page, offset in ((a, 0), (b, shift)):
+        page.paste("#333", (400 + offset, 215, 403 + offset, 218))
+    # Exercise the fine grid directly too. On a smaller page a two-pixel
+    # displacement can already trigger the first pass.
+    patches = [np.asarray(p.crop((320, 160, 480, 320)).convert("L")) for p in (a, b)]
+    assert_that(measure._strokes(patches[0], patches[1], (0, 0, 160, 160))).is_equal_to(
+        (0, [])
+    )
+    result = measure_picture_pair(a, b)
+    assert_that((result.changed_area, result.changed_area_unmapped)).is_equal_to(
+        (0.0, 0.0)
+    )

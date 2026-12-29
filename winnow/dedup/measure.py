@@ -126,8 +126,27 @@ def _trim_plain_border(src: Any, dst: Any) -> tuple[int, int, int, int]:
     return y0, y1, *trim(src[y0:y1], dst[y0:y1], 0)
 
 
+def _shifted_patch(a: Any, b: Any, box: PixelBox) -> bool:
+    """Check whether one rigid shift explains an entire small mark and its rim."""
+    x, y, right, bottom = box
+    h, w = a.shape
+    if max(right - x, bottom - y) > _HALO or min(x, y, w - right, h - bottom) < 4:
+        return False
+    # Keep two pixels around the mark in the reference so a shift cannot
+    # simply push new ink out of view. Match the shape, not individual pixels.
+    patch = a[y - 2 : bottom + 2, x - 2 : right + 2].astype("i2")
+    nearby = b[y - 4 : bottom + 4, x - 4 : right + 4]
+    windows = np.lib.stride_tricks.sliding_window_view(nearby, patch.shape)
+    return bool(np.any(np.abs(windows - patch).max(axis=(-2, -1)) < _ISOLATED_PEAK / 2))
+
+
 def _group_boxes(
-    grow: Any, seed: Any, *, core: PixelBox | None = None, support: int = 10
+    grow: Any,
+    seed: Any,
+    *,
+    core: PixelBox | None = None,
+    support: int = 10,
+    luma: tuple[Any, Any] | None = None,
 ) -> tuple[int, list[PixelBox]]:
     """Group 8-connected 4x4 blocks and keep components with enough support."""
     h, w = grow.shape
@@ -166,9 +185,12 @@ def _group_boxes(
             bx0, by0 = x0 * 4, y0 * 4
             bx1, by1 = min(w, (x1 + 1) * 4), min(h, (y1 + 1) * 4)
             ry, rx = np.nonzero(grow[by0:by1, bx0:bx1])
-            kept += reported
             lx, ty = bx0 + int(rx.min()), by0 + int(ry.min())
-            boxes.append((lx, ty, bx0 + int(rx.max()) + 1, by0 + int(ry.max()) + 1))
+            box = (lx, ty, bx0 + int(rx.max()) + 1, by0 + int(ry.max()) + 1)
+            if luma is not None and _shifted_patch(*luma, box):
+                continue
+            kept += reported
+            boxes.append(box)
     return kept, boxes
 
 
@@ -300,35 +322,40 @@ def _strokes(
     peak = int(delta.max())
     if peak <= _ISOLATED_PEAK:
         return 0, []
-    # Estimate the noise outside two 8x8 blocks' worth of strong residuals.
-    # The third strong pixel of a 12-20px digit reached at least 78 levels
-    # and eight times that noise. Residual shifts on copies reached 3.5 times.
-    rank = min(128, delta.size)
-    noise = int(np.partition(delta.ravel(), -rank)[-rank])
-    limit = max(_ISOLATED_PEAK, 4 * noise)
+    ya, yb = (_win3(z.astype("f4"), None) for z in (a, b))
+    # Measure compression on shared edges. A few new strokes must not
+    # estimate their own noise, even if they occupy hundreds of pixels.
+    # Ignore weak gradients from resampling a smooth background.
+    edges = np.minimum(np.abs(a - ya), np.abs(b - yb)) > 8
+    residual = delta[edges]
+    rank = 2 * residual.size // 3
+    noise = int(np.partition(residual, rank)[rank]) if residual.size else 0
+    # The upper third can contain edited strokes. The displaced receipt
+    # reached 145 levels with edge noise 11. The cap sits between the
+    # screenshot boundary (203) and the weakest clean 24px stroke (231).
+    limit = max(_ISOLATED_PEAK, min(208, 16 * noise))
     # The first pass already tested broad strokes on an uncapped grid.
     broad = finer and peak > _DETAIL_PEAK
-    if not broad and peak <= limit:
-        return 0, []
-    ya, yb = (_win3(z.astype("f4") / 255, None) for z in (a, b))
     if broad:
-        dist = _sym_box_dist(ya, yb, 1)
+        dist = _sym_box_dist(ya, yb, 1) / 255
         seed = (dist > _LUMA_SEED) & (delta > _DETAIL_PEAK)
         if np.any(seed):
-            wide = _sym_box_dist(_win3(ya, None), _win3(yb, None), 1)
-            count, boxes = _group_boxes(_luma_support(dist, wide), seed, core=core)
+            wide = _sym_box_dist(_win3(ya, None), _win3(yb, None), 1) / 255
+            count, boxes = _group_boxes(
+                _luma_support(dist, wide), seed, core=core, luma=(a, b)
+            )
             if count:
                 return count, boxes
     if peak <= limit:
         return 0, []
     # One pixel of neighbourhood tolerance can hide the entire stroke.
     # Require the same sign and half the contrast when either side is blurred.
-    da, db = a - yb * 255, ya * 255 - b
+    da, db = a - yb, ya - b
     contrast = np.maximum(np.minimum(da, db), np.minimum(-da, -db))
     seed = (delta > limit) & (contrast > limit / 2)
     if not np.any(seed):
         return 0, []
-    return _group_boxes(delta > limit / 2, seed, core=core, support=3)
+    return _group_boxes(delta > limit / 2, seed, core=core, support=3, luma=(a, b))
 
 
 def _detail_changes(
@@ -471,6 +498,45 @@ def _overlap_boxes(
     return box_a, box_b
 
 
+def _integer_overlap(
+    a: Image.Image, b: Image.Image, box_a: _BoxF, box_b: _BoxF
+) -> tuple[_BoxF, _BoxF]:
+    """Check for a pure crop before resampling the high-resolution tiles."""
+    if box_a == box_b:
+        return box_a, box_b
+    x, y, r, d = box_a
+    u, v, s, t = box_b
+    tol = _al.ALIGNMENT_TOLERANCE_PX * max(r - x, d - y) / 640
+    if max(abs(r - x - (s - u)), abs(d - y - (t - v))) > tol:
+        return box_a, box_b
+
+    def sample(im: Image.Image, box: _BoxF) -> Any:
+        thumb = im.resize((128, 128), Image.Resampling.NEAREST, box=box)
+        return np.asarray(thumb.convert("L"), "i2")
+
+    # Test every integer between the offsets at the two ends of each axis,
+    # allowing one extra pixel for translation error. Bound work on panoramas.
+    def shifts(lo: float, hi: float) -> range:
+        mid = round((lo + hi) / 2)
+        start = max(mid - 8, math.floor(min(lo, hi)) - 1)
+        end = min(mid + 8, math.ceil(max(lo, hi)) + 1)
+        return range(start, end + 1)
+
+    best = np.abs(sample(a, box_a) - sample(b, box_b)).sum()
+    for dx in shifts(u - x, s - r):
+        for dy in shifts(v - y, t - d):
+            left, top = max(0, -dx), max(0, -dy)
+            right, bottom = min(a.width, b.width - dx), min(a.height, b.height - dy)
+            if right <= left or bottom <= top:
+                continue
+            ca = (left, top, right, bottom)
+            cb = (left + dx, top + dy, right + dx, bottom + dy)
+            error = np.abs(sample(a, ca) - sample(b, cb)).sum()
+            if error < best:
+                best, box_a, box_b = error, ca, cb
+    return box_a, box_b
+
+
 def _measure_ordered(
     a_img: Image.Image, b_img: Image.Image, *, points: int, swapped: bool
 ) -> PictureMeasurements:
@@ -503,6 +569,7 @@ def _measure_ordered(
     grid = sz
     # Either nonzero area already records a change. Do not mix resolutions.
     if not (count or unmapped):
+        box_a, box_b = _integer_overlap(src_a, b_img, box_a, box_b)
         grid = (
             min(round(b[2]) - round(b[0]) for b in (box_a, box_b)),
             min(round(b[3]) - round(b[1]) for b in (box_a, box_b)),
@@ -557,6 +624,8 @@ def measure_picture_pair(
     all digit pairs registered from a nominal 12 px in the default font
     (black, grey or blue on white), both clean and at matching JPEG quality
     down to 50. Differently compressed pairs can need larger type.
+    A point becoming a comma at 12 px may be missed. Halving and restoring
+    text or shifting halftone by half a pixel can register as changes.
     Boxes can split at tile boundaries. Fine changes of hue alone, low-contrast
     marks, local blur and mosaics that preserve average colour may go unseen.
     Greyscale conversion can register as an edit if only one logo had colour.
