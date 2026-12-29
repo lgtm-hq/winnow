@@ -39,6 +39,7 @@ from winnow.fs._copy import (
     reject_recursive_directory_copy,
     stage_destination_for_replace,
 )
+from winnow.fs._guard import BackupConflict, replace_backed
 from winnow.fs._ledger import RecoveryLedger
 from winnow.fs._operation import (
     AppliedOperation,
@@ -193,6 +194,8 @@ def apply_move(
             source=source,
             destination=destination,
             staging=staging,
+            ledger=ledger,
+            undo=undo,
             exclusive=target_vacant,
         )
     except (OSError, shutil.Error) as error:
@@ -579,6 +582,8 @@ def _execute_replace(
     source: Path,
     destination: Path,
     staging: _MoveStaging,
+    ledger: RecoveryLedger,
+    undo: UndoEvidence | None,
     exclusive: bool = False,
 ) -> None:
     """Publish staged content at the destination and retire an EXDEV source.
@@ -587,6 +592,8 @@ def _execute_replace(
         source: Source path of the move.
         destination: Destination path to create or replace.
         staging: Staging state accumulated while applying the move.
+        ledger: Entries set aside by earlier steps.
+        undo: Evidence recorded from the backup.
         exclusive: Whether to refuse an occupied destination atomically.
     """
     if staging.destination_replaced:
@@ -594,7 +601,18 @@ def _execute_replace(
     if staging.temp_path is None:
         raise OSError(errno.EINVAL, "missing move staging path")
     staging.moved = record_entry(staging.temp_path, folder=staging.destination_folder)
-    if exclusive:
+    if staging.backups:
+        staging.destination_tombstone = replace_backed(
+            destination,
+            staged=staging.temp_path,
+            record=staging.moved,
+            original=source if staging.source_copied else None,
+            backup=staging.backups[0],
+            undo=undo,
+            ledger=ledger,
+        )
+        staging.temp_path = None
+    elif exclusive:
         _exclusive_rename.rename_exclusive(staging.temp_path, destination)
     else:
         staging.temp_path.replace(destination)
@@ -647,6 +665,8 @@ def _move_failure(
         staging=staging,
         report=report,
     )
+    if isinstance(error, BackupConflict):
+        report.add(str(error), *error.paths)
     if not report.problems:
         for backup in staging.backups:
             discard_duplicate(backup, of=destination, report=report)
@@ -682,6 +702,9 @@ def _stage_existing_destination(
         undo: Evidence for later command reversal.
         ledger: Record shared by all steps, which receives the backup.
     """
+    if backup_options.enabled and (target := entry_identity(destination)) is not None:
+        if any(identity == target for _, identity in staging.source_folder):
+            raise OSError(errno.EINVAL, "cannot move an entry over its own ancestor")
     destination_backup = create_backup(
         destination,
         options=backup_options,
@@ -692,7 +715,8 @@ def _stage_existing_destination(
     if destination_backup is not None:
         staging.backups.append(destination_backup)
         ledger.record_backup(destination_backup)
-    elif undo is not None:
+        return
+    if backup_options.enabled:
         raise OSError("could not keep a backup of the destination")
     replaced = entry_identity(destination)
     tombstone, _ = stage_destination_for_replace(destination)

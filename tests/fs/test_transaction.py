@@ -18,6 +18,7 @@ from winnow.fs import (
     FileSystemTransaction,
     OperationLog,
     OperationStatus,
+    _exclusive_rename,
     atomic_copy,
     atomic_delete,
     atomic_mkdir,
@@ -376,15 +377,12 @@ def test_copy_failure_removes_orphaned_backup(
     source.write_text("new\n", encoding="utf-8")
     destination.write_text("old\n", encoding="utf-8")
 
-    original_replace = Path.replace
-
-    def failing_replace(self: Path, target: str | Path) -> Path:
+    def fail_exchange(staged: Path, target: Path) -> bool:
         """Fail when atomically replacing the destination."""
-        if Path(target) == destination:
-            raise OSError("replace failed")
-        return original_replace(self, target)
+        assert_that(target).is_equal_to(destination)
+        raise OSError("exchange failed")
 
-    monkeypatch.setattr(Path, "replace", failing_replace)
+    monkeypatch.setattr(_exclusive_rename, "exchange", fail_exchange)
 
     with pytest.raises(FileSystemOperationError):
         atomic_copy(
@@ -392,8 +390,6 @@ def test_copy_failure_removes_orphaned_backup(
             destination=destination,
             backup=BackupOptions(directory=backup_directory),
         )
-
-    monkeypatch.setattr(Path, "replace", original_replace)
 
     assert_that(destination.read_text(encoding="utf-8")).is_equal_to("old\n")
     assert_that(list(backup_directory.iterdir())).is_empty()

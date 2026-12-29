@@ -157,6 +157,7 @@ def before_mutation(
         (Path, "mkdir"),
         (os, "link"),
         (_exclusive_rename, "rename_exclusive"),
+        (_exclusive_rename, "exchange"),
         (_path_ops, "remove_tree"),
         (_path_ops, "_copy_file"),
     ):

@@ -492,6 +492,48 @@ def test_empty_file_of_another_program_is_not_taken_for_the_copy(
     assert_that((tmp_path / "b").stat().st_ino).is_equal_to(kept[0])
 
 
+def _renumber_empty_files(monkeypatch: pytest.MonkeyPatch) -> list[BinaryIO]:
+    """Give an empty file a new inode number on every rename, as exFAT does.
+
+    Returns:
+        Open handles that keep the old numbers from being used again.
+    """
+    working_replace = Path.replace
+    working_exclusive = _exclusive_rename.rename_exclusive
+    exchange = _exclusive_rename.exchange
+    keep_numbers: list[BinaryIO] = []
+
+    def renumber_empty(path: Path) -> None:
+        """An open handle keeps the old number from being used again."""
+        if path.is_file() and not path.is_symlink() and not path.stat().st_size:
+            keep_numbers.append(path.open("rb"))
+            _replace_by_twin(path, b"")
+
+    def renumber(self: Path, target: str | Path) -> Path:
+        """Rename, and give an empty file a new inode number."""
+        moved = working_replace(self, target)
+        renumber_empty(moved)
+        return moved
+
+    def renumber_exclusive(source: Path, destination: Path) -> None:
+        """Exclusively rename, and give an empty file a new inode number."""
+        working_exclusive(source, destination)
+        renumber_empty(destination)
+
+    def renumber_exchange(source: Path, destination: Path) -> bool:
+        """An exchange renames both empty entries."""
+        if not exchange(source, destination):
+            return False
+        renumber_empty(source)
+        renumber_empty(destination)
+        return True
+
+    monkeypatch.setattr(Path, "replace", renumber)
+    monkeypatch.setattr(_exclusive_rename, "rename_exclusive", renumber_exclusive)
+    monkeypatch.setattr(_exclusive_rename, "exchange", renumber_exchange)
+    return keep_numbers
+
+
 @pytest.mark.parametrize("backup", [False, True], ids=["unbacked", "backed"])
 @devices
 def test_empty_files_that_get_a_new_number_on_a_rename_are_undone(
@@ -508,26 +550,6 @@ def test_empty_files_that_get_a_new_number_on_a_rename_are_undone(
     before = describe_tree(tmp_path)
     if cross_device:
         split_devices(monkeypatch)
-    working_replace = Path.replace
-    working_exclusive = _exclusive_rename.rename_exclusive
-    keep_numbers: list[BinaryIO] = []
-
-    def renumber(self: Path, target: str | Path) -> Path:
-        """Rename, and give an empty file a new inode number."""
-        moved = working_replace(self, target)
-        if moved.is_file() and not moved.is_symlink() and not moved.stat().st_size:
-            # An open handle keeps the old number from being used again.
-            keep_numbers.append(moved.open("rb"))
-            _replace_by_twin(moved, b"")
-        return moved
-
-    def renumber_exclusive(source: Path, destination: Path) -> None:
-        """Exclusively rename, and give an empty file a new inode number."""
-        working_exclusive(source, destination)
-        if not (destination.is_symlink() or destination.is_dir()):
-            if not destination.stat().st_size:
-                keep_numbers.append(destination.open("rb"))
-                _replace_by_twin(destination, b"")
 
     def steps(txn: FileSystemTransaction) -> None:
         """Copy, move and delete empty files, also inside a copied folder."""
@@ -539,8 +561,7 @@ def test_empty_files_that_get_a_new_number_on_a_rename_are_undone(
         txn.move(tmp_path / "a", tmp_path / "moved" / "y")
 
     refuse_hard_links(monkeypatch)
-    monkeypatch.setattr(Path, "replace", renumber)
-    monkeypatch.setattr(_exclusive_rename, "rename_exclusive", renumber_exclusive)
+    keep_numbers = _renumber_empty_files(monkeypatch)
     transaction = abort_after(steps, backup=backup)
     for handle in keep_numbers:
         handle.close()
