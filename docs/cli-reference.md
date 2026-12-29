@@ -245,15 +245,14 @@ warning makes the audio facts unknown (see [External tools](#external-tools)).
 
 ### `winnow init`
 
-Creates a configuration file through guided prompts.
+Asks for a hash algorithm (default `sha256`) and saves only `hash_algorithm` in
+`.winnow-config.yaml` in the working directory. If the file exists, `init` asks before
+replacing it. Use a command's own `--dry-run` flag to preview changes where supported.
 
 | Flag            | Description                                                     |
 | --------------- | --------------------------------------------------------------- |
-| `--yes`, `-y`   | Overwrite an existing configuration file without prompting.     |
+| `--yes`, `-y`   | Skip only the overwrite confirmation.                           |
 | `--config FILE` | Path to configuration file (defaults to the working directory). |
-
-`init` uses the standard `--yes` flag rather than a bespoke `--force`; without it the
-command asks before overwriting an existing file.
 
 ### `winnow config set`
 
