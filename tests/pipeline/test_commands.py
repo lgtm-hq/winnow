@@ -853,6 +853,47 @@ def test_retire_copy(
         assert_that(str(caught.value)).contains(str(path))
 
 
+def test_retire_copy_rereads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep an edit that a coarse clock hides from the times of the file."""
+    from winnow.fs._compare import file_version
+
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.write_bytes(b"original")
+    command = CopyFile(a, b)
+    command.execute()
+    rename = _exclusive_rename.rename_exclusive
+
+    def edit(path: Path, held: Path) -> None:
+        rename(path, held)
+        held.write_bytes(b"modified")
+
+    monkeypatch.setattr(_exclusive_rename, "rename_exclusive", edit)
+    monkeypatch.setattr(
+        "winnow.fs._undo.file_version", lambda info: (*file_version(info)[:2], 0, 0)
+    )
+    with pytest.raises(PipelineError, match="conflict") as caught:
+        command.undo()
+    assert_that(_inventory(tmp_path).values()).contains(b"original", b"modified")
+    for path in _inventory(tmp_path):
+        assert_that(str(caught.value)).contains(str(path))
+
+
+def test_undo_folder_became_link(tmp_path: Path) -> None:
+    """Refuse when both names now lead to one file and a backup is waiting."""
+    a, b = tmp_path / "one" / "a", tmp_path / "two" / "a"
+    for path in (a, b):
+        path.parent.mkdir()
+        path.write_bytes(path.parent.name.encode())
+    command = MoveFile(a, b)
+    command.execute()
+    a.parent.rmdir()
+    a.parent.symlink_to(b.parent)
+    before = _inventory(tmp_path)
+    with pytest.raises(PipelineError, match="occupied"):
+        command.undo()
+    assert_that(_inventory(tmp_path)).is_equal_to(before)
+
+
 @pytest.mark.parametrize("chain", ["md", "cd", "cs", "mm", "mc"])
 def test_undo_chain(tmp_path: Path, chain: str) -> None:
     """Restoring identical bytes under a new inode permits earlier undo."""

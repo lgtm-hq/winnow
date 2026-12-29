@@ -32,7 +32,7 @@ def _check(
 ) -> Version:
     """Reuse a read only within one undo while the entry stays unchanged."""
     if expected is None:
-        raise OSError("no stable evidence for undo (folders are unsupported)")
+        raise OSError("no stable evidence for undo (unreadable, changing or a folder)")
     stamp = _stamp(path)
     if stamp != known and (
         isinstance(expected, FileEvidence)
@@ -90,7 +90,9 @@ def _validate(log: OperationLog, source: Path, target: Path | None) -> UndoEvide
     if log.operation == FileOperation.COPY:
         if target and same_entry(source, target):
             raise OSError("copy and original are one entry")
-    elif entry_present(source) and not (target and _is_other_spelling(source, target)):
+    elif entry_present(source) and (
+        target is None or evidence.overwritten or not _is_other_spelling(source, target)
+    ):
         raise OSError(f"restore target occupied at {source}")
     if len(log.backups) != int(target is None or evidence.overwritten):
         raise OSError("cannot undo without a retained backup")
@@ -105,7 +107,6 @@ def _check_pair(
     target: Path,
     content: Content | None,
     original: Version | None = None,
-    published: Version | None = None,
 ) -> tuple[Version, Version | None]:
     """Check independent large files in parallel."""
     if source is None:
@@ -113,8 +114,8 @@ def _check_pair(
     if isinstance(content, FileEvidence) and content.size >= 1024 * 1024:
         with ThreadPoolExecutor(max_workers=1) as pool:
             other = pool.submit(_check, source, content, original)
-            return _check(target, content, published), other.result()
-    return _check(target, content, published), _check(source, content, original)
+            return _check(target, content), other.result()
+    return _check(target, content), _check(source, content, original)
 
 
 def _reverse(
@@ -127,7 +128,9 @@ def _reverse(
     held = original = None
     if target is not None:
         if content is None:
-            raise OSError("no stable evidence for undo (folders are unsupported)")
+            raise OSError(
+                "no stable evidence for undo (unreadable, changing or a folder)"
+            )
         retained = source if log.operation == FileOperation.COPY else None
         stamp, original = _check_pair(retained, target, content)
         if evidence.copied:
@@ -145,7 +148,8 @@ def _reverse(
     if prior and old is not None:
         _restore(log.backups[0], target or source, old, prior, paths)
     if held and original:
-        checked, verified = _check_pair(source, held, content, original, stamp)
+        # Read the copy again: a clock tick can hide an edit from its stamp.
+        checked, verified = _check_pair(source, held, content, original)
         if _stamp(source) != verified or _stamp(held) != checked:
             raise OSError("copy changed during verification")
         held.unlink()
