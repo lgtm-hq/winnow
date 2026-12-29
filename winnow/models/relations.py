@@ -46,6 +46,9 @@ from winnow.models.evidence import FileSnapshot, Text, TimeValue, snapshot_finge
 RELATION_SCHEMA_VERSION: Final[int] = 1
 """Schema version of :class:`PairEvidence`. Bump on any change to a stored shape."""
 
+OTHER_PICTURES_WARNING: Final[str] = "other_pictures_not_compared"
+"""Warning, after the side, that a file holds pictures no comparison looked at."""
+
 _MODEL_CONFIG: Final[ConfigDict] = ConfigDict(
     frozen=True,
     extra="forbid",
@@ -824,15 +827,17 @@ class PairEvidence(PassOutcome):
         unchanged. So is what the measurement cannot see: a change of brightness of
         about 3 percent, another range of 16-bit greyscale, an edge shift measured
         at most 0.6 pixels at the smaller scale, or an edit lost on resizing.
-        Even a larger shift can pass if the full-frame comparison misses the
-        lost strip and the displacement of the remaining detail. See the limits
-        of :func:`winnow.dedup.measure.measure_picture_pair`.
+        At full size the check caught clear marks in a lost strip, but missed
+        pale text (60 levels out of 255 from its background) in up to 8 rows.
+        It missed clear marks at half size in 41 of 360 trials (up to 8 rows)
+        and at quarter size in 88 of 360 trials (up to 12 rows).
 
         Returns:
             True for an exact tier, or for ``same_picture`` with both pictures
             covered, the same frame established and no changed area, with and
             without the tone map. False also when it is unknown, as in older
-            results without these numbers.
+            results without these numbers, or when a file holds further pictures
+            that were not compared, such as a brightness map.
         """
         if self.tier in (RelationTier.IDENTICAL_BYTES, RelationTier.IDENTICAL_CONTENT):
             return True
@@ -843,6 +848,7 @@ class PairEvidence(PassOutcome):
             and measured.frame_match is not None
             and measured.corner_error_px is not None
             and measured.covered_without_changes
+            and not any(w.endswith(OTHER_PICTURES_WARNING) for w in self.warnings)
         )
 
     @model_validator(mode="after")

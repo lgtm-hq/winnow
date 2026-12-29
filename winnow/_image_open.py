@@ -103,8 +103,8 @@ def _load_heif_decoder() -> str | None:
 def png_cicp(image: Image.Image) -> bytes | None:
     """Recover the PNG colour declaration Pillow discards before closing the file.
 
-    Inspect only chunk headers before the palette or pixels, with a fixed bound.
-    Pillow already checked the CRCs. Never reopen the file.
+    Inspect only chunk headers before the palette or pixels. Pillow already read
+    those chunks and checked their CRCs. Never reopen the file.
     """
     value = image.info.get("cICP")
     if isinstance(value, bytes):
@@ -115,7 +115,7 @@ def png_cicp(image: Image.Image) -> bytes | None:
     position = fp.tell()
     try:
         fp.seek(33)  # signature and IHDR
-        for _ in range(128):
+        while True:
             header = fp.read(8)
             if len(header) != 8 or header[4:] in (b"PLTE", b"IDAT", b"IEND"):
                 return None
@@ -126,13 +126,28 @@ def png_cicp(image: Image.Image) -> bytes | None:
                 image.info["cICP"] = value
                 return value
             fp.seek(size + 4, 1)
-        # Too many chunks to tell. A whole profile is known, so it decides then.
-        if "icc_profile" in image.info:
-            return None
-        image.info["cICP"] = b""
-        return b""
     finally:
         fp.seek(position)
+
+
+def holds_other_pictures(image: Image.Image) -> bool:
+    """Tell whether an opened file holds more than the picture that is shown.
+
+    Such as a brightness map, a depth plane or a second view. Pillow opens a JPEG
+    with a brightness map as a plain one, but keeps the index of its pictures.
+    """
+    return getattr(image, "n_frames", 1) != 1 or any(
+        image.info.get(key) for key in ("mp", "aux", "depth_images")
+    )
+
+
+def keep_metadata(image: Image.Image) -> None:
+    """Read what Pillow loses or damages when it decodes the pixels.
+
+    Call it on an opened picture before the first load.
+    """
+    _settle_tiff_metadata(image)
+    png_cicp(image)
 
 
 @contextmanager
@@ -165,8 +180,7 @@ def open_image_file(
         try:
             image = stack.enter_context(Image.open(path))
             if load:
-                _settle_tiff_metadata(image)
-                png_cicp(image)
+                keep_metadata(image)
                 image.load()
         except (OSError, ValueError, MemoryError):
             raise

@@ -28,6 +28,8 @@ _ROUNDING = 1e-4
 """Writers round or cut PNG gamma and chromaticity values in the last digits."""
 COLOUR_FALLBACK = "colour_profile_treated_as_srgb"
 """Warning that a picture was read as sRGB. Stored in the hash cache."""
+UNKNOWN_COLOURS = "winnow_unknown_colours"
+"""Mark on a picture whose EXIF named other colours before it was removed."""
 _Result = tuple[Image.Image, str | None]
 
 
@@ -63,7 +65,8 @@ def _declaration(
         return 0, 0
     measured = (info.get("gamma", 0.45455), *info.get("chromaticity", _SRGB_CHROMA))
     if "srgb" in info or (
-        all(
+        UNKNOWN_COLOURS not in info
+        and all(
             isclose(value, wanted, rel_tol=0, abs_tol=_ROUNDING)
             for value, wanted in zip(measured, (0.45455, *_SRGB_CHROMA), strict=True)
         )
@@ -83,6 +86,14 @@ def _srgb_exif(exif: Image.Exif) -> bool:
         tags.get(space, exif.get(space)) in (None, 1, 65535)
         and exif.get_ifd(ExifTags.IFD.Interop).get(1) != "R03"
     )
+
+
+def names_other_colours(exif: Image.Exif) -> bool:
+    """Tell whether EXIF, which a normalized copy loses, speaks against sRGB."""
+    try:
+        return not _srgb_exif(exif)
+    except _COLOUR_ERRORS:
+        return True
 
 
 def _checked(data: object, mode: str) -> bytes | None:

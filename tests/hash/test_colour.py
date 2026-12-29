@@ -267,7 +267,7 @@ def test_padding_after_a_profile_is_ignored() -> None:
 
 
 def test_profile_counts_behind_many_text_chunks(tmp_path: Path) -> None:
-    """The search for a short declaration gives up, the profile is known already."""
+    """Notes before the pixels do not change how the profile is used."""
     image = _family_picture(2)
     pictures = []
     for count in (0, 130):
