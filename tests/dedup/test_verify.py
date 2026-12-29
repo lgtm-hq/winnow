@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from itertools import combinations
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -14,12 +15,17 @@ from scripts.relationship_cases import _family_picture, _levels
 from tests.relation_support import FIRST, SECOND, A, B, snapshots
 from tests.relationship_support import GeneratedCases
 from winnow import dedup
+from winnow.dedup import verify
 from winnow.dedup.align import (
     axis_scale_tolerance,
     coverage_tolerance,
     invert_transform,
 )
-from winnow.dedup.measure import CHANGED_AREA_TOLERANCE, DEFAULT_TONE_CURVE_POINTS
+from winnow.dedup.measure import (
+    CHANGED_AREA_TOLERANCE,
+    DEFAULT_TONE_CURVE_POINTS,
+    measure_picture_pair,
+)
 from winnow.hash import (
     HASH_PROFILE_ID,
     HASH_PROFILE_VERSION,
@@ -220,14 +226,12 @@ def test_recoloured_object_cannot_be_presented_as_unchanged() -> None:
     assert_that(at_bound.calibration_version).is_equal_to("test-calibration")
 
 
-def _drawing(word: str, ink: str) -> Image.Image:
+def _drawing(word: str, ink: str, shapes: str = "chocolate") -> Image.Image:
     """Draw shapes and a word on a transparent ground."""
     image = Image.new("RGBA", (640, 480), (0, 0, 0, 0))
     draw = ImageDraw.Draw(image)
     for i in range(6):
-        draw.ellipse(
-            (40 + i * 95, 40 + i * 20, 110 + i * 95, 120 + i * 30), (200, 60, 30)
-        )
+        draw.ellipse((40 + i * 95, 40 + i * 20, 110 + i * 95, 120 + i * 30), shapes)
     draw.text((180, 330), word, font=ImageFont.load_default(size=80), fill=ink)
     return image
 
@@ -247,6 +251,47 @@ def test_a_cutout_is_not_the_same_on_a_white_card() -> None:
     assert_that(
         _verify(cutout, Image.alpha_composite(card, cutout)).unchanged
     ).is_false()
+
+
+@pytest.mark.parametrize(("ink", "shapes"), [("white", "black"), ("black", "white")])
+def test_a_word_is_seen_when_the_rest_vanishes_with_the_ground(
+    ink: str, shapes: str
+) -> None:
+    """One picture is flat on the ground that shows the word in the other."""
+    marked, plain = _drawing("SALE", ink, shapes), _drawing("", ink, shapes)
+    assert_that(_verify(marked, plain).unchanged).is_false()
+    card = Image.new("RGBA", plain.size, ink)
+    assert_that(_verify(plain, Image.alpha_composite(card, plain)).unchanged).is_false()
+    assert_that(_verify(plain, plain.copy()).unchanged).is_true()
+
+
+def test_an_opaque_picture_with_an_alpha_channel_is_measured_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A second ground costs a second measurement, and shows nothing here."""
+    calls: list[int] = []
+
+    def count(*args: Any, **options: Any) -> Any:
+        calls.append(1)
+        return measure_picture_pair(*args, **options)
+
+    monkeypatch.setattr(verify, "measure_picture_pair", count)
+    picture = _family_picture(1).convert("RGBA")
+    pair = dedup.verify_image_pair(
+        picture, picture.copy(), snapshots_first=FIRST, snapshots_second=SECOND
+    )
+    assert_that(pair.unchanged).is_true()
+    assert_that(calls).is_length(1)
+
+
+@pytest.mark.parametrize("rows", [18, 10])
+def test_a_strip_cut_off_or_added_is_a_change(rows: int) -> None:
+    """The strip may hold the only date or price, though the rest is the same."""
+    whole = _family_picture(1)
+    cut = whole.crop((0, 0, whole.width, whole.height - rows))
+    pair = _verify(whole, cut)
+    assert_that(pair.tier).is_equal_to(RelationTier.SAME_PICTURE)
+    assert_that(pair.unchanged).is_false()
 
 
 def test_a_changed_file_says_nothing_about_colours() -> None:

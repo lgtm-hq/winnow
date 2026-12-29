@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Final
 
+import numpy as np
 from PIL import Image
 
 from winnow.dedup.measure import measure_picture_pair
@@ -51,6 +52,17 @@ DEFAULT_COMPARISON_PROFILE: Final = ComparisonProfile(
 )
 
 
+_Judged = tuple[PictureMeasurements, PassOutcome]
+
+
+def _see_through(image: Image.Image) -> bool:
+    """Tell whether any pixel lets the ground through."""
+    if not image.has_transparency_data:
+        return False
+    lowest, _ = image.convert("RGBA").getchannel("A").getextrema()
+    return isinstance(lowest, int | float) and lowest < 255
+
+
 def _on_paper(image: Image.Image, paper: str) -> Image.Image:
     """Lay a picture on a plain ground, which shows what its transparency hides."""
     if not image.has_transparency_data:
@@ -59,27 +71,36 @@ def _on_paper(image: Image.Image, paper: str) -> Image.Image:
     return Image.alpha_composite(ground, image.convert("RGBA")).convert("RGB")
 
 
+def _alike(first: Image.Image, second: Image.Image) -> bool:
+    """Tell whether two pictures without measurable detail at least look the same."""
+    one, two = (
+        np.asarray(image.convert("RGB").resize((64, 64)), dtype=np.int16)
+        for image in (first, second)
+    )
+    return int(np.abs(one - two).max()) <= 8
+
+
 def _judge(
     first: Image.Image, second: Image.Image, profile: ComparisonProfile
-) -> tuple[PictureMeasurements, PassOutcome]:
+) -> _Judged:
     """Measure and judge one pair, twice when a picture is transparent.
 
     White marks vanish on white paper and black ones on black, so the pair has to
-    hold on both. A ground on which it is flat or unmeasurable says nothing.
+    hold on both. A ground is only left out when both pictures vanish on it alike.
     """
-    transparent = first.has_transparency_data or second.has_transparency_data
-    papers = ("white", "black") if transparent else ("white",)
-    results = []
-    for paper in papers:
+    transparent = _see_through(first) or _see_through(second)
+    results: list[_Judged] = []
+    vanished: list[_Judged] = []
+    for paper in ("white", "black") if transparent else ("white",):
+        a, b = _on_paper(first, paper), _on_paper(second, paper)
         measured = measure_picture_pair(
-            _on_paper(first, paper),
-            _on_paper(second, paper),
-            tone_curve_points=profile.tone_curve_points,
+            a, b, tone_curve_points=profile.tone_curve_points
         )
-        results.append((measured, judge_picture(measured, bounds=profile)))
-    judged = [r for r in results if r[1].status != ComparisonStatus.INCONCLUSIVE]
+        outcome = judge_picture(measured, bounds=profile)
+        flat = outcome.status == ComparisonStatus.INCONCLUSIVE and _alike(a, b)
+        (vanished if flat else results).append((measured, outcome))
     return max(
-        judged or results,
+        results or vanished,
         key=lambda r: (
             r[1].tier != RelationTier.SAME_PICTURE,
             r[0].changed_area_unmapped or 0.0,
@@ -103,8 +124,8 @@ def verify_image_pair(
     ``same_picture`` is not "unchanged": a new tone, even of one object, and a thin
     strip cut off or added pass. Ask ``PairEvidence.unchanged`` for that. It covers
     what was given here, one frame in plain numbers. The caller has to compare the
-    other frames of an animation or a document, and to convert both pictures to one
-    colour space. A copy that was shrunk a lot cannot show a small edit any more.
+    other frames of an animation or a document (a normalized picture no longer says
+    that it has more), and to convert both pictures to one colour space.
 
     Args:
         first: Decoded picture in its displayed orientation.

@@ -70,6 +70,11 @@ PixelBox = tuple[Count, Count, Positive, Positive]
 """Left, top, right and bottom in pixels of ``b``; right and bottom are outside."""
 
 
+FULL_COVERAGE: Final[float] = 0.985
+"""Coverage from which a picture counts as whole: two pixels on every edge at
+640x480, which is how exactly an alignment is known."""
+
+
 class RelationTier(StrEnum):
     """What was established about a pair, declared strongest first."""
 
@@ -797,20 +802,27 @@ class PairEvidence(PassOutcome):
         """Tell whether the pair is the same picture with no change found at all.
 
         The only thing a report, a best-copy choice or a file action may take for
-        "nothing changed". What the measurement cannot see stays unseen here; see
-        :func:`winnow.dedup.measure.measure_picture_pair`. It is never proof that
-        two files are interchangeable: that takes an exact tier.
+        "nothing changed". It is never proof that two files are interchangeable:
+        that takes an exact tier. A resized, re-encoded, turned or mirrored copy is
+        unchanged. So is what the measurement cannot see: a change of brightness of
+        about 3 percent, another range of 16-bit greyscale, a rim of up to about
+        1 percent of the picture, an edit that a small copy no longer shows, and
+        the limits of :func:`winnow.dedup.measure.measure_picture_pair`.
 
         Returns:
-            True for an exact tier, or for ``same_picture`` with no changed area,
-            with and without the tone map. False also when it is unknown.
+            True for an exact tier, or for ``same_picture`` with both pictures
+            covered and no changed area, with and without the tone map. False also
+            when it is unknown.
         """
         if self.tier in (RelationTier.IDENTICAL_BYTES, RelationTier.IDENTICAL_CONTENT):
             return True
+        measured = self.measurements
         return (
             self.tier == RelationTier.SAME_PICTURE
-            and self.measurements is not None
-            and self.measurements.changed_area == 0
+            and measured is not None
+            and min(measured.coverage_a or 0.0, measured.coverage_b or 0.0)
+            >= FULL_COVERAGE
+            and measured.changed_area == 0
             and self.colours_changed is False
         )
 
