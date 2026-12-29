@@ -34,6 +34,7 @@ from fnmatch import fnmatch
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
+from winnow.fs._path_patterns import ExclusionState, compile_path_patterns
 from winnow.models.enums import SymlinkPolicy
 
 if TYPE_CHECKING:
@@ -67,6 +68,9 @@ LINK_CHANGED: Final[str] = "link changed while it was read"
 
 _JUNCTION_TAG: Final = 0xA0000003
 """``stat.IO_REPARSE_TAG_MOUNT_POINT``, which Python defines on Windows only."""
+
+_EXCLUDED_BY_NAME: Final[str] = "matches an exclude pattern"
+"""Event message when an entry's own name or relative path matches a pattern."""
 
 ALWAYS_SKIPPED: Final[frozenset[str]] = frozenset(
     {".winnow-backups", ".winnow-staging"},
@@ -570,11 +574,15 @@ class _Link:
         entry: The link.
         depth: Depth of the directory that lists it.
         again: Whether an earlier visit of that directory put it aside too.
+        location: Where the directory that lists it leads.
+        state: Exclusion state of the directory that lists it.
     """
 
     entry: os.DirEntry[str]
+    location: Path
     depth: int
     again: bool
+    state: ExclusionState = ()
 
 
 class _Walker:
@@ -597,8 +605,25 @@ class _Walker:
         self._policy = policy
         self._on_event = on_event
         self._scope = WalkScope(root, policy=policy)
-        # Location of every directory listed, with the depth it was listed at.
-        self._visited: dict[Path, int] = {}
+        self._patterns = (
+            compile_path_patterns(policy.exclude_patterns)
+            if policy.symlink_policy is SymlinkPolicy.FOLLOW
+            else ()
+        )
+        self._initial_state: ExclusionState = tuple(
+            (i, p.initial) for i, p in enumerate(self._patterns)
+        )
+        # Depth every directory was listed at, by location and exclusion state.
+        self._visited: dict[Path, dict[ExclusionState, int]] = {}
+        # Locations that could not be listed; reported once, never tried again.
+        self._unreadable: set[Path] = set()
+        # Names already passed on, by location (path patterns under FOLLOW only).
+        self._passed: dict[Path, set[str]] = {}
+        # Reported issues, by location, name and kind: a refused link must not
+        # hide a later read error, which alone makes the coverage incomplete.
+        self._failed: set[tuple[Path, str, WalkEventKind]] = set()
+        # Excludes another path may still lift; reported when the walk ends.
+        self._pending_excluded: dict[tuple[Path, str], WalkEvent] = {}
         # Under FOLLOW, a heap of the links found and not visited yet.
         self._links: list[tuple[tuple[str, ...], int, _Link]] = []
         self._links_found = 0
@@ -614,16 +639,27 @@ class _Walker:
         except OSError as exc:
             self._report(WalkEventKind.UNREADABLE_DIRECTORY, self._root, exc)
             return
-        yield from self._descend(self._root, root, depth=0)
+        yield from self._descend(self._root, root, depth=0, state=self._initial_state)
         while self._links:
             _, _, link = heapq.heappop(self._links)
             judged = self._lead(link.entry)
             if isinstance(judged, Path):
                 if self._may_descend(link.depth):
-                    path = Path(link.entry.path)
-                    yield from self._descend(path, judged, depth=link.depth + 1)
-            elif not link.again:
-                yield from self._pass_on(link.entry, judged)
+                    yield from self._descend(
+                        Path(link.entry.path),
+                        judged,
+                        depth=link.depth + 1,
+                        state=self._advance_state(link.state, link.entry.name),
+                    )
+            else:
+                yield from self._pass_on(
+                    link.entry,
+                    judged,
+                    location=link.location,
+                    again=link.again,
+                )
+        for event in self._pending_excluded.values():
+            self._on_event(event)
         if self._visited and not self._scope.root_unchanged():
             self._on_event(
                 WalkEvent(
@@ -640,6 +676,7 @@ class _Walker:
         location: Path,
         *,
         depth: int,
+        state: ExclusionState,
     ) -> Iterator[os.DirEntry[str]]:
         """Walk one tree, files before subdirectories, entries sorted by name.
 
@@ -647,28 +684,55 @@ class _Walker:
             directory: Top of the tree, as reached by the walk.
             location: Where it leads.
             depth: Its depth below the root.
+            state: Exclusion state active for entries below ``directory``.
 
         Yields:
             Admitted non-directory entries.
         """
-        stack = [(directory, location, depth)]
+        stack = [(directory, location, state, depth)]
         while stack:
-            directory, location, depth = stack.pop()
-            listed_at = self._visited.get(location)
-            if listed_at is not None and not self._reaches_further(depth, listed_at):
+            directory, location, state, depth = stack.pop()
+            seen = self._visited.get(location)
+            prevs = (seen.get(state), seen.get(()) if state else None) if seen else ()
+            if location in self._unreadable or any(
+                d is not None and not self._reaches_further(depth, d) for d in prevs
+            ):
                 continue
             if not self._still_at(directory, location):
                 continue
-            self._visited[location] = depth
-            subdirs: list[tuple[Path, Path]] = []
+            self._visited.setdefault(location, {})[state] = depth
+            subdirs: list[tuple[Path, Path, ExclusionState]] = []
             yield from self._visit(
                 directory=directory,
                 location=location,
                 depth=depth,
+                state=state,
                 subdirs=subdirs,
-                again=listed_at is not None,
+                again=seen is not None,
             )
             stack.extend((*subdir, depth + 1) for subdir in reversed(subdirs))
+
+    def _advance_state(self, state: ExclusionState, name: str) -> ExclusionState:
+        """Advance folder exclusion ``state`` across one child segment.
+
+        Args:
+            state: Exclusion state of the parent directory.
+            name: Child directory name.
+
+        Returns:
+            Exclusion state for entries inside that child.
+        """
+        if not state:
+            return ()
+        segment = os.path.normcase(f"{name}/")
+        return tuple(
+            (idx, moved)
+            for idx, mask in state
+            if (
+                moved := self._patterns[idx].step(mask, segment)
+                & self._patterns[idx].live
+            )
+        )
 
     def _may_descend(self, depth: int) -> bool:
         """Report whether the depth limit allows a directory's subdirectories.
@@ -729,7 +793,8 @@ class _Walker:
         directory: Path,
         location: Path,
         depth: int,
-        subdirs: list[tuple[Path, Path]],
+        state: ExclusionState,
+        subdirs: list[tuple[Path, Path, ExclusionState]],
         again: bool,
     ) -> Iterator[os.DirEntry[str]]:
         """Yield one directory's admitted files and collect its subdirectories.
@@ -738,10 +803,10 @@ class _Walker:
             directory: Directory to scan.
             location: Where it leads.
             depth: Depth of ``directory`` below the root (root is 0).
+            state: Exclusion state active inside ``directory``.
             subdirs: Receives the subdirectories to descend into, in order,
-                each with its location.
-            again: Whether its entries were passed on by an earlier visit;
-                then only ``subdirs`` is filled.
+                each with its location and exclusion state.
+            again: Whether an earlier visit already listed this directory.
 
         Yields:
             Admitted non-directory entries of ``directory``.
@@ -750,21 +815,81 @@ class _Walker:
             with os.scandir(directory) as handle:
                 entries = sorted(handle, key=lambda entry: entry.name)
         except OSError as exc:
-            # Reported once: no later path to it is close enough to try again.
-            self._visited[location] = 0
+            # Reported once: no later path or state tries again.
+            self._unreadable.add(location)
             self._report(WalkEventKind.UNREADABLE_DIRECTORY, directory, exc)
             return
         descend = self._may_descend(depth)
         linked = location != self._scope.unlinked(directory)
+        passed = self._passed.setdefault(location, set()) if self._patterns else None
         for entry in entries:
             judged = self._judge(entry, parent=None if linked else location)
             if isinstance(judged, Path):
+                if passed is not None:
+                    passed.add(entry.name)
+                    self._pending_excluded.pop((location, entry.name), None)
                 if descend:
-                    subdirs.append((Path(entry.path), judged))
+                    nxt = self._advance_state(state, entry.name)
+                    subdirs.append((Path(entry.path), judged, nxt))
             elif judged is _Found.LINK:
-                self._put_aside(_Link(entry, depth=depth, again=again))
-            elif not again:
-                yield from self._pass_on(entry, judged)
+                seen_before = again if passed is None else entry.name in passed
+                if passed is not None:
+                    passed.add(entry.name)
+                    self._pending_excluded.pop((location, entry.name), None)
+                self._put_aside(
+                    _Link(
+                        entry,
+                        location=location,
+                        depth=depth,
+                        again=seen_before,
+                        state=state,
+                    ),
+                )
+            elif passed is None:
+                yield from self._pass_on(
+                    entry,
+                    judged,
+                    location=location,
+                    again=again,
+                )
+            else:
+                yield from self._emit_stateful(entry, location, judged, linked)
+
+    def _emit_stateful(
+        self,
+        entry: os.DirEntry[str],
+        location: Path,
+        judged: WalkEvent | _Found,
+        linked: bool,
+    ) -> Iterator[os.DirEntry[str]]:
+        """Pass on an entry not yet handled in ``location``, deferring link excludes.
+
+        Args:
+            entry: Directory entry.
+            location: Resolved directory path.
+            judged: File or skip/error event.
+            linked: Whether ``location`` was reached through a symlink.
+
+        Yields:
+            The entry when admitted for the first time.
+        """
+        name, passed = entry.name, self._passed[location]
+        again = name in passed
+        if (
+            not again
+            and isinstance(judged, WalkEvent)
+            and judged.message == _EXCLUDED_BY_NAME
+        ):
+            try:
+                defer = linked or entry.is_symlink()
+            except OSError:
+                defer = False
+            if defer:
+                self._pending_excluded.setdefault((location, name), judged)
+                return
+        passed.add(name)
+        self._pending_excluded.pop((location, name), None)
+        yield from self._pass_on(entry, judged, location=location, again=again)
 
     def _put_aside(self, link: _Link) -> None:
         """Keep a link until everything with a real name was visited.
@@ -783,17 +908,32 @@ class _Walker:
         self,
         entry: os.DirEntry[str],
         judged: WalkEvent | _Found,
+        *,
+        location: Path,
+        again: bool,
     ) -> Iterator[os.DirEntry[str]]:
         """Yield an admitted file or report why an entry is not admitted.
+
+        An issue is reported even for an entry passed on before: the later
+        path may be the only one on which what lies below it is admitted.
 
         Args:
             entry: The entry.
             judged: What the walk found it to be.
+            location: Where the directory listing it leads.
+            again: Whether the entry was passed on before.
 
         Yields:
             The entry, when it is admitted.
         """
-        if isinstance(judged, WalkEvent):
+        if isinstance(judged, WalkEvent) and judged.is_issue:
+            key = (location, entry.name, judged.kind)
+            if key not in self._failed:
+                self._failed.add(key)
+                self._on_event(judged)
+        elif again:
+            return
+        elif isinstance(judged, WalkEvent):
             self._on_event(judged)
         else:
             yield entry
@@ -852,7 +992,7 @@ class _Walker:
             return self._skipped(
                 WalkEventKind.EXCLUDED,
                 path,
-                "matches an exclude pattern",
+                _EXCLUDED_BY_NAME,
             )
         return None
 
