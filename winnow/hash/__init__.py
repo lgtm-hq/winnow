@@ -42,6 +42,7 @@ from winnow.hash.content_region import (
     has_sufficient_detail,
     trim_uniform_borders,
 )
+from winnow.hash.decoded import hash_decoded_image, hash_open_image
 from winnow.hash.digest import (
     DecodedDigest,
     decode_digest,
@@ -96,6 +97,8 @@ __all__ = [
     "hamming_distance",
     "has_sufficient_detail",
     "hash_candidate_files",
+    "hash_decoded_image",
+    "hash_open_image",
     "hash_image",
     "normalize_orientation",
     "open_hash_cache",
