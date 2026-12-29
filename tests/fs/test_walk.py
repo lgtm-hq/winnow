@@ -1104,3 +1104,32 @@ def test_walk_files_follow_reports_read_error_on_a_later_path_once(
     assert_that([(e.kind, e.path) for e in events if e.is_issue]).is_equal_to(
         [(WalkEventKind.UNREADABLE_ENTRY, tmp_path / "b" / "s")],
     )
+
+
+def test_walk_files_follow_yields_file_once_when_folder_is_listed_again(
+    tmp_path: Path,
+) -> None:
+    """A file admitted along two paths is yielded along the first only."""
+    for name in ("keep.jpg", "other.jpg"):
+        _touch(tmp_path / ".d" / name)
+    for link in ("a", "b"):
+        (tmp_path / link).symlink_to(tmp_path / ".d")
+
+    yielded, _ = _walk(tmp_path, _follow(exclude_patterns=("a/other.jpg",)))
+
+    assert_that(yielded).is_equal_to(["a/keep.jpg", "b/other.jpg"])
+
+
+def test_walk_files_follow_skips_stricter_state_after_an_unrestricted_one(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A folder listed with no pattern open is not listed again with one open."""
+    _touch(tmp_path / ".d" / "x" / "photo.jpg")
+    for link in ("a", "b"):
+        (tmp_path / link).symlink_to(tmp_path / ".d")
+    hits = _count_scandir(monkeypatch)
+
+    yielded, _ = _walk(tmp_path, _follow(exclude_patterns=("b/x/*",)))
+
+    assert_that((yielded, hits[0])).is_equal_to((["a/x/photo.jpg"], 3))
