@@ -135,6 +135,15 @@ def png_cicp(image: Image.Image) -> bytes | None:
         fp.seek(position)
 
 
+def keep_metadata(image: Image.Image) -> None:
+    """Read what Pillow loses or damages when it decodes the pixels.
+
+    Call it on an opened picture before the first load.
+    """
+    _settle_tiff_metadata(image)
+    png_cicp(image)
+
+
 @contextmanager
 def open_image_file(
     path: Path,
@@ -165,8 +174,7 @@ def open_image_file(
         try:
             image = stack.enter_context(Image.open(path))
             if load:
-                _settle_tiff_metadata(image)
-                png_cicp(image)
+                keep_metadata(image)
                 image.load()
         except (OSError, ValueError, MemoryError):
             raise

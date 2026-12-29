@@ -13,7 +13,7 @@ from threading import Lock
 import PIL
 from PIL import Image
 
-from winnow._image_open import ImageReadError, open_image_file
+from winnow._image_open import ImageReadError, keep_metadata, open_image_file
 from winnow.dedup._orientation_candidates import _SQUARE_LIMIT
 from winnow.dedup.align import invert_transform
 from winnow.dedup.finder import CandidateBatch, CandidatePair
@@ -79,6 +79,8 @@ class _Picture:
     image: Image.Image
     content: rel.ContentDigest | None
     cost: int
+    others: bool = False
+    """The file holds further pictures, such as a phone's brightness map."""
 
 
 def _decode(
@@ -90,10 +92,13 @@ def _decode(
         if file.before.differences(FileSnapshot.from_stat(file.path, info)):
             return Reason.FILE_CHANGED
         with open_image_file(file.path) as im:
-            if getattr(im, "n_frames", 1) != 1 or im.width * im.height > (
+            others = getattr(im, "n_frames", 1) != 1
+            # In a multi-picture JPEG the first one is the photo that is shown.
+            if (others and im.format != "MPO") or im.width * im.height > (
                 Image.MAX_IMAGE_PIXELS or 89_478_485
             ):
                 return Reason.UNSUPPORTED
+            keep_metadata(im)
             result = (
                 known[file.key]
                 if file.key in known
@@ -108,7 +113,7 @@ def _decode(
             image = upright.image
             digest = result if isinstance(result, rel.ContentDigest) else None
             return (
-                _Picture(image, digest, 4 * image.width * image.height)
+                _Picture(image, digest, 4 * image.width * image.height, others)
                 if file.snapshots().unchanged()
                 else Reason.FILE_CHANGED
             )
@@ -279,7 +284,11 @@ class _Scan:
             if evidence.measurements is None:
                 return _Result(failure=evidence.reason or Reason.INCOMPLETE)
             result.measured = evidence.measurements
-            result.warnings = evidence.warnings
+            result.warnings = evidence.warnings + tuple(
+                f"{side}_other_pictures_not_compared"
+                for side, picture in (("a", first), ("b", second))
+                if picture.others
+            )
         if a.digest or b.digest:
             self.results[a.key, b.key] = result
             reverse = result.reverse(first, second)
