@@ -594,7 +594,8 @@ def _measure_ordered(
     if not full:
         box_a, box_b = _overlap_boxes(src_a, b_img, tr)
     else:
-        box_a, box_b = (0.0, 0.0, *src_a.size), (0.0, 0.0, *b_img.size)
+        box_a = (0.0, 0.0, float(src_a.width), float(src_a.height))
+        box_b = (0.0, 0.0, float(b_img.width), float(b_img.height))
     ow_r = min(box_a[2] - box_a[0], box_b[2] - box_b[0])
     oh_r = min(box_a[3] - box_a[1], box_b[3] - box_b[1])
     cap = min(1.0, float(_MEASURE_SIDE) / max(ow_r, oh_r))
