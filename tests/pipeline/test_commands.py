@@ -1126,9 +1126,12 @@ def test_undo_changed_restore(
         destination.write_bytes(content)
         os.utime(destination, ns=(info.st_atime_ns, info.st_mtime_ns))
 
-    monkeypatch.setattr(module, name, edit)
     command = CopyFile(a, b) if when == "execute" else DeleteFile(a)
+    if when == "execute":
+        monkeypatch.setattr(module, name, edit)
     log = command.execute()
+    if when != "execute":
+        monkeypatch.setattr(module, name, edit)
     with pytest.raises(PipelineError, match="content changed"):
         command.undo()
     if when == "execute":

@@ -261,7 +261,8 @@ def sync_directory(path: Path) -> None:
     except OSError:  # pragma: no cover - platform-specific
         pass
     finally:
-        os.close(directory_fd)
+        with contextlib.suppress(OSError):
+            os.close(directory_fd)
 
 
 def _sync_file(path: Path) -> None:

@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import errno
 import shutil
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path, PurePath
 
 # Circular by design: winnow.fs.transaction imports this module and hosts the
@@ -27,6 +29,7 @@ from winnow.fs._compare import (
     locate_entry,
     record_entry,
 )
+from winnow.fs._guard import failed_backup, replace_backed
 from winnow.fs._ledger import RecoveryLedger
 from winnow.fs._operation import (
     AppliedOperation,
@@ -51,7 +54,7 @@ from winnow.fs._recovery import (
 )
 from winnow.fs.backup import create_backup
 from winnow.fs.backup_options import BackupOptions
-from winnow.fs.errors import BackupRequiredError
+from winnow.fs.errors import BackupRequiredError, FileSystemOperationError
 from winnow.fs.operation_log import OperationLog, UndoEvidence
 from winnow.fs.operations import FileOperation
 
@@ -96,49 +99,87 @@ def apply_copy(
     destination_tombstone: Path | None = None
     destination_renamed = False
     stand_in: StandIn | None = None
+    inside = None
     backups: list[Path] = []
     backup_directories: list[Path] = []
+    published = False
 
     try:
-        if target_vacant:
-            _exclusive_rename.check_exclusive_rename_support(destination.parent)
-        _stage_source_copy(source=source, temp_path=temp_path, ledger=ledger)
+        _stage_source_copy(
+            source=source,
+            temp_path=temp_path,
+            ledger=ledger,
+            exclusive=target_vacant,
+        )
         original = locate_entry(source)
         # A command that planned an overwrite must obtain its backup even if
         # the destination disappeared while the source was being copied.
-        if not target_vacant and (undo is not None or path_exists(destination)):
-            replaced = entry_identity(destination)
+        if not target_vacant and (backup_options.enabled or path_exists(destination)):
             inside = _path_inside(source, destination)
-            destination_tombstone, destination_renamed = _stage_existing_destination(
-                destination=destination,
-                backup_options=backup_options,
-                backups=backups,
-                backup_directories=backup_directories,
-                ledger=ledger,
-                undo=undo,
+            destination_tombstone, destination_renamed, stand_in = (
+                _stage_existing_destination(
+                    temp_path=temp_path,
+                    destination=destination,
+                    backup_options=backup_options,
+                    backups=backups,
+                    backup_directories=backup_directories,
+                    ledger=ledger,
+                    undo=undo,
+                )
             )
-            stand_in = replaced, entry_identity(destination_tombstone)
-            if inside is not None:
-                original = destination_tombstone / inside
         if undo is not None:
             undo.overwritten = not target_vacant
             undo.published = file_evidence(temp_path)
         copied = record_entry(temp_path)
-        _execute_replace(
-            temp_path=temp_path,
-            destination=destination,
-            exclusive=target_vacant,
-        )
+        if backups:
+            destination_tombstone = replace_backed(
+                destination,
+                staged=temp_path,
+                record=copied,
+                original=original,
+                backup=backups[0],
+                undo=undo,
+                ledger=ledger,
+            )
+        elif target_vacant:
+            _exclusive_rename.rename_exclusive(temp_path, destination)
+        else:
+            temp_path.replace(destination)
+        published = True
+        if inside is not None and destination_tombstone is not None:
+            original = destination_tombstone / inside
         copied = copied.published_at(destination)
+        sync_directory(destination.parent)
     except (OSError, shutil.Error) as error:
+        if published:
+            # The private name now holds the old entry, not our staged copy.
+            _undo_published(
+                destination,
+                destination_tombstone,
+                ledger,
+                partial(
+                    rollback_copy,
+                    original=original,
+                    destination=destination,
+                    copied=copied,
+                    destination_tombstone=destination_tombstone,
+                    stand_in=stand_in,
+                    backups=backups,
+                    ledger=ledger,
+                ),
+            )
+            destination_tombstone = None
         failure = _copy_failure(
             source=source,
             destination=destination,
-            temp_path=None if isinstance(error, NameTakenError) else temp_path,
-            destination_tombstone=destination_tombstone,
-            destination_renamed=destination_renamed,
+            private=(
+                None if published or isinstance(error, NameTakenError) else temp_path,
+                None if destination_renamed else destination_tombstone,
+            ),
+            set_aside=destination_tombstone if destination_renamed else None,
             backups=backups,
             error=error,
+            ledger=ledger,
         )
         drop_empty_directories(backup_directories)
         raise failure from error
@@ -168,6 +209,28 @@ def apply_copy(
             destination_tombstone,
         ),
     )
+
+
+def _undo_published(
+    destination: Path,
+    tombstone: Path | None,
+    ledger: RecoveryLedger,
+    rollback: Callable[[], None],
+) -> None:
+    """Undo a copy that failed after it was published.
+
+    Args:
+        destination: Destination path of the copy.
+        tombstone: Private name that holds the prior destination, if any.
+        ledger: Record shared by all steps of the transaction.
+        rollback: The undo itself, which may raise.
+    """
+    ledger.set_aside.add(tombstone)
+    try:
+        rollback()
+    finally:
+        # Earlier steps look for what they set aside inside the destination.
+        ledger.set_aside.follow(destination)
 
 
 def rollback_copy(
@@ -345,22 +408,22 @@ def _copy_failure(
     *,
     source: Path,
     destination: Path,
-    temp_path: Path | None,
-    destination_tombstone: Path | None,
-    destination_renamed: bool,
+    private: tuple[Path | None, ...],
+    set_aside: Path | None,
     backups: list[Path],
     error: OSError | shutil.Error,
+    ledger: RecoveryLedger,
 ) -> Exception:
     """Build the copy failure error after running staging cleanups.
 
     Args:
         source: Source path of the failed copy.
         destination: Destination path of the failed copy.
-        temp_path: Staging path holding our partial copy, or ``None`` when not ours.
-        destination_tombstone: Staged prior destination content, if any.
-        destination_renamed: Whether the destination was renamed aside.
+        private: Copies that are ours to delete; ``None`` entries are skipped.
+        set_aside: Prior destination that was renamed aside, if any.
         backups: Backups created before the failure.
         error: Underlying filesystem error.
+        ledger: Record shared by all steps of the transaction.
 
     Returns:
         Structured operation error annotated with any cleanup failures. When a
@@ -372,32 +435,32 @@ def _copy_failure(
         path=source,
         error=error,
     )
-    cleanups: list[CleanupStep] = []
-    if temp_path is not None:
-        staged = temp_path
-        cleanups.append(lambda: _txn._cleanup_path(staged))
-    if destination_tombstone is not None:
-        tombstone = destination_tombstone
-        if destination_renamed:
-            cleanups.append(
-                lambda: _txn._restore_tombstone(
-                    tombstone=tombstone,
-                    destination=destination,
-                ),
+    cleanups: list[CleanupStep] = [
+        partial(_txn._cleanup_path, path) for path in private if path is not None
+    ]
+    if backups:
+        failure = (
+            failed_backup(
+                destination, backups[0], error, operation="fs.copy", ledger=ledger
             )
-        else:
-            cleanups.append(lambda: _txn._cleanup_path(tombstone))
-    cleanups.append(lambda: _txn._cleanup_backups(backups))
+            or failure
+        )
+        _txn._run_cleanups(failure, cleanups)
+        return failure
+    if set_aside is not None:
+        cleanups.append(
+            partial(
+                _txn._restore_tombstone,
+                tombstone=set_aside,
+                destination=destination,
+            ),
+        )
     _txn._run_cleanups(failure, cleanups)
-    if (
-        destination_tombstone is None
-        or not destination_renamed
-        or not entry_present(destination_tombstone)
-    ):
+    if set_aside is None or not entry_present(set_aside):
         return failure
     report = RecoveryReport()
     report.watch(destination, *backups)
-    report.add(f"could not restore {destination}", destination_tombstone)
+    report.add(f"could not restore {destination}", set_aside)
     recovery_error = report.to_error(
         "failed to apply filesystem copy and to restore prior state",
         operation="fs.copy",
@@ -409,38 +472,20 @@ def _copy_failure(
     return recovery_error
 
 
-def _execute_replace(
-    *,
-    temp_path: Path,
-    destination: Path,
-    exclusive: bool = False,
-) -> None:
-    """Atomically publish the staged copy at the destination.
-
-    Args:
-        temp_path: Fully staged and synced copy of the source.
-        destination: Destination path to create or replace.
-        exclusive: Whether to refuse an occupied destination atomically.
-    """
-    if exclusive:
-        _exclusive_rename.rename_exclusive(temp_path, destination)
-    else:
-        temp_path.replace(destination)
-    sync_directory(destination.parent)
-
-
 def _stage_existing_destination(
     *,
+    temp_path: Path,
     destination: Path,
     backup_options: BackupOptions,
     backups: list[Path],
     backup_directories: list[Path],
     ledger: RecoveryLedger,
     undo: UndoEvidence | None,
-) -> tuple[Path, bool]:
+) -> tuple[Path | None, bool, StandIn | None]:
     """Back up and stage an existing destination before replacing it.
 
     Args:
+        temp_path: Staged source to clean up if the backup is refused.
         destination: Existing destination path about to be replaced.
         backup_options: Backup configuration for the replaced destination.
         backups: Backup accumulator the created backup is appended to.
@@ -449,22 +494,29 @@ def _stage_existing_destination(
         ledger: Record shared by all steps, which receives the backup.
 
     Returns:
-        Tombstone path and whether the destination was renamed rather than
-        copied.
+        Tombstone, rename flag and identity pair for unbacked staging.
+        Backed copies set the destination aside at publication.
     """
-    backup_path = create_backup(
-        destination,
-        options=backup_options,
-        undo=undo,
-        created_directories=backup_directories,
-        leave_out=ledger.set_aside.leave_out,
-    )
-    if backup_path is not None:
-        backups.append(backup_path)
-        ledger.record_backup(backup_path)
-    elif undo is not None:
+    if not backup_options.enabled:
+        replaced = entry_identity(destination)
+        held, renamed = stage_destination_for_replace(destination)
+        return held, renamed, (replaced, entry_identity(held))
+    try:
+        backup_path = create_backup(
+            destination,
+            options=backup_options,
+            undo=undo,
+            created_directories=backup_directories,
+            leave_out=ledger.set_aside.leave_out,
+        )
+    except FileSystemOperationError as error:
+        _txn._run_cleanups(error, [lambda: _txn._cleanup_path(temp_path)])
+        raise
+    if backup_path is None:
         raise OSError("could not keep a backup of the destination")
-    return stage_destination_for_replace(destination)
+    backups.append(backup_path)
+    ledger.record_backup(backup_path)
+    return None, False, None
 
 
 def _stage_source_copy(
@@ -472,6 +524,7 @@ def _stage_source_copy(
     source: Path,
     temp_path: Path,
     ledger: RecoveryLedger,
+    exclusive: bool,
 ) -> None:
     """Copy the source into the staging path and flush it to stable storage.
 
@@ -479,7 +532,10 @@ def _stage_source_copy(
         source: Source path to copy.
         temp_path: Staging path next to the destination.
         ledger: Record shared by all steps. What they set aside is not copied.
+        exclusive: Whether the copy will be published by an exclusive rename.
     """
+    if exclusive:
+        _exclusive_rename.check_exclusive_rename_support(temp_path.parent)
     _txn.copy_path(
         source=source,
         destination=temp_path,

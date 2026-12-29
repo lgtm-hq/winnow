@@ -26,6 +26,7 @@ from winnow.fs import (
     FileSystemTransaction,
     OperationLog,
     OperationStatus,
+    _exclusive_rename,
     atomic_move,
 )
 from winnow.fs import _recovery as recovery_module
@@ -631,13 +632,12 @@ def test_failed_move_keeps_a_backup_that_is_the_last_copy(
     source, destination = pair
     destination.write_bytes(OLD_DESTINATION)
 
-    def lose_destination(*, source: Path, destination: Path) -> None:
+    def lose_destination(staged: Path, target: Path) -> bool:
         """Lose the overwritten file before it could be staged."""
-        del destination
-        source.unlink()
+        target.unlink()
         raise OSError(errno.EIO, "injected")
 
-    monkeypatch.setattr(transaction_module, "copy_path", lose_destination)
+    monkeypatch.setattr(_exclusive_rename, "exchange", lose_destination)
 
     with pytest.raises(FileSystemRecoveryError) as failure:
         atomic_move(source, destination)
@@ -1145,6 +1145,9 @@ def test_failed_step_inside_a_moved_folder_restores_the_folder(
         with transaction as txn:
             txn.move(album, moved)
             monkeypatch.setattr(Path, "replace", fail_once)
+            if failing == "publish":
+                seam = "rename_exclusive" if later == "delete" else "exchange"
+                monkeypatch.setattr(_exclusive_rename, seam, fail_once)
             if later == "delete":
                 txn.delete(moved / "p.jpg")
             else:

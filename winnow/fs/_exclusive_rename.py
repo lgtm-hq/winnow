@@ -1,4 +1,4 @@
-"""Internal seam for atomic no-replace renames on macOS and Linux."""
+"""Internal seam for atomic exclusive renames and exchanges on macOS and Linux."""
 
 from __future__ import annotations
 
@@ -53,16 +53,20 @@ def _bind(
     return None
 
 
-def _load_linux_syscall_rename() -> _RenameCall | None:
+def _load_linux_syscall_rename(flags: int = 1) -> _RenameCall | None:
     """Build a raw ``SYS_renameat2`` wrapper via ``libc.syscall``."""
     sys_nr = _LINUX_SYS_RENAMEAT2.get(platform.machine().lower())
     for name in ("libc.so.6", None) if sys_nr is not None else ():
         with contextlib.suppress(OSError):
-            return _bind(ctypes.CDLL(name, use_errno=True), "syscall", -100, 1, sys_nr)
+            return _bind(
+                ctypes.CDLL(name, use_errno=True), "syscall", -100, flags, sys_nr
+            )
     return None
 
 
-def _load_bindings() -> tuple[_RenameCall | None, _GetAttrList | None]:
+def _load_bindings() -> (
+    tuple[_RenameCall | None, _RenameCall | None, _GetAttrList | None]
+):
     """Load platform exclusive-rename and volume-capability bindings."""
     if sys.platform == "darwin":
         with contextlib.suppress(OSError):
@@ -73,17 +77,40 @@ def _load_bindings() -> tuple[_RenameCall | None, _GetAttrList | None]:
                 fn.argtypes = (c_char_p, c_void_p, c_void_p, c_size_t, c_uint)
                 fn.restype = c_int
                 ga = fn
-            return _bind(libc, "renameatx_np", -2, 0x4), ga
+            return (
+                _bind(libc, "renameatx_np", -2, 0x4),
+                _bind(libc, "renameatx_np", -2, 0x2),
+                ga,
+            )
     elif sys.platform.startswith("linux"):
         for name in ("libc.so.6", None):
             with contextlib.suppress(OSError):
                 libc = ctypes.CDLL(name, use_errno=True)
                 call = _bind(libc, "renameat2", -100, 1) or _load_linux_syscall_rename()
-                return call, None
-    return None, None
+                swap = _bind(libc, "renameat2", -100, 2) or _load_linux_syscall_rename(
+                    2
+                )
+                return call, swap, None
+    return None, None, None
 
 
-_RAW_RENAME, _GETATTRLIST = _load_bindings()
+_RAW_RENAME, _RAW_SWAP, _GETATTRLIST = _load_bindings()
+
+
+def exchange(source: Path, destination: Path) -> bool:
+    """Swap two names atomically, returning False only for unsupported swaps."""
+    if _RAW_SWAP is None:
+        return False
+    src, dst = os.fsencode(source), os.fsencode(destination)
+    if b"\0" in src or b"\0" in dst:
+        raise OSError(errno.EINVAL, "embedded null byte")
+    ctypes.set_errno(0)
+    if _RAW_SWAP(src, dst) == 0:
+        return True
+    err = ctypes.get_errno()
+    if err in _UNSUPPORTED_ERRNOS or err == errno.EINVAL:
+        return False
+    raise OSError(err, os.strerror(err), str(source), None, str(destination))
 
 
 def check_exclusive_rename_support(directory: Path) -> None:

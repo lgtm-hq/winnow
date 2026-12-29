@@ -25,6 +25,7 @@ from winnow.fs import (
     FileSystemRecoveryError,
     FileSystemTransaction,
     OperationStatus,
+    _exclusive_rename,
 )
 from winnow.fs import _recovery as recovery_module
 from winnow.fs._ledger import RecoveryLedger
@@ -549,6 +550,9 @@ def test_failed_step_keeps_a_backup_folder_that_was_already_there(
         with transaction as txn:
             txn.move(source, destination)
             monkeypatch.setattr(Path, "replace", fail_once)
+            if failing == "publish":
+                seam = "rename_exclusive" if later == "delete" else "exchange"
+                monkeypatch.setattr(_exclusive_rename, seam, fail_once)
             if later == "delete":
                 txn.delete(destination / "p.jpg")
             else:
