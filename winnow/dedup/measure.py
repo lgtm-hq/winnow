@@ -301,10 +301,13 @@ def _measure_ordered(
     mapped = _tone.apply_tone_map(ov_s, *mapping)
     dst = _refine_target(mapped, ov_d)
     count, raw = _changed_regions(mapped, dst)
-    area = 0.0
-    if count:
+    # The map can take a recoloured object for a new tone. Look without it too.
+    unmapped, _ = _changed_regions(ov_s, _refine_target(ov_s, ov_d))
+    area = unmapped_area = 0.0
+    if count or unmapped:
         y0, y1, x0, x1 = _trim_plain_border(ov_a, ov_b)
-        area = min(1.0, count / ((y1 - y0) * (x1 - x0)))
+        content = (y1 - y0) * (x1 - x0)
+        area, unmapped_area = min(1.0, count / content), min(1.0, unmapped / content)
     struct = _structure_retained(ov_s, dst, bool(raw))
     if struct is None:
         return PictureMeasurements(complete=False, shared_region=False)
@@ -324,6 +327,7 @@ def _measure_ordered(
         coverage_b=cb,
         tone_map=tm_o,
         changed_area=area,
+        changed_area_unmapped=unmapped_area,
         changed_boxes=boxes,
         structure_retained=struct,
         axis_scale_ratio=al.axis_scale_ratio,
@@ -343,8 +347,9 @@ def measure_picture_pair(
     (such as one changed digit in a full-page scan) may disappear. Local blur
     and mosaics that preserve average colour can also go undetected.
     Greyscale conversion can register as an edit if only one logo had colour.
-    A recoloured half can be taken for a new tone: the area is then zero, but the
-    tone map is far from neutral. Zero means unchanged only with a neutral map.
+    A recoloured half or object can be taken for a new tone: the changed area is
+    then zero, but not the one measured without the map. Only both at zero mean
+    unchanged. Pale marks on a pale ground stay unseen in both.
     The fit error is the median per-sample RGB root mean square on a unit scale.
 
     Args:

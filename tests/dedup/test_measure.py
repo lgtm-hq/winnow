@@ -119,6 +119,23 @@ def test_brightening_fits_from_the_side_that_kept_its_highlights() -> None:
     assert_that(_m(src, _levels(src, 1.25, 0)).changed_area).is_equal_to(0.0)
 
 
+@pytest.mark.parametrize("tint", [(1, 1, 0.75), (1, 0.7, 0.7), (0.8, 0.8, 0.8)])
+def test_recolouring_the_brightest_object_shows_without_the_map(
+    tint: tuple[float, float, float],
+) -> None:
+    """The end of a curve can bend to one object, so the raw picture decides."""
+    pixels = np.asarray(_levels(_family_picture(1), 0.7, 0)).copy()
+    height, width = pixels.shape[:2]
+    pixels[height // 3 : height // 2, width // 3 : width // 2] = 245
+    edited = pixels.astype(np.float32)
+    edited[height // 3 : height // 2, width // 3 : width // 2] *= tint
+    src = Image.fromarray(pixels)
+    got = _m(src, _jpeg(Image.fromarray(edited.astype(np.uint8)), 85))
+    assert_that(got.changed_area_unmapped).is_greater_than(0.01)
+    copy = _m(src, _jpeg(src, 85))
+    assert_that((copy.changed_area, copy.changed_area_unmapped)).is_equal_to((0.0, 0.0))
+
+
 def test_a_tint_that_lifts_black_is_no_edit() -> None:
     """Sepia turns black into brown, which needs an offset beside the matrix."""
     src = _family_picture(9)

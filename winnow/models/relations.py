@@ -420,6 +420,9 @@ class PictureMeasurements(BaseModel):
         coverage_b: Share of picture ``b`` that lies in the shared region.
         tone_map: The fitted global colour mapping.
         changed_area: Share of the shared region that still differs after it.
+        changed_area_unmapped: The same share measured without the mapping. Only
+            when both are 0 are the pictures unchanged; with 0 here missing, the
+            colours of all or of a part were changed.
         changed_boxes: Bounding boxes of changed regions in pixels of ``b``.
         structure_retained: Share of the more detailed picture's edges that survive.
         axis_scale_ratio: Larger axis scale divided by the smaller one.
@@ -434,6 +437,7 @@ class PictureMeasurements(BaseModel):
     coverage_b: Fraction01 | None = None
     tone_map: ToneMap | None = None
     changed_area: Fraction01 | None = None
+    changed_area_unmapped: Fraction01 | None = None
     changed_boxes: tuple[PixelBox, ...] = ()
     structure_retained: Fraction01 | None = None
     axis_scale_ratio: Stretch | None = None
