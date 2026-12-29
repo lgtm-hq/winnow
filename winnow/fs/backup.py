@@ -13,7 +13,7 @@ from winnow.fs._cleanup import (
     restore_tombstone,
     run_cleanups,
 )
-from winnow.fs._compare import FileEvidence, LeaveOut, file_evidence, locate_entry
+from winnow.fs._compare import LeaveOut, file_evidence, locate_entry
 from winnow.fs._path_ops import (
     copy_path,
     missing_directories,
@@ -81,28 +81,6 @@ def create_backup(
         created_directories.append(backup_directory)
     # A step that is undone later may remove a link that this path goes through.
     return locate_entry(backup_path)
-
-
-def stage_restore(backup: Path, staged: Path, expected: FileEvidence) -> FileEvidence:
-    """Prepare a fresh copy for exclusive restoration, keeping the backup.
-
-    Args:
-        backup: Previously checked backup.
-        staged: Private name beside the restoration target.
-        expected: Evidence recorded when creating the backup.
-
-    Returns:
-        Evidence for the copy, which has its own identity.
-
-    Raises:
-        OSError: When the copy does not contain the recorded backup bytes.
-    """
-    copy_path(source=backup, destination=staged)
-    sync_path(staged)
-    copied = file_evidence(staged)
-    if copied is None or copied.sha256 != expected.sha256:
-        raise OSError(f"backup changed while restoring {backup}")
-    return copied
 
 
 def restore_backup(

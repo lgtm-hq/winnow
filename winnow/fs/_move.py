@@ -148,6 +148,7 @@ def apply_move(
     if source == destination:
         return AppliedOperation(
             log=OperationLog(
+                undo=undo,
                 operation=FileOperation.MOVE,
                 source=given_source,
                 destination=given_destination,
@@ -172,7 +173,9 @@ def apply_move(
             )
         if undo is not None:
             undo.overwritten = not target_vacant
-            undo.published = file_evidence(source)
+            left, right = staging.source_folder[0][1], staging.destination_folder[0][1]
+            if target_vacant and left and right and left[0] == right[0]:
+                undo.published = file_evidence(source)
         _stage_source_into_temp(
             source=source,
             destination=destination,
@@ -180,6 +183,9 @@ def apply_move(
             ledger=ledger,
             vacant=target_vacant,
         )
+        if undo is not None and staging.temp_path is not None:
+            undo.copied = staging.source_copied
+            undo.published = file_evidence(staging.temp_path)
         _execute_replace(
             source=source,
             destination=destination,

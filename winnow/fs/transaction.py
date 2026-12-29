@@ -160,11 +160,7 @@ class FileSystemTransaction:
                 source=Path(source),
                 destination=Path(destination),
                 backup_options=self._backup_options,
-                undo=(
-                    UndoEvidence.begin(source, destination)
-                    if self._record_undo
-                    else None
-                ),
+                undo=UndoEvidence(1) if self._record_undo else None,
                 ledger=self._ledger,
             ),
         )
@@ -189,7 +185,7 @@ class FileSystemTransaction:
             lambda: _delete.apply_delete(
                 path=Path(path),
                 backup_options=self._backup_options,
-                undo=UndoEvidence.begin(path) if self._record_undo else None,
+                undo=UndoEvidence(1) if self._record_undo else None,
                 ledger=self._ledger,
             ),
         )
@@ -250,11 +246,7 @@ class FileSystemTransaction:
                 source=Path(source),
                 destination=Path(destination),
                 backup_options=self._backup_options,
-                undo=(
-                    UndoEvidence.begin(source, destination)
-                    if self._record_undo
-                    else None
-                ),
+                undo=UndoEvidence(1) if self._record_undo else None,
                 ledger=self._ledger,
             ),
         )

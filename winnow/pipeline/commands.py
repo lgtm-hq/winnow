@@ -103,8 +103,8 @@ class Command(ABC):
     def undo(self) -> None:
         """Reverse a previously executed command.
 
-        File reversal needs regular files, recorded evidence, and exclusive
-        rename support. A conflict names all potential recovery paths. Keep
+        Reversal needs recorded evidence and exclusive rename support.
+        A conflict names all potential recovery paths. Keep
         them until the conflict is resolved. A failed undo may be partial.
 
         Raises:
@@ -258,6 +258,8 @@ class _TransferCommand(Command):
 class MoveFile(_TransferCommand):
     """Move a file, directory, or symlink to a new location.
 
+    Undo supports regular files and symlinks. Folder undo is refused.
+
     Args:
         source: Existing path to move.
         destination: Destination path to create or replace.
@@ -280,6 +282,8 @@ class MoveFile(_TransferCommand):
 class CopyFile(_TransferCommand):
     """Copy a file, directory, or symlink to a new location.
 
+    Undo supports regular files and symlinks. Folder undo is refused.
+
     Args:
         source: Existing path to copy.
         destination: Destination path to create or replace.
@@ -301,6 +305,8 @@ class CopyFile(_TransferCommand):
 @dataclass(slots=True)
 class DeleteFile(Command):
     """Delete a file, directory, or symlink, retaining a backup for undo.
+
+    Undo supports regular files and symlinks. Folder undo is refused.
 
     Args:
         path: Existing path to delete.

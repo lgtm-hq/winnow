@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from winnow.fs._compare import FileEvidence, Identity, entry_identity, locate_entry
+from winnow.fs._compare import Content
 from winnow.fs.operations import FileOperation, OperationStatus
 
 if TYPE_CHECKING:
@@ -24,38 +23,15 @@ def _log_adapter() -> TypeAdapter[OperationLog]:
     return TypeAdapter(OperationLog)
 
 
-def _json_fields(items: list[tuple[str, object]]) -> dict[str, object]:
-    """Emit identity tuples as arrays so a stored row equals its input."""
-    return {
-        key: list(value) if isinstance(value, tuple) else value for key, value in items
-    }
-
-
 @dataclass(slots=True)
 class UndoEvidence:
-    """Evidence captured before publication, never reconstructed from a later file."""
+    """Content recorded while publishing files or links, independent of storage."""
 
     version: Literal[1]
-    source_parent: Identity | None
-    destination_parent: Identity | None
-    original: Identity | None
-    published: FileEvidence | None = None
-    backup: FileEvidence | None = None
+    published: Content | None = None
+    backup: Content | None = None
     overwritten: bool = False
-
-    @classmethod
-    def begin(cls, source: Path, destination: Path | None = None) -> UndoEvidence:
-        """Bind both parent folders and the source before applying the command."""
-        return cls(
-            version=1,
-            source_parent=entry_identity(locate_entry(source).parent),
-            destination_parent=(
-                entry_identity(locate_entry(destination).parent)
-                if destination
-                else None
-            ),
-            original=entry_identity(source),
-        )
+    copied: bool = False
 
 
 @dataclass(slots=True)
@@ -85,19 +61,8 @@ class OperationLog:
 
     @staticmethod
     def from_dict(data: Mapping[str, object]) -> OperationLog:
-        """Read current and legacy history without granting permission to undo it.
-
-        Args:
-            data: A JSON operation record.
-
-        Returns:
-            The decoded log. Legacy rows have no undo evidence.
-        """
-        log: OperationLog = _log_adapter().validate_json(
-            json.dumps(dict(data)),
-            strict=True,
-            extra="forbid",
-        )
+        """Read history without granting undo authority to a legacy record."""
+        log: OperationLog = _log_adapter().validate_python(dict(data), extra="forbid")
         return log
 
     def as_dict(self) -> dict[str, object]:
@@ -121,5 +86,5 @@ class OperationLog:
         if self.retained_paths:
             result["retained_paths"] = [str(path) for path in self.retained_paths]
         if self.undo is not None:
-            result["undo"] = asdict(self.undo, dict_factory=_json_fields)
+            result["undo"] = asdict(self.undo)
         return result
