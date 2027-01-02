@@ -28,11 +28,13 @@ _COVERED = {
     "codeql.yml": "codeql",
     "docker-build-publish.yml": "docker-build-publish",
     "ghcr-cleanup.yml": "ghcr-cleanup",
+    "pending-approval-reporter.yml": "pending-approval-reporter",
     "quality-ci.yml": "quality-ci",
     "sbom-on-main.yml": "sbom-on-main",
     "scorecards.yml": "scorecards",
     "security-audit.yml": "security-audit",
     "test-ci.yml": "test-ci",
+    "vuln-suppression-check.yml": "vuln-suppression-check",
 }
 # Workflows with a schedule or a branch push that carry no notifier, each with
 # the reason. A new scheduled or branch-push workflow must either get a
@@ -41,7 +43,7 @@ _COVERED = {
 _EXEMPT = {
     "all-checks-gate.yml": (
         "aggregate gate: it summarises producers that report their own"
-        " failures, and its retry-aware behaviour belongs to #352"
+        " failures, and the refresh workflow handles successful retries"
     ),
     "release-auto-tag.yml": (
         "its lgtm-ci reusable reports its own failures (report-failures)"

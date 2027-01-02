@@ -101,3 +101,22 @@ def test_no_testpypi_workflow_remains() -> None:
         assert_that(text.lower()).described_as(path.name).does_not_contain(
             "publish-testpypi",
         )
+
+
+def test_reporter_watches_the_protected_upload() -> None:
+    """Check for pending approvals independently of the waiting release run."""
+    path = _WORKFLOWS / "pending-approval-reporter.yml"
+    workflow = yaml.safe_load(path.read_text())
+    assert_that(workflow["on"]).is_equal_to({"schedule": [{"cron": "17,47 * * * *"}]})
+    job = workflow["jobs"]["pending-approval"]
+    assert_that(job["with"]).is_equal_to(
+        {
+            "workflow": _PUBLISH.name,
+            "environment": _publish()["jobs"]["pypi-upload"]["environment"],
+            "tracking-key": "publish-pypi",
+            "egress-policy": "block",
+        }
+    )
+    assert_that(job["permissions"]).is_equal_to(
+        {"contents": "read", "actions": "read", "issues": "write"}
+    )

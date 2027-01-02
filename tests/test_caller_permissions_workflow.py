@@ -23,7 +23,7 @@ _REUSABLE = re.compile(
     r"^lgtm-hq/lgtm-ci/\.github/workflows/(?P<name>[^@]+)@", re.IGNORECASE
 )
 # Reusable workflows winnow calls whose own jobs, or nested reusable jobs,
-# request the ``actions`` scope in lgtm-ci v0.124.0. Read from the released
+# request the ``actions`` scope in lgtm-ci v0.138.1. Read from the released
 # workflow files, not from a caller, so a caller that drops the scope is
 # caught. The list is fixed: when winnow starts calling another reusable, or
 # an lgtm-ci release adds the scope to one, it has to be extended.
@@ -31,16 +31,18 @@ _NEED_ACTIONS_READ = frozenset(
     {
         "reusable-ai-review.yml",
         "reusable-all-checks-gate.yml",
+        "reusable-all-checks-gate-rerun.yml",
         "reusable-auto-rerun-on-infra-failure.yml",
         "reusable-codeql.yml",
+        "reusable-deploy-site-with-reports.yml",
         "reusable-docker.yml",
         "reusable-main-failure-notifier.yml",
+        "reusable-pending-approval-reporter.yml",
         "reusable-release-auto-tag.yml",
         "reusable-release-failure-notifier.yml",
         "reusable-release-version-pr.yml",
         "reusable-sbom.yml",
         "reusable-scorecards.yml",
-        "reusable-test-python-publish.yml",
         "reusable-test-python.yml",
     }
 )
@@ -208,3 +210,16 @@ def test_non_empty_workflow_level_permissions_fail(permissions: Any) -> None:
         workflow["permissions"] = permissions
     with pytest.raises(AssertionError):
         _assert_workflow_permissions_empty({"peer.yml": workflow})
+
+
+def test_suppression_cleanup_only_runs_on_trusted_events() -> None:
+    """Keep write access for OSV cleanup away from PR events and app secrets."""
+    workflow = _workflows()["vuln-suppression-check.yml"]
+    assert_that(set(workflow["on"])).is_equal_to({"schedule", "workflow_dispatch"})
+    job = workflow["jobs"]["check-suppressions"]
+    assert_that(job["permissions"]).is_equal_to(
+        {"contents": "write", "pull-requests": "write"}
+    )
+    assert_that(set(job["secrets"])).is_equal_to({"GH_TOKEN"})
+    assert_that(job["secrets"]["GH_TOKEN"]).is_equal_to("${{ secrets.GITHUB_TOKEN }}")
+    assert_that(job["with"]["workflow-file"]).is_equal_to("vuln-suppression-check.yml")

@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: MIT
+---
+name: Security - Vulnerability Suppression Check
+
+'on':
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  # Cleanup PRs cover .osv-scanner.toml only. Review any matching pip-audit
+  # ignores in pyproject.toml when a suppression is removed.
+  check-suppressions:
+    # yamllint disable-line rule:line-length
+    uses: lgtm-hq/lgtm-ci/.github/workflows/reusable-vuln-suppression-check.yml@b01d84807b4e2fd5ee3bf4306c06ae5e97c79caa # v0.138.1
+    permissions:
+      contents: write
+      pull-requests: write
+    with:
+      workflow-file: vuln-suppression-check.yml
+      egress-policy: block
+    secrets:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  notify-failure:
+    needs: check-suppressions
+    if: >-
+      always()
+      && (contains(needs.*.result, 'failure')
+      || contains(needs.*.result, 'cancelled'))
+      && github.ref == 'refs/heads/main'
+      && (github.event_name == 'push' || github.event_name == 'schedule')
+    # yamllint disable-line rule:line-length
+    uses: lgtm-hq/lgtm-ci/.github/workflows/reusable-main-failure-notifier.yml@b01d84807b4e2fd5ee3bf4306c06ae5e97c79caa # v0.138.1
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    with:
+      workflow-key: vuln-suppression-check
+      egress-policy: block

@@ -17,7 +17,7 @@ from tests.script_runner import run_script
 
 _ROOT = Path(__file__).resolve().parents[1]
 _REFERENCE = Path("tests/data/egress.json")
-_PRESETS = Path("scripts/ci/lib/egress/presets.sh")
+_PRESETS = Path("scripts/ci/egress/presets.json")
 _WORKFLOW = Path(".github/workflows/reusable-example.yml")
 
 
@@ -69,14 +69,14 @@ def checkout(tmp_path: Path) -> str:
     presets = source / _PRESETS
     presets.parent.mkdir(parents=True)
     presets.write_text(
-        """egress_preset_names() { echo docker; echo python-dist; }
-egress_preset_endpoints() {
-    case "$1" in
-        docker) echo docker.example:443 ;;
-        python-dist) echo pypi.org:443; echo test.pypi.org:443 ;;
-    esac
-}
-""",
+        json.dumps(
+            {
+                "presets": {
+                    "docker": ["docker.example:443"],
+                    "python-dist": ["pypi.org:443", "test.pypi.org:443"],
+                }
+            }
+        ),
     )
     workflow = source / _WORKFLOW
     workflow.parent.mkdir(parents=True)
@@ -137,7 +137,7 @@ def test_generator_reads_the_pinned_blobs(tmp_path: Path, checkout: str) -> None
     reference.parent.mkdir(parents=True)
     reference.write_text(output)
     _generate(tmp_path, checkout, "--check")
-    (tmp_path / "source" / _PRESETS).write_text("exit 1\n")
+    (tmp_path / "source" / _PRESETS).write_text("{}\n")
     (tmp_path / "source" / _WORKFLOW).write_text("# no selectors\n")
     _generate(tmp_path, checkout, "--check")
     # A later commit on the checked-out branch must not be read either.
