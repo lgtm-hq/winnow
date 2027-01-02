@@ -12,8 +12,8 @@ and paste the output of this command into the pull request:
 
     uv run python -m scripts.ci.egress_reference CHECKOUT SHA --check
 
-SHA must be the full reviewed workflow pin. This executes its presets.sh
-with Bash. The clone need only contain the commit. Neither its checked-out
+SHA must be the full reviewed workflow pin. The generator reads the
+committed presets.json and workflow blobs directly. Neither the checked-out
 branch nor edits to its working files affect the result.
 """
 
@@ -25,7 +25,6 @@ import os
 import re
 import sys
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import yaml
 
@@ -35,14 +34,6 @@ _REFERENCE = Path("tests/data/egress.json")
 _REUSABLE = re.compile(
     r"lgtm-hq/lgtm-ci/\.github/workflows/([^/@]+)@(\S+)", re.IGNORECASE
 )
-_DUMP = r"""
-set -euo pipefail
-source ./presets.sh
-egress_preset_names | while read -r preset; do
-    hosts=$(egress_preset_endpoints "$preset")
-    printf '%s %s\n' "$preset" "${hosts//$'\n'/ }"
-done
-"""
 
 
 def _run(cwd: Path, *argv: str) -> str:
@@ -79,24 +70,22 @@ def _called_workflows(commit: str) -> list[str]:
 
 
 def _hosts(source: str) -> dict[str, list[str]]:
-    """Evaluate every preset, including any shared results storage endpoints."""
-    with TemporaryDirectory() as directory:
-        root = Path(directory)
-        (root / "presets.sh").write_text(source, encoding="utf-8")
-        rows = _run(root, "bash", "-c", _DUMP).splitlines()
-    hosts = {}
-    for row in rows:
-        name, *endpoints = row.split()
-        if not endpoints or name in hosts:
-            sys.exit(f"Empty or duplicate preset: {name}")
-        hosts[name] = endpoints
+    """Load the effective host lists, including shared results storage."""
+    hosts: dict[str, list[str]] = json.loads(source)["presets"]
+    for name, endpoints in hosts.items():
+        if not isinstance(endpoints, list) or not endpoints:
+            sys.exit(f"Missing hosts for preset: {name}")
     return hosts
 
 
 def _presets(name: str, source: str) -> tuple[str, list[str]]:
     """Read the accepted names and the selector, including fixed notifiers."""
     markers = re.findall(r"(?m)^[ \t]*# lgtm-ci-egress-accepts: (.+)$", source)
-    defaults = set(re.findall(r"inputs\.egress-preset\s*\|\|\s*'([^']+)'", source))
+    # The site builder selects its own preset. The nested Pages publisher
+    # always uses github-pages, independent of the build.
+    defaults = set(
+        re.findall(r"inputs\.egress-(?:build-)?preset\s*\|\|\s*'([^']+)'", source)
+    )
     if not defaults:
         defaults = set(
             re.findall(r"fromJSON\(env\.LGTM_CI_EGRESS_PRESETS\)\['([^']+)'\]", source)
@@ -135,7 +124,7 @@ def main() -> None:
         """Read a blob from the given commit, never from the working tree."""
         return _run(args.checkout, "git", "show", f"{commit}:{path}")
 
-    hosts = _hosts(read("scripts/ci/lib/egress/presets.sh"))
+    hosts = _hosts(read("scripts/ci/egress/presets.json"))
     workflows = {}
     for name in names:
         default, accepted = _presets(name, read(f".github/workflows/{name}"))

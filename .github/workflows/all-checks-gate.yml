@@ -3,8 +3,8 @@ name: PR - All Checks Gate
 # One required check, `gate / ✅ All Checks Passed`, that passes only when
 # every other check on the PR head (or merge-queue head) finished success,
 # skipped or neutral. Keep it dedicated: all runs of this file are excluded
-# so the gate never waits on itself. Retry recovery is manual and fail-closed;
-# a recovered producer does not automatically rerun a previously failed gate.
+# so the gate never waits on itself. After a successful retry,
+# all-checks-gate-rerun.yml refreshes failed gates on the same head.
 
 'on':
   push:
@@ -26,7 +26,7 @@ concurrency:
 jobs:
   gate:
     # yamllint disable-line rule:line-length
-    uses: lgtm-hq/lgtm-ci/.github/workflows/reusable-all-checks-gate.yml@cb1e72832766e57d03440b666c40aba5cb6d3111 # v0.132.0
+    uses: lgtm-hq/lgtm-ci/.github/workflows/reusable-all-checks-gate.yml@b01d84807b4e2fd5ee3bf4306c06ae5e97c79caa # v0.138.1
     with:
       egress-policy: block
       # On a push to main only, leave out the tag publish run that a release

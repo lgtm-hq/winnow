@@ -106,10 +106,13 @@ def _callers(workflows: dict[str, dict[str, Any]]) -> dict[tuple[str, str], _Cal
             match = _REUSABLE.match(uses.strip()) if isinstance(uses, str) else None
             if match is None:
                 continue
+            inputs = dict(job.get("with") or {})
+            if "egress-build-preset" in inputs:
+                inputs["egress-preset"] = inputs["egress-build-preset"]
             callers[(name, job_id)] = _Caller(
                 reusable=match.group("name"),
                 pin=match.group("pin"),
-                inputs=cast(dict[str, Any], job.get("with") or {}),
+                inputs=inputs,
             )
     return callers
 
@@ -170,6 +173,14 @@ def test_every_caller_passes_presets_its_reusable_accepts() -> None:
     _assert_callers_pass_accepted_presets(_workflows())
 
 
+def test_reusables_use_their_own_tooling_pin() -> None:
+    """Let the pinned workflow resolve its tooling from job.workflow_sha."""
+    for key, caller in _callers(_workflows()).items():
+        assert_that({k.lower() for k in caller.inputs}).described_as(
+            ":".join(key)
+        ).does_not_contain("tooling-ref")
+
+
 def test_the_table_was_read_at_the_pinned_lgtm_ci_commit() -> None:
     """Fail a pin move until the reference is regenerated."""
     pins = {caller.pin for caller in _callers(_workflows()).values()}
@@ -205,19 +216,18 @@ def test_both_python_callers_run_with_the_default_pypi_preset(
         (("publish-pypi-on-tag.yml", "pypi-build"), "python-dist"),
         (("release-version-pr.yml", "version-pr"), "github-minimal"),
         (("scorecards.yml", "scorecards"), "scorecard"),
+        (("test-ci.yml", "publish-coverage"), "github-pages"),
         (("codeql.yml", "codeql"), "github-tooling"),
     ],
-    ids=["docker", "pypi-build", "version-pr", "scorecards", "codeql"],
+    ids=["docker", "pypi-build", "version-pr", "scorecards", "coverage", "codeql"],
 )
 def test_migrated_callers_run_an_accepted_preset(
     key: tuple[str, str],
     preset: str,
 ) -> None:
-    """Name the preset each call moved to in #465, now that the reusable checks it.
+    """Check the explicit preset each migrated caller relies on.
 
-    These calls used to pass a full replacement list, which skips the
-    reusable's preset check. Each now runs its preset, so a preset the pinned
-    reusable does not accept would fail the job.
+    The Pages build uses local tooling and needs no browser downloads.
     """
     caller = _callers(_workflows())[key]
     assert_that(_selection(caller.inputs)).is_equal_to(_Selection.PRESET)
@@ -366,3 +376,23 @@ def test_jobs_that_call_no_lgtm_ci_reusable_are_ignored() -> None:
     }
     assert_that(_callers(workflows)).is_empty()
     _assert_callers_pass_accepted_presets(workflows)
+
+
+def test_pages_bundles_only_the_current_coverage_report() -> None:
+    """Match the Python artifact prefix and preserve the original coverage URL."""
+    jobs = _workflows()["test-ci.yml"]["jobs"]
+    coverage = jobs["test-coverage"]["with"]
+    assert_that(coverage["upload-coverage"]).is_true()
+    assert_that(coverage["coverage-format"]).is_equal_to("json")
+    publish = jobs["publish-coverage"]
+    assert_that(publish["needs"]).is_equal_to(["test", "test-coverage"])
+    inputs = publish["with"]
+    assert_that(inputs).does_not_contain_key("fallback-ref", "commit-sha")
+    assert_that(inputs["package-manager"]).is_empty()
+    artifact = f"{coverage['artifact-prefix']}-coverage"
+    assert_that(json.loads(inputs["bundle-manifest"])).is_equal_to(
+        {
+            "strict": True,
+            "bundles": [{"artifact": artifact, "dest": "python/coverage"}],
+        }
+    )

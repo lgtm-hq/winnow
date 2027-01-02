@@ -664,3 +664,29 @@ def test_a_macos_leg_the_gate_cannot_see_fails(
     workflows[workflow] = workflows[workflow].replace(old, new, 1)
     with pytest.raises(AssertionError):
         _assert_macos_leg_is_gated(workflows)
+
+
+def test_gate_refresh_watches_every_pr_producer_once() -> None:
+    """Refresh after successful retries without watching either gate workflow."""
+    refresh = _workflow(_WORKFLOWS / "all-checks-gate-rerun.yml")
+    expected = []
+    for path in _workflow_paths():
+        workflow = _workflow(path)
+        if path != _GATE and {"pull_request", "pull_request_target"}.intersection(
+            workflow["on"]
+        ):
+            expected.append(workflow["name"])
+    assert_that(refresh["on"]).is_equal_to(
+        {"workflow_run": {"types": ["completed"], "workflows": sorted(expected)}}
+    )
+    assert_that(refresh).does_not_contain_key("concurrency")
+    job = refresh["jobs"]["refresh"]
+    assert_that(job["if"]).is_equal_to(
+        "github.event.workflow_run.conclusion == 'success'"
+        " && github.event.workflow_run.run_attempt > 1"
+    )
+    assert_that(job["uses"]).starts_with(_REUSABLE.removesuffix(".yml") + "-rerun.yml@")
+    assert_that(job["permissions"]).is_equal_to(
+        {"actions": "write", "contents": "read"}
+    )
+    assert_that(job["with"]["gate-workflow"]).is_equal_to(_GATE.name)

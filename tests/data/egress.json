@@ -1,6 +1,6 @@
 {
   "generated_by": "scripts/ci/egress_reference.py",
-  "commit": "cb1e72832766e57d03440b666c40aba5cb6d3111",
+  "commit": "b01d84807b4e2fd5ee3bf4306c06ae5e97c79caa",
   "hosts": {
     "github-minimal": [
       "github.com:443",
@@ -844,6 +844,10 @@
       "default": "ai-review",
       "accepted": ["ai-review"]
     },
+    "reusable-all-checks-gate-rerun.yml": {
+      "default": "github-minimal",
+      "accepted": ["github-minimal"]
+    },
     "reusable-all-checks-gate.yml": {
       "default": "github-results",
       "accepted": ["github-results"]
@@ -864,6 +868,10 @@
       "default": "dependency-review",
       "accepted": ["dependency-review", "github-tooling"]
     },
+    "reusable-deploy-site-with-reports.yml": {
+      "default": "playwright",
+      "accepted": ["github-pages", "playwright"]
+    },
     "reusable-docker.yml": {
       "default": "docker",
       "accepted": ["docker"]
@@ -877,6 +885,10 @@
       "accepted": ["github-tooling"]
     },
     "reusable-main-failure-notifier.yml": {
+      "default": "github-minimal",
+      "accepted": ["github-minimal"]
+    },
+    "reusable-pending-approval-reporter.yml": {
       "default": "github-minimal",
       "accepted": ["github-minimal"]
     },
@@ -932,10 +944,6 @@
       "default": "github-minimal",
       "accepted": ["github-minimal"]
     },
-    "reusable-test-python-publish.yml": {
-      "default": "github-pages",
-      "accepted": ["github-pages"]
-    },
     "reusable-test-python.yml": {
       "default": "pypi",
       "accepted": ["pypi"]
@@ -947,6 +955,10 @@
     "reusable-validate-lintro-version.yml": {
       "default": "quality",
       "accepted": ["quality"]
+    },
+    "reusable-vuln-suppression-check.yml": {
+      "default": "osv-scanner",
+      "accepted": ["osv-scanner"]
     }
   }
 }
