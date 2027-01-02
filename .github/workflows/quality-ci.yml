@@ -20,14 +20,14 @@ concurrency:
 jobs:
   quality:
     # yamllint disable-line rule:line-length
-    uses: lgtm-hq/lgtm-ci/.github/workflows/reusable-quality-lint.yml@cb1e72832766e57d03440b666c40aba5cb6d3111 # v0.132.0
+    uses: lgtm-hq/lgtm-ci/.github/workflows/reusable-quality-lint.yml@b01d84807b4e2fd5ee3bf4306c06ae5e97c79caa # v0.138.1
     permissions:
       # read: checkout repository for lintro analysis
       contents: read
       # read: pull py-lintro Docker image from GHCR
       packages: read
     with:
-      tooling-ref: 'cb1e72832766e57d03440b666c40aba5cb6d3111' # v0.132.0
+      tooling-ref: 'b01d84807b4e2fd5ee3bf4306c06ae5e97c79caa' # v0.138.1
       # Org ruleset (checks-winnow): quality / 🛠️ Lintro Code Quality
       job-name: '🛠️ Lintro Code Quality'
       # yamllint disable-line rule:line-length
@@ -512,7 +512,7 @@ jobs:
         || github.event.action == 'ready_for_review'
       )
     # yamllint disable-line rule:line-length
-    uses: lgtm-hq/lgtm-ci/.github/workflows/reusable-publish-quality-summary.yml@cb1e72832766e57d03440b666c40aba5cb6d3111 # v0.132.0
+    uses: lgtm-hq/lgtm-ci/.github/workflows/reusable-publish-quality-summary.yml@b01d84807b4e2fd5ee3bf4306c06ae5e97c79caa # v0.138.1
     permissions:
       # read: checkout repository metadata
       contents: read
@@ -523,7 +523,7 @@ jobs:
       # Keep up to three earlier runs under "Previous runs" (lgtm-ci #1346).
       comment-history: true
       comment-history-limit: 3
-      tooling-ref: 'cb1e72832766e57d03440b666c40aba5cb6d3111' # v0.132.0
+      tooling-ref: 'b01d84807b4e2fd5ee3bf4306c06ae5e97c79caa' # v0.138.1
       egress-policy: block
 
   # Durable failure report for main pushes and scheduled runs (#356): the
@@ -540,7 +540,7 @@ jobs:
       && github.ref == 'refs/heads/main'
       && (github.event_name == 'push' || github.event_name == 'schedule')
     # yamllint disable-line rule:line-length
-    uses: lgtm-hq/lgtm-ci/.github/workflows/reusable-main-failure-notifier.yml@cb1e72832766e57d03440b666c40aba5cb6d3111 # v0.132.0
+    uses: lgtm-hq/lgtm-ci/.github/workflows/reusable-main-failure-notifier.yml@b01d84807b4e2fd5ee3bf4306c06ae5e97c79caa # v0.138.1
     permissions:
       # read: list the run's jobs and steps for the issue body
       actions: read
